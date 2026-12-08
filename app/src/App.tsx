@@ -48,7 +48,7 @@ class Guard extends Component<{ name: string; children: ComponentChildren }, { e
 }
 
 const params = new URLSearchParams(location.search);
-const previewPhase = (params.get("phase") as Phase | null) ?? "protected";
+const previewPhase = (params.get("phase") as Phase | null) ?? (params.has("first") ? "off" : "protected");
 const SAMPLE_TOKEN = "sk-tri-local-7Qm2xK9aP4wLr8Tz";
 
 export function App() {

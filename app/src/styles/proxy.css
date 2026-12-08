@@ -4,7 +4,8 @@
 .px { --r-card: 16px; --r-well: 12px; height: 100%; display: grid; grid-template-columns: 216px minmax(0, 1fr);
   background: var(--surface-0); color: var(--fg); font: 400 14px/1.45 var(--font-sans); }
 .px *, .px *::before, .px *::after { box-sizing: border-box; }
-.px button { font: inherit; color: inherit; }
+/* Zero specificity: any .px-btn style must win over this reset. */
+:where(.px) button { font: inherit; color: inherit; }
 
 /* Sidebar */
 .px-side { background: var(--void); border-right: 1px solid var(--line-1); padding: 44px 10px 14px; display: flex; flex-direction: column; gap: 2px; }

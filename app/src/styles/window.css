@@ -17,7 +17,7 @@ svg { flex: none; }
   box-shadow: 0 12px 30px rgba(0,0,0,.3); font-size: 13px; font-weight: 500; }
 .px-toast--bad { color: var(--status-stop); }
 /* Dialogs and the toast sit outside .px, so they take the font from here. */
-.px-scrim button, .px-toast button { font: inherit; color: inherit; }
+:where(.px-scrim, .px-toast) button { font: inherit; color: inherit; }
 .px-guard { max-width: 520px; margin: 40px auto; padding: 16px; border-radius: 14px; background: var(--surface-1); border: 0.5px solid var(--status-stop-line); font-size: 13px; }
 .px-guard b { display: block; font-size: 14px; margin-bottom: 4px; }
 .px-guard p { margin: 0 0 12px; color: var(--fg-muted); }
