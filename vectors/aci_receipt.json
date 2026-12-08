@@ -1,0 +1,86 @@
+{
+  "about": "ACI receipt (Phala spec/aci.md section 7, aci/1) signed with the Ed25519 key whose private bytes are 00..1f. v2_receipt is the first receipt of receipt_v2.json; aci_receipt is its ACI twin. The platform's Go and Python tests and the @phala/aci-verifier script check this same file.",
+  "session_public_hex": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "v2_receipt": {
+    "box": {
+      "attestation_id": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+      "box_release_id": "r42",
+      "server_id": "s-1"
+    },
+    "caller": null,
+    "e2ee": null,
+    "endpoint": "/v1/chat/completions",
+    "finish_reason": "stop",
+    "key_id": "ed25519:0cb4aabadb245e6f31332175c33657f6",
+    "kind": "trishool-receipt",
+    "method": "POST",
+    "model": "m",
+    "model_release_id": "rel-1",
+    "outcome": "completed",
+    "receipt_id": "rcpt-01JF0000000000000000000000",
+    "req_sha256": "abababababababababababababababababababababababababababababababab",
+    "request_id": "chatcmpl-00000000000000000000000000000000",
+    "resp_sha256": "6c8e0cd5ebab111987520d695cb42ac183179d48a31a494f09e54de65e545c60",
+    "served": {
+      "sealed": false,
+      "tee": "tdx+h100-cc",
+      "trust": "hardware",
+      "zdr": true
+    },
+    "served_at": 1800000002000,
+    "session_id": "sha256:7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+    "signature": "2MvaYq1XWehVXGM3nb2byKTXJWYC6AHcGWM5ZbvosezsjZGneQt3gHodZdejjU6muhkxixZTxyuKjBtviff7CA",
+    "status": 200,
+    "times": {
+      "finished_at": 1800000002000,
+      "first_token_at": 1800000000400,
+      "received_at": 1800000000000
+    },
+    "toploc_commitment": null,
+    "usage": {
+      "cached_tokens": 0,
+      "completion_tokens": 3,
+      "prompt_tokens": 12
+    },
+    "v": 2,
+    "weights_manifest_hash": "sha256:abababababababababababababababababababababababababababababababab",
+    "workload_keyset_digest": null
+  },
+  "aci_receipt": {
+    "api_version": "aci/1",
+    "receipt_id": "rcpt-01JF0000000000000000000000",
+    "chat_id": "chatcmpl-00000000000000000000000000000000",
+    "model": "m",
+    "workload_keyset_digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "endpoint": "/v1/chat/completions",
+    "method": "POST",
+    "served_at": 1765000000,
+    "event_log": [
+      {
+        "type": "request.received",
+        "body_hash": "sha256:efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+      },
+      {
+        "type": "trishool.gateway_request",
+        "body_hash": "sha256:abababababababababababababababababababababababababababababababab",
+        "asserted_by": "gateway"
+      },
+      {
+        "type": "trishool.answer",
+        "answer_sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      {
+        "type": "trishool.box",
+        "server_id": "s-1",
+        "attestation_id": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d"
+      },
+      {
+        "type": "trishool.receipt_v2",
+        "receipt_id": "rcpt-01JF0000000000000000000000",
+        "receipt_sha256": "15636ca26e2d022a429036d4e947c6fb17ec7f302f5d2c09bbf8aee38aa7360b"
+      }
+    ],
+    "key_id": "ed25519:56475aa75463474c0285df5dbf2bcab7",
+    "signature": "8286561dc52a00c163bca3b6501d2d010620fe8da217b459ec68fb3aaac13440f974cc0eb1433671a661c8816befffec03d507bd4c852faa1f6b4fa0ce7e4a00"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "about": "Per-account cache salt (PL-65, PL-72). Made only by the Go gateway: cache_salt = lowercase hex of HMAC-SHA256(secret, message), message = \"trishool-cache-salt-v1|\" + customer_id (UTF-8), customer_id the account UUID in lowercase with hyphens. The hub passes it through unchanged. Test secret only: SHA-256 of secret_seed_text; never used in a release.",
+  "secret_seed_text": "trishool cache salt v1 test secret",
+  "secret_hex": "f0b902d41ef55a883660e81534065b45bcf6a2bdd99a6c5864ea48e04554befb",
+  "message_prefix": "trishool-cache-salt-v1|",
+  "cases": [
+    {
+      "name": "customer_a",
+      "customer_id": "01938a4e-7c2b-7d3e-9f10-2a4b6c8d0e1f",
+      "cache_salt": "e4e95a42006a2762ca32f0ecb0283f2df2e78e82b88df67a491e1c8c97c57153"
+    },
+    {
+      "name": "customer_b",
+      "customer_id": "01938a4e-7c2b-7d3e-9f10-2a4b6c8d0e20",
+      "cache_salt": "14a7df70ddd711974ad3893622c2a458870838dc50bba62f584c086292c9371c"
+    }
+  ]
+}

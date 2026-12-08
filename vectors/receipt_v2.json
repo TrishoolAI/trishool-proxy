@@ -1,0 +1,107 @@
+{
+  "about": "Receipt v2 test vector: test keys only. docs/hub_call.md section 11.",
+  "session_seed_utf8": "sha256(\"trishool receipt v2 test session\")",
+  "session_key": "Inps92M3I4E4mGgY9inu6yvQODuLY9vcfyOWCXdOjxA",
+  "attestation_id": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+  "receipts": [
+    {
+      "box": {
+        "attestation_id": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+        "box_release_id": "r42",
+        "server_id": "s-1"
+      },
+      "caller": null,
+      "e2ee": null,
+      "endpoint": "/v1/chat/completions",
+      "finish_reason": "stop",
+      "key_id": "ed25519:0cb4aabadb245e6f31332175c33657f6",
+      "kind": "trishool-receipt",
+      "method": "POST",
+      "model": "m",
+      "model_release_id": "rel-1",
+      "outcome": "completed",
+      "receipt_id": "rcpt-01JF0000000000000000000000",
+      "req_sha256": "abababababababababababababababababababababababababababababababab",
+      "request_id": "chatcmpl-00000000000000000000000000000000",
+      "resp_sha256": "6c8e0cd5ebab111987520d695cb42ac183179d48a31a494f09e54de65e545c60",
+      "served": {
+        "sealed": false,
+        "tee": "tdx+h100-cc",
+        "trust": "hardware",
+        "zdr": true
+      },
+      "served_at": 1800000002000,
+      "session_id": "sha256:7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+      "signature": "2MvaYq1XWehVXGM3nb2byKTXJWYC6AHcGWM5ZbvosezsjZGneQt3gHodZdejjU6muhkxixZTxyuKjBtviff7CA",
+      "status": 200,
+      "times": {
+        "finished_at": 1800000002000,
+        "first_token_at": 1800000000400,
+        "received_at": 1800000000000
+      },
+      "toploc_commitment": null,
+      "usage": {
+        "cached_tokens": 0,
+        "completion_tokens": 3,
+        "prompt_tokens": 12
+      },
+      "v": 2,
+      "weights_manifest_hash": "sha256:abababababababababababababababababababababababababababababababab",
+      "workload_keyset_digest": null
+    },
+    {
+      "box": {
+        "attestation_id": "7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+        "box_release_id": "r42",
+        "server_id": "s-1"
+      },
+      "caller": null,
+      "e2ee": {
+        "e2ee_key_id": "mlkem768:cccccccccccccccccccccccccccccccc",
+        "kem_ct_sha256": "abababababababababababababababababababababababababababababababab",
+        "request_blob_sha256": "abababababababababababababababababababababababababababababababab",
+        "response_key_sha256": "abababababababababababababababababababababababababababababababab",
+        "response_sealed": true,
+        "scheme": "mlkem768-hkdf-sha256-chacha20poly1305-gzip"
+      },
+      "endpoint": "/v1/chat/completions",
+      "finish_reason": "stop",
+      "key_id": "ed25519:0cb4aabadb245e6f31332175c33657f6",
+      "kind": "trishool-receipt",
+      "method": "POST",
+      "model": "m",
+      "model_release_id": "rel-1",
+      "outcome": "completed",
+      "receipt_id": "rcpt-01JF0000000000000000000000",
+      "req_sha256": "abababababababababababababababababababababababababababababababab",
+      "request_id": "chatcmpl-00000000000000000000000000000000",
+      "resp_sha256": "6c8e0cd5ebab111987520d695cb42ac183179d48a31a494f09e54de65e545c60",
+      "served": {
+        "sealed": true,
+        "tee": "tdx+h100-cc",
+        "trust": "hardware",
+        "zdr": true
+      },
+      "served_at": 1800000002000,
+      "session_id": "sha256:7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d",
+      "signature": "isrgUCRzJ-AqT4nDmBJuApyCr03ylLPBK5_k46o7yH0ZF_NGsJ42T6jag9FUst00ZjW4SSIZ7sQUi8TtspMTDw",
+      "status": 200,
+      "times": {
+        "finished_at": 1800000002000,
+        "first_token_at": 1800000000400,
+        "received_at": 1800000000000
+      },
+      "toploc_commitment": null,
+      "usage": {
+        "cached_tokens": 0,
+        "completion_tokens": 3,
+        "prompt_tokens": 12
+      },
+      "v": 2,
+      "weights_manifest_hash": "sha256:abababababababababababababababababababababababababababababababab",
+      "workload_keyset_digest": null
+    }
+  ],
+  "answer_text": "Hello",
+  "answer_resp_sha256": "6c8e0cd5ebab111987520d695cb42ac183179d48a31a494f09e54de65e545c60"
+}

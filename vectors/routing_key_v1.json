@@ -1,0 +1,637 @@
+{
+  "about": "Routing key v1 (PL-63). Written from box protocol v1's counting rule: Unicode code points, 3 per token, cuts at 1,024 x 2^k tokens. Inputs are after JSON decoding: a part's `json` is a JSON string literal to decode first (escapes, surrogates); `value` is used as is; `repeat` repeats a text part. A `whole` part is an assistant's tool_calls JSON: hashed after byte 0xF5 and counted like text, never cut inside (a cut there moves to the next message's start), and not counted in `end`. Rules: services/gateway/internal/routing/doc.go.",
+  "note_base_secret_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "cases": [
+    {
+      "name": "short_prompt_has_no_cut_and_no_home",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000001",
+        "cache_salt": "salt-a",
+        "day": "2026-12-02",
+        "context_tokens": 131072,
+        "max_tokens": 4096,
+        "media_allowance": 1000,
+        "conversation": "conv-1",
+        "tools": [],
+        "messages": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "value": "hello there"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "chars": 15,
+        "prompt_tokens": 5,
+        "prefix": [],
+        "depths": [],
+        "notes": [],
+        "home": null
+      }
+    },
+    {
+      "name": "english_one_cut_at_1024",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000001",
+        "cache_salt": "salt-a",
+        "day": "2026-12-02",
+        "context_tokens": 131072,
+        "max_tokens": 4096,
+        "media_allowance": 1000,
+        "tools": [],
+        "messages": [
+          {
+            "role": "system",
+            "parts": [
+              {
+                "type": "text",
+                "value": "You are a careful assistant. ",
+                "repeat": 120
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "value": "Summarise the above."
+              }
+            ]
+          }
+        ],
+        "boxes": [
+          {
+            "id": "box-1",
+            "weight": 9000
+          },
+          {
+            "id": "box-2",
+            "weight": 9000
+          },
+          {
+            "id": "box-3",
+            "weight": 4500
+          },
+          {
+            "id": "box-4",
+            "weight": 900
+          },
+          {
+            "id": "box-5",
+            "weight": 9000
+          },
+          {
+            "id": "box-6",
+            "weight": 18000
+          }
+        ]
+      },
+      "expected": {
+        "chars": 3510,
+        "prompt_tokens": 1170,
+        "prefix": [
+          {
+            "fp": "d4df880eb6e394fba922f12458cd63d9",
+            "msg": 0,
+            "end": 3066
+          }
+        ],
+        "depths": [
+          1024
+        ],
+        "notes": [
+          "63af4e6574afe8c26695d2abfb9c6c8b"
+        ],
+        "home": "2e766159b4d1e675dd99e48c582422047f1c83aa5154e36a25cf72833d7ca9e5",
+        "homes": [
+          "box-6",
+          "box-1",
+          "box-2",
+          "box-5"
+        ]
+      }
+    },
+    {
+      "name": "japanese_with_tools_two_cuts",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000002",
+        "cache_salt": "salt-b",
+        "day": "2026-12-02",
+        "context_tokens": 131072,
+        "max_tokens": 1000,
+        "media_allowance": 1000,
+        "tools": [
+          "{\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"parameters\":{\"type\":\"object\"}}}"
+        ],
+        "messages": [
+          {
+            "role": "system",
+            "parts": [
+              {
+                "type": "text",
+                "value": "\u65e5\u672c\u8a9e\u306e\u9577\u3044\u8aac\u660e\u6587\u3067\u3059\u3002",
+                "repeat": 400
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "value": "\u8cea\u554f\uff1a",
+                "repeat": 600
+              },
+              {
+                "type": "text",
+                "value": "\u6700\u5f8c"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "chars": 6691,
+        "prompt_tokens": 6632,
+        "prefix": [
+          {
+            "fp": "480b447ccaf8f8565483e525ea7a4bb7",
+            "msg": 0,
+            "end": 2987
+          },
+          {
+            "fp": "2eaea24b45bdaaa3a5890bf6e2b079bc",
+            "msg": 1,
+            "end": 1255
+          }
+        ],
+        "depths": [
+          1024,
+          2048
+        ],
+        "notes": [
+          "10b8064ae7ff0d7763a61d53324662a7",
+          "6b436e33febdf9eadc555c1249f7df0d"
+        ],
+        "home": "80355cb9a95cde4776448a7cfd6ca439ce19d595e8494129ebbba2e7714770af"
+      }
+    },
+    {
+      "name": "conversation_id_sets_home",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000002",
+        "cache_salt": "salt-b",
+        "day": "2026-12-03",
+        "context_tokens": 131072,
+        "max_tokens": 1000,
+        "media_allowance": 1000,
+        "conversation": "chat-42",
+        "tools": [],
+        "messages": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "value": "abcdefghij",
+                "repeat": 400
+              }
+            ]
+          }
+        ],
+        "boxes": [
+          {
+            "id": "box-1",
+            "weight": 1
+          },
+          {
+            "id": "box-2",
+            "weight": 1
+          },
+          {
+            "id": "box-3",
+            "weight": 1
+          },
+          {
+            "id": "box-4",
+            "weight": 1
+          },
+          {
+            "id": "box-5",
+            "weight": 1
+          }
+        ]
+      },
+      "expected": {
+        "chars": 4004,
+        "prompt_tokens": 1335,
+        "prefix": [
+          {
+            "fp": "896dafd9871dafdad6287cdfdbd9a539",
+            "msg": 0,
+            "end": 3068
+          }
+        ],
+        "depths": [
+          1024
+        ],
+        "notes": [
+          "ffbcaae813dde97c268a77abfe10fd36"
+        ],
+        "home": "976c4fe5b8253e8da1033ad72e730ec05fe1a815c96c50bff9df301c255d0dd0",
+        "homes": [
+          "box-1",
+          "box-3",
+          "box-5",
+          "box-4"
+        ]
+      }
+    },
+    {
+      "name": "escapes_surrogates_and_lone_surrogate",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000003",
+        "cache_salt": "salt-c",
+        "day": "2026-12-02",
+        "context_tokens": 131072,
+        "max_tokens": 4096,
+        "media_allowance": 765,
+        "tools": [],
+        "messages": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "json": "\"caf\\u00e9 \\ud83d\\ude00 a\\/b \\ud800 \"",
+                "repeat": 400
+              },
+              {
+                "type": "media",
+                "json": "\"data:image/png;base64,iVBORw0KGgo\\/AAAA+\\/\\/8=\""
+              },
+              {
+                "type": "text",
+                "value": "what is in the picture?"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "chars": 5227,
+        "prompt_tokens": 3308,
+        "prefix": [
+          {
+            "fp": "adb19c7df67f7a31272509661af6c1af",
+            "msg": 0,
+            "end": 3068
+          }
+        ],
+        "depths": [
+          1024
+        ],
+        "notes": [
+          "e10f2b01cbe0538a3c02ce54acc78f05"
+        ],
+        "home": "0c5be541754210e36a4f074bf3ad3b354ec5159d4abff26fcf78f10f15fa5e58"
+      }
+    },
+    {
+      "name": "slash_escape_hashes_like_plain_slash",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000003",
+        "cache_salt": "salt-c",
+        "day": "2026-12-02",
+        "context_tokens": 131072,
+        "max_tokens": 4096,
+        "media_allowance": 765,
+        "tools": [],
+        "messages": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "value": "caf\u00e9 \ud83d\ude00 a/b \ufffd ",
+                "repeat": 400
+              },
+              {
+                "type": "media",
+                "value": "data:image/png;base64,iVBORw0KGgo/AAAA+//8="
+              },
+              {
+                "type": "text",
+                "value": "what is in the picture?"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "chars": 5227,
+        "prompt_tokens": 3308,
+        "prefix": [
+          {
+            "fp": "adb19c7df67f7a31272509661af6c1af",
+            "msg": 0,
+            "end": 3068
+          }
+        ],
+        "depths": [
+          1024
+        ],
+        "notes": [
+          "e10f2b01cbe0538a3c02ce54acc78f05"
+        ],
+        "home": "0c5be541754210e36a4f074bf3ad3b354ec5159d4abff26fcf78f10f15fa5e58"
+      }
+    },
+    {
+      "name": "image_before_the_cut_counts_image_after_does_not",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000004",
+        "cache_salt": "salt-d",
+        "day": "2026-12-02",
+        "context_tokens": 131072,
+        "max_tokens": 4096,
+        "media_allowance": 765,
+        "tools": [],
+        "messages": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "media",
+                "value": "data:image/jpeg;base64,AAAA"
+              },
+              {
+                "type": "text",
+                "value": "x",
+                "repeat": 3200
+              },
+              {
+                "type": "media",
+                "value": "data:image/jpeg;base64,BBBB"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "chars": 3204,
+        "prompt_tokens": 2598,
+        "prefix": [
+          {
+            "fp": "f9850bf2abd1563044d7157a5c0ebc8a",
+            "msg": 0,
+            "end": 3068
+          }
+        ],
+        "depths": [
+          1024
+        ],
+        "notes": [
+          "c0c4047cf0567a6946b8d49424949720"
+        ],
+        "home": "745ad21eefc09b33e86294971393af16b674e7936139b4d765d14c2fc98b8938"
+      }
+    },
+    {
+      "name": "cut_inside_tools_snaps_to_first_message",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000005",
+        "cache_salt": "salt-e",
+        "day": "2026-12-02",
+        "context_tokens": 131072,
+        "max_tokens": 4096,
+        "media_allowance": 765,
+        "tools": [
+          "{\"type\":\"function\",\"function\":{\"name\":\"big\",\"description\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"}}"
+        ],
+        "messages": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "value": "y",
+                "repeat": 4000
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "chars": 7566,
+        "prompt_tokens": 2522,
+        "prefix": [
+          {
+            "fp": "8fe1c11915ed09c41a86663f65924d4c",
+            "msg": 0,
+            "end": 0
+          },
+          {
+            "fp": "37d6e5b45c46262121d2ea2150b3c6b8",
+            "msg": 0,
+            "end": 2578
+          }
+        ],
+        "depths": [
+          1024,
+          2048
+        ],
+        "notes": [
+          "959c48c201b1bceb6fbd06d041c9a09e",
+          "b79025f42d2c900d7099a7f1d02b25ee"
+        ],
+        "home": "e35051998242327a53593fa453987c2986f1650a1e5d1b1f36c0e53bb0b0885f"
+      }
+    },
+    {
+      "name": "context_limit_stops_the_cuts_and_caps_the_estimate",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000006",
+        "cache_salt": "salt-f",
+        "day": "2026-12-02",
+        "context_tokens": 2048,
+        "max_tokens": 1000,
+        "media_allowance": 765,
+        "tools": [],
+        "messages": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "value": "z",
+                "repeat": 30000
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "chars": 30004,
+        "prompt_tokens": 1048,
+        "prefix": [
+          {
+            "fp": "d0e74cbccae12aa3f206cf3592c06455",
+            "msg": 0,
+            "end": 3068
+          },
+          {
+            "fp": "43808fd6ffb21ccb19e214da58e63db4",
+            "msg": 0,
+            "end": 6140
+          }
+        ],
+        "depths": [
+          1024,
+          2048
+        ],
+        "notes": [
+          "0c1e3c53bcf68d797f3e873201b5cf3d",
+          "24886c1e753e54c7c7dd1a6bf4bfca26"
+        ],
+        "home": "ee7a45f3fbf2ceaff9842bd0f6153fa470a321d43a614b7744317f1e36b70476"
+      }
+    },
+    {
+      "name": "tool_calls_cut_moves_to_next_message",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000001",
+        "cache_salt": "salt-a",
+        "day": "2026-12-02",
+        "context_tokens": 131072,
+        "max_tokens": 4096,
+        "media_allowance": 1000,
+        "conversation": "conv-1",
+        "tools": [],
+        "messages": [
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "value": "run the tool"
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "parts": [
+              {
+                "type": "whole",
+                "value": "[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"search\",\"arguments\":\"{\\\"q\\\":\\\"",
+                "repeat": 1
+              },
+              {
+                "type": "whole",
+                "value": "x",
+                "repeat": 4000
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "parts": [
+              {
+                "type": "text",
+                "value": "result ",
+                "repeat": 600
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "parts": [
+              {
+                "type": "text",
+                "value": "thanks"
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "chars": 8323,
+        "prompt_tokens": 2775,
+        "prefix": [
+          {
+            "fp": "52eb829f55ca1edd77b1abcaa4f018be",
+            "msg": 2,
+            "end": 0
+          },
+          {
+            "fp": "81ed2a164b7c35e7dbde4cc893b6f779",
+            "msg": 2,
+            "end": 2031
+          }
+        ],
+        "depths": [
+          1024,
+          2048
+        ],
+        "notes": [
+          "dfab2b698d75e3992d1fc79d82125ffe",
+          "ad93e837729dab946b3107fa50849e77"
+        ],
+        "home": "3ba5756635e8b651df40e2665c49ea620605da7506f38472c7519d0cc1c589f7"
+      }
+    },
+    {
+      "name": "tool_calls_before_text_not_in_end",
+      "input": {
+        "customer": "0190a000-0000-7000-8000-000000000001",
+        "cache_salt": "salt-a",
+        "day": "2026-12-02",
+        "context_tokens": 131072,
+        "max_tokens": 4096,
+        "media_allowance": 1000,
+        "conversation": "conv-1",
+        "tools": [],
+        "messages": [
+          {
+            "role": "assistant",
+            "parts": [
+              {
+                "type": "whole",
+                "value": "[{\"id\":\"call_9\"}]"
+              },
+              {
+                "type": "text",
+                "value": "a",
+                "repeat": 4000
+              }
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "chars": 4026,
+        "prompt_tokens": 1342,
+        "prefix": [
+          {
+            "fp": "9cd05db5f534ced2123e3c78a6df4abf",
+            "msg": 0,
+            "end": 3046
+          }
+        ],
+        "depths": [
+          1024
+        ],
+        "notes": [
+          "040773673cceae6c562cfd5c6d0edaf2"
+        ],
+        "home": "3ba5756635e8b651df40e2665c49ea620605da7506f38472c7519d0cc1c589f7"
+      }
+    }
+  ]
+}

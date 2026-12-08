@@ -1,0 +1,18 @@
+[package]
+name = "trishool-receipts"
+description = "Checks Trishool's signed receipts (v1, v2 and Phala ACI) on the customer's machine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
