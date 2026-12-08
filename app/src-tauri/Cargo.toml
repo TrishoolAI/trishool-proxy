@@ -1,0 +1,29 @@
+[package]
+name = "trishool-proxy-app"
+description = "Trishool Proxy's desktop app: a thin Tauri shell over trishool-proxy-core."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "trishool_proxy_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+trishool-proxy-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# All MIT OR Apache-2.0. Used from Rust only: the window gets no permission for them.
+tauri-plugin-opener = "2"
+tauri-plugin-clipboard-manager = "2"
+tauri-plugin-autostart = "2"
+
+[lints]
+workspace = true

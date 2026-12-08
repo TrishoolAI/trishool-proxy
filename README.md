@@ -1,0 +1,104 @@
+# Trishool Proxy
+
+Seal your AI requests so only verified secure hardware can read them.
+
+Your tools (Claude Code, Codex, OpenCode, anything that speaks the OpenAI or Anthropic API)
+talk to a **Local API** on your computer. For every request the proxy:
+
+```text
+ your tool ──► Local API (local token) ──► ask the Trishool gateway for a route
+                                       ──► prove that hardware is genuine and runs the approved release
+                                       ──► seal the request so only that hardware can open it
+                                       ──► send; open the sealed answer here; check its signed receipt
+```
+
+Trishool's gateway carries the sealed bytes but can't read them. If anything can't be proven,
+nothing is sent: there is no fallback to plain requests.
+
+Three ways to run it, one core:
+
+| | For | Secrets |
+|---|---|---|
+| Desktop app (`app/`) | Mac, Windows, Linux | OS keychain |
+| `trishool-proxy` command | servers, scripts | OS keychain, or an owner-only file |
+| Docker image | containers | owner-only file in `/data` |
+
+## Command line
+
+```bash
+cargo install --path crates/cli          # or: cargo build --release -p trishool-proxy-cli
+trishool-proxy login                     # hidden prompt; or: echo "$KEY" | trishool-proxy login --stdin
+trishool-proxy serve                     # Local API at http://127.0.0.1:8787/v1, protection on
+trishool-proxy token show --reveal       # the local token your tools use
+```
+
+| Command | Does |
+|---|---|
+| `serve` (`start`) | Runs the Local API and protection until stopped; retries every 30 s while failed or offline |
+| `status` | Protected or not, endpoint, masked token. Exit 0 protected, 2 not |
+| `login` / `logout` | Save or forget the API key (never an argument, never printed) |
+| `token show [--reveal] [--agent ID]`, `token rotate` | The local token; rotating updates connected agents |
+| `models` | Models your key can use; only sealed ones work |
+| `usage`, `usage export [PATH] --format csv\|json`, `usage clear --yes` | History: counts only, never content |
+| `receipt ID` | One request's signed receipt and its checks |
+| `agents list`, `agents connect ID [--model M] [--dry-run] [--revision R]`, `agents disconnect ID` | Point coding agents at the proxy, each with its own token |
+| `doctor` | Every step, including which hardware was proven |
+| `settings show`, `settings set KEY VALUE`, `settings reset` | Settings (`--json` everywhere) |
+
+`--home DIR` (or `TRISHOOL_PROXY_HOME`) keeps everything in one folder.
+
+## Docker
+
+```bash
+docker build -t trishool-proxy .
+docker run -d --name trishool-proxy \
+  -p 127.0.0.1:8787:8787 -v trishool-proxy:/data \
+  -e TRISHOOL_API_KEY="$KEY" \
+  -e TRISHOOL_CLIENT_HOSTS=trishool-proxy \
+  -e TRISHOOL_ADMISSION_OS_IMAGE_HASH=... -e TRISHOOL_ADMISSION_COMPOSE_HASHES=... \
+  -e TRISHOOL_ADMISSION_APP_ID=... -e TRISHOOL_ADMISSION_KEY_PROVIDER_ID=... \
+  trishool-proxy
+docker exec trishool-proxy trishool-proxy token show --reveal
+```
+
+- Publish the port on `127.0.0.1` and use the **same port** inside and out: the proxy checks the
+  `Host` header against its own port.
+- Other containers reach it by name: list that name in `TRISHOOL_CLIENT_HOSTS`.
+- The container is healthy only while protected. It runs as a non-root user.
+
+## Settings from the environment
+
+| Variable | Meaning |
+|---|---|
+| `TRISHOOL_API_KEY` | API key; wins over the saved one and is never written |
+| `TRISHOOL_LOCAL_TOKEN` | Use this local token instead of a random one |
+| `TRISHOOL_PROXY_HOME` | One folder for config and data |
+| `TRISHOOL_SECRETS=file` | Owner-only file instead of the keychain |
+| `TRISHOOL_GATEWAY` | Gateway URL |
+| `TRISHOOL_PORT`, `TRISHOOL_LISTEN` | Local API port and bind address |
+| `TRISHOOL_ALLOW_NETWORK_ACCESS=1` | Allow a non-loopback bind |
+| `TRISHOOL_CLIENT_HOSTS` | Extra `Host` values, comma-separated |
+| `TRISHOOL_E2E_HINT=0` | Don't send the keyed prefix hint |
+| `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
+| `TRISHOOL_ADMISSION_*` | The approved release: `OS_IMAGE_HASH`, `COMPOSE_HASHES`, `APP_ID`, `KEY_PROVIDER_ID`, `TCB_STATUSES`, `TEE_VARIANTS` |
+| `TRISHOOL_LOG` | Log filter, e.g. `info` |
+
+## What is never kept, logged or shown
+
+Prompts, answers, sealed plaintext, one-time keys, the API key (only its last 4 characters are
+shown), local tokens (masked unless revealed), the hint key, and the gateway's route tokens.
+
+The Local API refuses: a missing or wrong local token (401), any browser `Origin` (403), a `Host`
+that isn't this machine or an allowed client host (421), and every request while not protected
+(503). It listens on `127.0.0.1` unless network access is allowed.
+
+## Develop
+
+```bash
+cargo test --workspace                  # core, attestation, receipts, end-to-end
+cd app && npm install && npm run tauri dev
+cd app && npm run mockup                # the design mockup, one HTML file
+```
+
+The end-to-end tests (`crates/core/tests/e2e.rs`) run the whole sealed path against a fake
+gateway and fake sealed boxes, with no network.

@@ -15,9 +15,17 @@ base64.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
+tokio = { workspace = true }
+rand.workspace = true
+# MessagePack reader for dstack's attestation (the RTMR3 runtime events). MIT.
+rmpv = "1.3"
+# NVIDIA NRAS token check (ES384 against NVIDIA's JWKS). Pure-Rust crypto: no OpenSSL, no C. MIT.
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
 
 [dev-dependencies]
 tokio.workspace = true
+jsonwebtoken = { version = "10", features = ["rust_crypto", "use_pem"] }
+wiremock = "0.6"
 
 [lints]
 workspace = true

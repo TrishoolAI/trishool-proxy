@@ -1,15 +1,44 @@
 //! A customer's check of one box's proof (port of the platform's
 //! `features/admission/customer_proof.py`). Fails closed: any doubt is a [`Refused`].
 //!
-//! STUB: the public API below is fixed; the body is being ported.
+//! The box answers `/attest` for the customer's own nonce. The binding is the ACI statement
+//! `{keyset_digest, nonce, purpose}`: report_data is its SHA-256 then 32 zero bytes, and the GPU
+//! nonce is the same SHA-256. The CPU proof goes through dstack-verifier ([`CpuVerifier`]) with
+//! the platform's join-check rules (OS image, compose, app id, our dstack-kms, TCB). The GPUs:
+//! a box built after 7 Dec 2026 sends `gpu` as "" and is proven by dstack's boot record inside
+//! the `attestation` body, checked against the measured RTMR3 event; an older box's GPU
+//! evidence goes through NVIDIA NRAS ([`GpuVerifier`]). With the card's bytes, its hash must
+//! equal `keyset_digest` and its keys are returned.
+//!
+//! Ready-made verifiers: [`DstackVerifierHttp`] (a dstack-verifier service) and [`NrasClient`].
 
 use std::future::Future;
 use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
+
+mod binding;
+mod dstack;
+mod nras;
+mod retry;
+mod rules;
+
+pub use binding::{PURPOSE, SECONDS_BELOW, binding, not_after_ms, statement};
+pub use dstack::{DSTACK_VERIFIER_DEADLINE, DstackVerifierHttp};
+pub use nras::{
+    Clock, NRAS_ATTEST_DEADLINE, NRAS_ATTEST_URL, NRAS_KEYS_DEADLINE,
+    NRAS_KEYS_REFETCH_GAP_SECONDS, NRAS_KEYS_URL, NrasClient,
+};
+pub use rules::GOOGLE_TDX;
+
+use rules::{boot_gpu_claims, check_cpu, gpu_passed, refused, same_bytes};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The GPU evidence format of boxes from before 7 Dec 2026 (checked with NRAS).
+pub const GPU_FORMAT: &str = "nvidia-nvattest-collect-evidence-json-v1";
+const RESULT_FIELDS: [&str; 4] = ["attestation", "info", "gpu", "keyset_digest"];
 
 /// The box release we admit. Hex compared without case or `0x`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,7 +50,8 @@ pub struct ApprovedRelease {
     /// dstack-verifier `tee_variant`s accepted. Empty = Google TDX only.
     #[serde(default)]
     pub tee_variants: Vec<String>,
-    /// TCB statuses accepted. Empty = any (still shown).
+    /// TCB statuses accepted. Empty = any (still shown). The platform's default is
+    /// `["UpToDate"]`: pass that unless the customer chose otherwise.
     #[serde(default)]
     pub tcb_statuses: Vec<String>,
 }
@@ -48,8 +78,10 @@ pub struct Verdict {
     pub gpu_count: usize,
     pub tcb_status: Option<String>,
     pub not_after_ms: Option<u64>,
-    /// Facts for the UI's box-proof panel (os_image_hash, compose_hash, app_id, key_provider_id,
-    /// tee_variant, keyset_digest...). Never secrets.
+    /// Facts for the UI's box-proof panel: os_image_hash, compose_hash, app_id,
+    /// key_provider_id, tee_variant, tcb_status, advisory_ids, keyset_digest, the card
+    /// subject's release / model_release_id / replica / manifest_hash, gpu_count, gpu_proof
+    /// (`boot_record` or `nras`), card_checked. Never secrets or keys.
     pub facts: Value,
 }
 
@@ -60,19 +92,235 @@ pub trait CpuVerifier: Send + Sync {
 
 /// Checks GPU evidences (old boxes) with NVIDIA NRAS: one claims object per GPU.
 pub trait GpuVerifier: Send + Sync {
-    fn verify<'a>(&'a self, evidences: &'a [Value], nonce_hex: &'a str)
-    -> BoxFut<'a, Result<Vec<Value>, Refused>>;
+    fn verify<'a>(
+        &'a self,
+        evidences: &'a [Value],
+        nonce_hex: &'a str,
+    ) -> BoxFut<'a, Result<Vec<Value>, Refused>>;
 }
 
-/// Checks a box's `attest_result` for the customer's own `nonce` (64 hex).
+/// Checks a box's `attest_result` for the customer's own `nonce` (64 lowercase hex, not all
+/// zeros). With `card` (the card's exact bytes) its keys come back in the verdict.
 pub async fn check(
-    _answer: &Value,
-    _nonce: &str,
-    _card: Option<&[u8]>,
-    _release: &ApprovedRelease,
-    _cpu: &dyn CpuVerifier,
-    _gpu: &dyn GpuVerifier,
-    _now_ms: u64,
+    answer: &Value,
+    nonce: &str,
+    card: Option<&[u8]>,
+    release: &ApprovedRelease,
+    cpu: &dyn CpuVerifier,
+    gpu: &dyn GpuVerifier,
+    now_ms: u64,
 ) -> Result<Verdict, Refused> {
-    Err(Refused::new("not_implemented"))
+    let good_nonce = nonce.len() == 64
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && nonce.bytes().any(|b| b != b'0');
+    if !good_nonce {
+        return Err(refused("bad_nonce"));
+    }
+    let fields = answer.as_object().filter(|a| {
+        RESULT_FIELDS
+            .iter()
+            .all(|name| a.get(*name).is_some_and(Value::is_string))
+    });
+    let Some(fields) = fields else {
+        return Err(refused("bad_result"));
+    };
+    let text = |name: &str| fields.get(name).and_then(Value::as_str).unwrap_or_default();
+    let keyset_digest = text("keyset_digest");
+    let parsed_card = match card {
+        Some(card) => Some(read_card(card, keyset_digest, now_ms)?),
+        None => None,
+    };
+    let report = binding(&statement(keyset_digest, nonce));
+    let attest_body = load(text("attestation"))?;
+    let attestation_hex = match attest_body.get("attestation") {
+        Some(Value::String(hex)) if !hex.is_empty() => hex.to_lowercase(),
+        _ => return Err(refused("bad_result")),
+    };
+    let attestation_hex = attestation_hex
+        .strip_prefix("0x")
+        .unwrap_or(&attestation_hex)
+        .to_string();
+    let gpu_body = text("gpu");
+    let evidences = if gpu_body.is_empty() {
+        None
+    } else {
+        Some(gpu_evidences(gpu_body)?)
+    };
+
+    let cpu_answer = cpu.verify(&attestation_hex).await?;
+    check_cpu(&cpu_answer, &report, release)?;
+    let claims = match &evidences {
+        None => boot_gpu_claims(attest_body.get("boottime_gpu_evidence"), &attestation_hex)?,
+        Some(evidences) => gpu.verify(evidences, &hex::encode(report)).await?,
+    };
+    if claims.is_empty() || !claims.iter().all(gpu_passed) {
+        return Err(refused("gpu_proof_invalid"));
+    }
+
+    let details = cpu_answer.get("details").cloned().unwrap_or(Value::Null);
+    let tcb_status = details
+        .get("tcb_status")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let card_text = |name: &str| {
+        parsed_card
+            .as_ref()
+            .and_then(|c| c.fields.get(name))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let subject = parsed_card
+        .as_ref()
+        .map(|c| {
+            c.fields
+                .get("subject")
+                .cloned()
+                .unwrap_or_else(|| json!({}))
+        })
+        .unwrap_or_else(|| json!({}));
+    let proof = if evidences.is_some() {
+        "nras"
+    } else {
+        "boot_record"
+    };
+    let facts = facts(
+        &details,
+        keyset_digest,
+        &subject,
+        claims.len(),
+        proof,
+        parsed_card.is_some(),
+    );
+    tracing::info!(gpus = claims.len(), proof, "attest.passed");
+    Ok(Verdict {
+        e2e_key: card_text("e2e_key"),
+        receipt_key: card_text("receipt_key"),
+        subject,
+        gpu_count: claims.len(),
+        tcb_status,
+        not_after_ms: parsed_card.as_ref().map(|c| c.not_after_ms),
+        facts,
+    })
+}
+
+struct Card {
+    fields: Map<String, Value>,
+    not_after_ms: u64,
+}
+
+/// The card, if its SHA-256 is the box's `keyset_digest` and it has not expired.
+fn read_card(card: &[u8], keyset_digest: &str, now_ms: u64) -> Result<Card, Refused> {
+    use sha2::{Digest, Sha256};
+    let expected = format!("sha256:{}", hex::encode(Sha256::digest(card)));
+    if !same_bytes(expected.as_bytes(), keyset_digest.as_bytes()) {
+        return Err(refused("card_mismatch"));
+    }
+    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(card) else {
+        return Err(refused("card_mismatch"));
+    };
+    // Python's int: a whole JSON number (bools count as 0 and 1).
+    let not_after: i128 = match fields.get("not_after") {
+        Some(Value::Bool(b)) => i128::from(*b),
+        Some(Value::Number(n)) if n.is_i64() => n.as_i64().map(i128::from).unwrap_or_default(),
+        Some(Value::Number(n)) if n.is_u64() => n.as_u64().map(i128::from).unwrap_or_default(),
+        _ => return Err(refused("card_mismatch")),
+    };
+    let ms = if not_after < i128::from(SECONDS_BELOW) {
+        not_after * 1000
+    } else {
+        not_after
+    };
+    if ms <= i128::from(now_ms) {
+        return Err(refused("card_expired"));
+    }
+    let not_after_ms = u64::try_from(ms).unwrap_or(u64::MAX);
+    Ok(Card {
+        fields,
+        not_after_ms,
+    })
+}
+
+/// A JSON object sent as text inside the box's answer.
+fn load(text: &str) -> Result<Map<String, Value>, Refused> {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err(refused("bad_result")),
+    }
+}
+
+/// The NVIDIA evidence list in an old box's AttestGpu body (hex of a JSON list).
+fn gpu_evidences(gpu_body: &str) -> Result<Vec<Value>, Refused> {
+    let body = load(gpu_body)?;
+    let Some(Value::Array(bundles)) = body.get("bundles") else {
+        return Err(refused("bad_result"));
+    };
+    for bundle in bundles {
+        let Some(bundle) = bundle.as_object() else {
+            continue;
+        };
+        let ours = bundle.get("vendor").and_then(Value::as_str) == Some("nvidia")
+            && bundle.get("format").and_then(Value::as_str) == Some(GPU_FORMAT);
+        if !ours {
+            continue;
+        }
+        let evidence = match bundle.get("evidence") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) => text.clone(),
+            Some(_) => return Err(refused("bad_result")),
+        };
+        let bytes = rules::py_fromhex(&evidence).ok_or_else(|| refused("bad_result"))?;
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(Value::Array(evidences)) if !evidences.is_empty() => return Ok(evidences),
+            Ok(_) => continue,
+            Err(_) => return Err(refused("bad_result")),
+        }
+    }
+    Err(refused("bad_result"))
+}
+
+/// The proof's public facts for the UI. Only text and counts; never keys.
+fn facts(
+    details: &Value,
+    keyset_digest: &str,
+    subject: &Value,
+    gpu_count: usize,
+    proof: &str,
+    card_checked: bool,
+) -> Value {
+    let text = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .map_or(Value::Null, |s| json!(s))
+    };
+    let app_info = details.get("app_info");
+    let key_provider = details.get("key_provider");
+    let advisories = details
+        .get("advisory_ids")
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .filter(|id| id.is_string())
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({
+        "os_image_hash": text(app_info.and_then(|a| a.get("os_image_hash"))),
+        "compose_hash": text(app_info.and_then(|a| a.get("compose_hash"))),
+        "app_id": text(app_info.and_then(|a| a.get("app_id"))),
+        "key_provider_id": text(key_provider.and_then(|k| k.get("id"))),
+        "tee_variant": text(details.get("tee_variant")),
+        "tcb_status": text(details.get("tcb_status")),
+        "advisory_ids": advisories,
+        "keyset_digest": keyset_digest,
+        "release": text(subject.get("release")),
+        "model_release_id": text(subject.get("model_release_id")),
+        "replica": text(subject.get("replica")),
+        "manifest_hash": text(subject.get("manifest_hash")),
+        "gpu_count": gpu_count,
+        "gpu_proof": proof,
+        "card_checked": card_checked,
+    })
 }

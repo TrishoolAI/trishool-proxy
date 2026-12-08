@@ -1,0 +1,26 @@
+/* The live window around the approved pages (proxy.css): page basics, the toast, the first-load and
+   error-boundary notes. Not used by the mockup. */
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #root { height: 100%; }
+body {
+  margin: 0; overflow: hidden; background: var(--surface-0); color: var(--fg);
+  font: 400 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", Cantarell, Ubuntu, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none; cursor: default;
+}
+input, textarea, select { user-select: text; -webkit-user-select: text; }
+:focus-visible { outline: 2px solid var(--focus-outline); outline-offset: 2px; }
+::selection { background: var(--signal); color: var(--on-signal); }
+svg { flex: none; }
+
+.px-toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 60; max-width: min(560px, calc(100% - 48px));
+  padding: 10px 14px; border-radius: 12px; background: var(--surface-3); color: var(--fg); border: 0.5px solid var(--line-2);
+  box-shadow: 0 12px 30px rgba(0,0,0,.3); font-size: 13px; font-weight: 500; }
+.px-toast--bad { color: var(--status-stop); }
+/* Dialogs and the toast sit outside .px, so they take the font from here. */
+.px-scrim button, .px-toast button { font: inherit; color: inherit; }
+.px-guard { max-width: 520px; margin: 40px auto; padding: 16px; border-radius: 14px; background: var(--surface-1); border: 0.5px solid var(--status-stop-line); font-size: 13px; }
+.px-guard b { display: block; font-size: 14px; margin-bottom: 4px; }
+.px-guard p { margin: 0 0 12px; color: var(--fg-muted); }
+.px-boot { height: 100%; display: grid; place-items: center; text-align: center; padding: 32px; color: var(--fg-muted);
+  font-size: 13px; }
+.px-boot b { display: block; color: var(--fg); font-size: 15px; margin-bottom: 6px; }

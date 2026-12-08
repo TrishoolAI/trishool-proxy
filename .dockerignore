@@ -1,0 +1,7 @@
+target
+app
+!app/src-tauri/Cargo.toml
+**/node_modules
+.git
+*.log
+.env
