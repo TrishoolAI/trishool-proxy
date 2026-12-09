@@ -85,6 +85,12 @@ struct Gw {
     card_seed: Mutex<Option<[u8; 32]>>,
     /// Answer the operator card route with this status instead of the card.
     card_status: Mutex<Option<u16>>,
+    /// Answers carry a box-signed v2 receipt (bound to a kept proof at `/v1/attestations/{id}`).
+    sign_receipts: AtomicBool,
+    /// The signed receipt names another answer than the one sent: its hashes check fails.
+    receipt_for_other_answer: AtomicBool,
+    /// The stream breaks: a `failed` line with this code after the first piece.
+    stream_fails_with: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -259,13 +265,104 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
         vec![TestBox::seal_answer(&plaintext, &answer).unwrap()]
     };
     let mut out = String::new();
-    for e in events {
+    let fails_with = lock(&gw.stream_fails_with).clone().filter(|_| stream);
+    for (i, e) in events.into_iter().enumerate() {
         out.push_str(&json!({"type": "chunk", "data": e.to_string()}).to_string());
         out.push('\n');
+        if let Some(code) = &fails_with
+            && i == 1
+        {
+            out.push_str(&json!({"type": "failed", "code": code}).to_string());
+            out.push('\n');
+            break;
+        }
     }
-    out.push_str(&json!({"type": "done", "receipt": null}).to_string());
-    out.push('\n');
-    ([("content-type", "application/x-ndjson")], out).into_response()
+    if fails_with.is_none() {
+        let receipt = if gw.sign_receipts.load(Ordering::SeqCst) {
+            let text = if gw.receipt_for_other_answer.load(Ordering::SeqCst) {
+                "Hello from another box"
+            } else {
+                ANSWER
+            };
+            signed_receipt(&id, &plaintext, &blob, text)
+        } else {
+            Value::Null
+        };
+        out.push_str(&json!({"type": "done", "receipt": receipt}).to_string());
+        out.push('\n');
+    }
+    (
+        [
+            ("content-type", "application/x-ndjson"),
+            ("x-receipt-id", RECEIPT_ID),
+        ],
+        out,
+    )
+        .into_response()
+}
+
+const RECEIPT_ID: &str = "rcpt-01JF0000000000000000000042";
+const PROOF_NONCE: &str = "b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8b8";
+
+/// The fake box's session key: it signs receipts; its kept proof names it.
+fn session_key() -> SigningKey {
+    SigningKey::from_bytes(&[7u8; 32])
+}
+
+fn session_text() -> String {
+    URL_SAFE_NO_PAD.encode(session_key().verifying_key().to_bytes())
+}
+
+fn proof_id() -> String {
+    hex::encode(trishool_receipts::report_data(PROOF_NONCE, &session_text(), None).unwrap())
+}
+
+/// `GET /v1/attestations/{id}`: the kept proof the receipt names (public).
+async fn gw_attestation(Path(id): Path<String>) -> Response {
+    if id != proof_id() {
+        return gw_error(404, "not_found");
+    }
+    axum::Json(json!({"session_key": session_text(), "nonce": PROOF_NONCE,
+        "model_release_id": null, "verdict": "pass", "checked_at": "2026-01-01T00:00:00+00:00",
+        "revoked_at": null, "attestation_id": id}))
+    .into_response()
+}
+
+/// A box-signed v2 receipt for this sealed request and an answer with `text`.
+fn signed_receipt(server_id: &str, plaintext: &[u8], blob: &[u8], text: &str) -> Value {
+    let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
+    let opened: Value = serde_json::from_slice(plaintext).unwrap();
+    let response_pk = STANDARD
+        .decode(opened["e2e_response_pk"].as_str().unwrap())
+        .unwrap();
+    let now = trishool_proxy_core::usage::now_ms();
+    let mut r = json!({
+        "v": 2, "kind": "trishool-receipt", "receipt_id": RECEIPT_ID,
+        "request_id": format!("chatcmpl-{}", "0".repeat(32)),
+        "endpoint": "/v1/chat/completions", "method": "POST", "status": 200,
+        "outcome": "completed", "finish_reason": "stop", "served_at": now,
+        "times": {"received_at": now, "first_token_at": now, "finished_at": now},
+        "model": "sealed-model", "model_release_id": "rel-1",
+        "weights_manifest_hash": format!("sha256:{}", "cd".repeat(32)),
+        "usage": {"prompt_tokens": 9, "cached_tokens": 0, "completion_tokens": 5},
+        "req_sha256": sha(plaintext),
+        "resp_sha256": trishool_receipts::answer_sha256(text, None).unwrap(),
+        "caller": null,
+        "served": {"zdr": true, "tee": "tdx+h100-cc", "trust": "hardware", "sealed": true},
+        "box": {"server_id": server_id, "box_release_id": "r1", "attestation_id": proof_id()},
+        "session_id": format!("sha256:{}", proof_id()),
+        "workload_keyset_digest": null,
+        "e2ee": {"scheme": "mlkem768-hkdf-sha256-chacha20poly1305-gzip",
+            "e2ee_key_id": format!("mlkem768:{}", "ab".repeat(16)),
+            "kem_ct_sha256": sha(&blob[..1088]), "request_blob_sha256": sha(blob),
+            "response_key_sha256": sha(&response_pk), "response_sealed": true},
+        "toploc_commitment": null,
+    });
+    let key = session_key();
+    r["key_id"] = json!(trishool_receipts::key_id(&key.verifying_key().to_bytes()));
+    let signed = trishool_receipts::v2::signed_bytes(r.as_object().unwrap());
+    r["signature"] = json!(URL_SAFE_NO_PAD.encode(key.sign(&signed).to_bytes()));
+    r
 }
 
 fn vectors() -> Value {
@@ -327,6 +424,7 @@ async fn gateway() -> (Arc<Gw>, String) {
         .route("/v1/e2e/attest", post(gw_attest))
         .route("/v1/e2e/chat/completions", post(gw_chat))
         .route("/v1/public/operator-cards/{id}", get(gw_operator_card))
+        .route("/v1/attestations/{id}", get(gw_attestation))
         .with_state(gw.clone());
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", tcp.local_addr().unwrap());
@@ -536,7 +634,139 @@ async fn a_streamed_answer_opens_piece_by_piece() {
     assert!(text.contains("\"content\":\"Hello from \""), "{text}");
     assert!(text.contains("\"content\":\"the sealed box\""));
     assert!(text.contains("\"total_tokens\":14"));
-    assert!(text.trim_end().ends_with("data: [DONE]"));
+    // The data events end with [DONE]; only the receipt-check comment follows it.
+    let (data, _) = split_check(&text);
+    assert!(data.ends_with("data: [DONE]\n\n"), "{text}");
+}
+
+// ---------------------------------------------------------------- stream receipts
+
+const CHECK_PREFIX: &str = ": trishool-receipt-check ";
+
+/// The stream split at its one receipt-check comment: (bytes before it, the check JSON).
+fn split_check(body: &str) -> (&str, Value) {
+    let at = body.find(CHECK_PREFIX).expect("a receipt-check comment");
+    let (before, line) = body.split_at(at);
+    assert!(line.ends_with("\n\n"), "{line:?}");
+    assert_eq!(line.matches(CHECK_PREFIX).count(), 1);
+    let json = line[CHECK_PREFIX.len()..].trim_end_matches('\n');
+    (before, serde_json::from_str(json).unwrap())
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+#[tokio::test]
+async fn a_stream_ends_with_the_receipt_check_after_done_and_hashes_what_was_sent() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+    let r = p.chat(true).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID);
+    let body = r.text().await.unwrap();
+    let (before, check) = split_check(&body);
+    // The data events are untouched and end with [DONE]; the comment is the only thing after it.
+    assert!(before.ends_with("data: [DONE]\n\n"), "{before}");
+    assert!(before.contains("\"content\":\"Hello from \""));
+    assert!(!before.contains(CHECK_PREFIX));
+    assert_eq!(check["receipt_id"], RECEIPT_ID);
+    assert_eq!(check["verified"], true, "{check}");
+    assert_eq!(check["status"], "verified");
+    assert_eq!(check["failed_step"], Value::Null);
+    assert!(check["steps"].as_array().is_some_and(|s| !s.is_empty()));
+    // stream_sha256 = SHA-256 of every byte before the comment; one changed byte changes it.
+    assert_eq!(check["stream_sha256"], sha_hex(before.as_bytes()));
+    let mut changed = before.as_bytes().to_vec();
+    changed[10] ^= 1;
+    assert_ne!(check["stream_sha256"], sha_hex(&changed));
+}
+
+#[tokio::test]
+async fn a_stream_whose_receipt_fails_says_which_step_failed() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    gw.receipt_for_other_answer.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+    let body = p.chat(true).await.text().await.unwrap();
+    let (before, check) = split_check(&body);
+    assert!(before.ends_with("data: [DONE]\n\n"));
+    assert_eq!(check["verified"], false);
+    assert_eq!(check["status"], "failed");
+    assert_eq!(check["failed_step"], "hashes", "{check}");
+    assert_eq!(check["stream_sha256"], sha_hex(before.as_bytes()));
+}
+
+#[tokio::test]
+async fn a_stream_without_a_receipt_says_none() {
+    let (_gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    let body = p.chat(true).await.text().await.unwrap();
+    let (_, check) = split_check(&body);
+    assert_eq!(check["verified"], false);
+    assert_eq!(check["status"], "none");
+    assert_eq!(check["failed_step"], "receipt_missing");
+}
+
+#[tokio::test]
+async fn a_failed_stream_sends_its_error_event_then_a_none_check() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.stream_fails_with) = Some("box_crashed".into());
+    let p = protected(&url, lenient).await;
+    let r = p.chat(true).await;
+    assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID);
+    let body = r.text().await.unwrap();
+    let (before, check) = split_check(&body);
+    assert!(
+        before.ends_with(
+            "data: {\"error\":{\"code\":\"box_crashed\",\"message\":\"The request failed.\"}}\n\n"
+        ),
+        "{before}"
+    );
+    assert_eq!(check["receipt_id"], RECEIPT_ID);
+    assert_eq!(check["verified"], false);
+    assert_eq!(check["status"], "none");
+    assert_eq!(check["failed_step"], "box_crashed");
+    assert_eq!(check["steps"], json!([]));
+    assert_eq!(check["stream_sha256"], sha_hex(before.as_bytes()));
+}
+
+#[tokio::test]
+async fn a_whole_answer_passes_the_receipt_id_through() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID);
+    assert_eq!(r.headers()["x-trishool-receipt-verified"], "true");
+    let body = r.text().await.unwrap();
+    assert!(!body.contains(CHECK_PREFIX));
+}
+
+#[tokio::test]
+async fn anthropic_messages_pass_the_receipt_id_through_and_add_no_comment() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+    for stream in [false, true] {
+        let r = p
+            .http
+            .post(format!("{}/v1/messages", p.url))
+            .header("x-api-key", &p.token)
+            .json(
+                &json!({"model": "sealed-model", "max_tokens": 64, "stream": stream,
+                "messages": [{"role": "user", "content": PROMPT}]}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID, "stream={stream}");
+        let body = r.text().await.unwrap();
+        assert!(!body.contains(CHECK_PREFIX), "{body}");
+    }
 }
 
 #[tokio::test]
@@ -1430,4 +1660,34 @@ async fn n34_a_box_passed_over_once_is_not_proved_again() {
         .filter(|id| id.starts_with("box-"))
         .count();
     assert_eq!(tee_proofs, 2, "each TEE box proved once, then skipped");
+}
+
+#[tokio::test]
+async fn a_client_that_hangs_up_at_done_still_gets_its_receipt_checked_and_recorded() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+    let mut r = p.chat(true).await;
+    let mut read = String::new();
+    while !read.contains("data: [DONE]\n\n") {
+        let chunk = r
+            .chunk()
+            .await
+            .unwrap()
+            .expect("the stream ended before [DONE]");
+        read.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    drop(r);
+
+    // The check outlives the response: the request is recorded with its verdict.
+    let mut recent = p.svc.snapshot().recent;
+    for _ in 0..100 {
+        if !recent.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        recent = p.svc.snapshot().recent;
+    }
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].receipt, "verified");
 }
