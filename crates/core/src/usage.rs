@@ -175,7 +175,7 @@ fn csv_cell(text: &str) -> String {
 
 pub fn to_csv(records: &[UsageRecord]) -> String {
     let mut out = String::from(
-        "id,time_ms,agent,model,box,stream,prompt_tokens,completion_tokens,latency_ms,status,error,receipt,receipt_failed_step\n",
+        "id,time_ms,agent,model,box,stream,prompt_tokens,completion_tokens,latency_ms,status,error,receipt,receipt_failed_step,trust\n",
     );
     for r in records {
         let row = [
@@ -192,6 +192,7 @@ pub fn to_csv(records: &[UsageRecord]) -> String {
             r.error_code.clone().unwrap_or_default(),
             r.receipt.clone(),
             r.receipt_failed_step.clone().unwrap_or_default(),
+            r.trust.clone().unwrap_or_default(),
         ];
         out.push_str(
             &row.iter()
@@ -223,6 +224,7 @@ mod tests {
             error_code: None,
             receipt: "verified".into(),
             receipt_failed_step: None,
+            trust: None,
         }
     }
 

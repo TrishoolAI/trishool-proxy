@@ -1,0 +1,87 @@
+{
+  "about": "Self-attested (non-TEE) box format v1, shared test vectors. Keys are fixed test seeds.",
+  "box_private_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "customer_attest": {
+    "box_key": "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc",
+    "format": "trishool-self-attested-v1",
+    "keyset_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "nonce": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "sig": "AEOnQF3coQ2qrgh-OTRENbjk3IGY__4kjUPu9d4wr_8041WSDrikYGo49kDm98RHU7T-slfZ9FRBeiIy_qbrDQ",
+    "statement_hex": "7b226b65797365745f646967657374223a2263636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363222c226e6f6e6365223a2264646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464646464222c22707572706f7365223a226163692e7265706f72745f646174612e7631227d"
+  },
+  "join": {
+    "canonical_statement": "{\"box_key\":\"0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc\",\"cpu\":{\"cores\":64,\"model\":\"AMD EPYC 9554 64-Core Processor\"},\"disk\":{\"free_bytes\":3500000000000,\"total_bytes\":3840000000000},\"gpu_evidence\":null,\"gpus\":[{\"driver\":\"580.95.05\",\"memory_mib\":81559,\"name\":\"NVIDIA H100 80GB HBM3\",\"uuid\":\"GPU-00000000-0000-0000-0000-000000000001\"}],\"images\":{\"agent\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"engine\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"memory_bytes\":1082331758592,\"purpose\":\"trishool.self.evidence.v1\",\"report_data\":\"133d8f6090dd845cbdc7b95d9dfc2a9667bc186a3d6ddcfac9f27f0fd30aa4e4\",\"session_key\":\"oJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPA\",\"tpm\":null}",
+    "evidence": {
+      "format": "trishool-self-attested-v1",
+      "gpu_inventory": [
+        {
+          "index": 0,
+          "memory_mib": 81559,
+          "name": "NVIDIA H100 80GB HBM3",
+          "uuid": "GPU-00000000-0000-0000-0000-000000000001"
+        }
+      ],
+      "model_release_id": null,
+      "report_data": "133d8f6090dd845cbdc7b95d9dfc2a9667bc186a3d6ddcfac9f27f0fd30aa4e4",
+      "self_attestation": {
+        "box_key": "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc",
+        "cpu": {
+          "cores": 64,
+          "model": "AMD EPYC 9554 64-Core Processor"
+        },
+        "disk": {
+          "free_bytes": 3500000000000,
+          "total_bytes": 3840000000000
+        },
+        "gpu_evidence": null,
+        "gpus": [
+          {
+            "driver": "580.95.05",
+            "memory_mib": 81559,
+            "name": "NVIDIA H100 80GB HBM3",
+            "uuid": "GPU-00000000-0000-0000-0000-000000000001"
+          }
+        ],
+        "images": {
+          "agent": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "engine": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        },
+        "memory_bytes": 1082331758592,
+        "purpose": "trishool.self.evidence.v1",
+        "report_data": "133d8f6090dd845cbdc7b95d9dfc2a9667bc186a3d6ddcfac9f27f0fd30aa4e4",
+        "session_key": "oJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPA",
+        "sig": "vFzYvfIk-vjMsab7ABsD36g2iyOCC2Fh5o3PIx9K-CvrjPsdIRwK3_Q3qIDTCv6JZxoJ5FE9Bhd3r3bg4swqDg",
+        "tpm": null
+      }
+    },
+    "nonce": "n0nce-for-self-attested-vector",
+    "session_key": "oJql9HpnWYAv-VX43C0qFKXJnSO-l_hkEn_5ODRVpPA"
+  },
+  "operator_card": {
+    "approval_id": "0193a000-0000-7000-8000-0000000000a1",
+    "box_key": "0EqyMnQrtKs6E2i9RhXk5tAiSrcaAWuvhSCjMsl3hzc",
+    "box_key_sha256": "10ba682c8ad13513971e8b56881aab8bd702bb807796eca81932c735a94d6e6d",
+    "build": {
+      "agent": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "engine": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "name": "night12"
+    },
+    "gpu": {
+      "count": 1,
+      "model": "H100"
+    },
+    "gpu_proof": "facts",
+    "issued_at_ms": 1765238400000,
+    "miner_hotkey": "5Fxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "not_after_ms": 1765242000000,
+    "purpose": "trishool.operator_card.v1",
+    "server_id": "0193a000-0000-7000-8000-000000000001",
+    "sig": "gp5_c9UmG01OPE6PY1Uz2ADmJLTikSmneUnEaAIyMcBHcCPNqXhVOhy0hbHmmkvr90M8Q9RzeWbxY1x0iRTKCQ",
+    "tee": "none",
+    "tpm": false,
+    "trust": "self_attested"
+  },
+  "operator_private_seed_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+  "operator_public_key": "F8t5-ytBIPKx7GXkGY1uCLKOgT_rAeSkAIObheGAgM4",
+  "session_private_seed_hex": "2222222222222222222222222222222222222222222222222222222222222222"
+}

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
 use serde_json::{Map, Value};
-use trishool_attest::{ApprovedRelease, CpuVerifier, GpuVerifier};
+use trishool_attest::{ApprovedRelease, CpuVerifier, GpuVerifier, Trust};
 
 use crate::hint;
 use crate::seal::{self, SealedRequest};
@@ -28,6 +28,8 @@ use crate::types::BoxProof;
 use crate::usage::now_ms;
 
 pub const CARD_MARGIN_MS: u64 = 60_000;
+/// How long the operator card fetch may take.
+pub const OPERATOR_CARD_DEADLINE: Duration = Duration::from_secs(15);
 pub const BOX_TRIES: usize = 3;
 pub const ROUTE_TTL: Duration = Duration::from_secs(3);
 pub const SEND_DEADLINE: Duration = Duration::from_secs(100);
@@ -97,6 +99,8 @@ pub struct ProvenBox {
     pub subject: Value,
     pub facts: Value,
     pub proven_at_ms: u64,
+    /// Hardware-proven (TEE) or self-attested (proved by operator).
+    pub trust: Trust,
 }
 
 impl ProvenBox {
@@ -125,7 +129,26 @@ impl ProvenBox {
                 .or_else(|| fact("weights_hash")),
             card_expires_ms: self.not_after_ms,
             proven_at_ms: self.proven_at_ms,
+            tee: self.trust.is_tee(),
+            trust: trust_word(self.trust).to_owned(),
+            trust_label: trust_label(self.trust).to_owned(),
         }
+    }
+}
+
+/// The machine word for a trust level: `tee` | `self_attested`.
+pub fn trust_word(trust: Trust) -> &'static str {
+    match trust {
+        Trust::Tee => "tee",
+        Trust::SelfAttested => "self_attested",
+    }
+}
+
+/// How people see a trust level.
+pub fn trust_label(trust: Trust) -> &'static str {
+    match trust {
+        Trust::Tee => "secure hardware (TEE)",
+        Trust::SelfAttested => trishool_attest::SELF_TRUST_LABEL,
     }
 }
 
@@ -152,6 +175,13 @@ pub struct EngineConfig {
     pub release: ApprovedRelease,
     pub cpu: Arc<dyn CpuVerifier>,
     pub gpu: Arc<dyn GpuVerifier>,
+    /// Where `GET /v1/public/operator-cards/{server_id}` is served (the platform's public API).
+    pub platform: String,
+    /// The platform's operator key, pinned in settings. None: self-attested boxes are refused
+    /// (`operator_key_unset`); it is never learned from the network.
+    pub operator_key: Option<String>,
+    /// TEE only: refuse self-attested boxes before anything is sealed to them (`tee_only`).
+    pub tee_only: bool,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -414,26 +444,52 @@ impl Engine {
         let Some(card) = result.get("card").and_then(Value::as_str) else {
             return Err(ProxyError::new(502, "box_sent_no_card"));
         };
-        let verdict = trishool_attest::check(
-            &result,
-            &nonce,
-            Some(card.as_bytes()),
-            &self.cfg.release,
-            self.cfg.cpu.as_ref(),
-            self.cfg.gpu.as_ref(),
-            now_ms(),
-        )
-        .await
-        .map_err(|r| ProxyError::new(502, format!("box_proof_refused:{}", r.code)))?;
-        let Some(e2e_key) = verdict.e2e_key.clone() else {
-            return Err(ProxyError::new(502, "card_has_no_e2e_key"));
-        };
         let id = found
             .get("server_id")
             .and_then(Value::as_str)
             .unwrap_or(server_id)
             .to_owned();
-        tracing::info!(box_id = %id, gpus = verdict.gpu_count, tcb = ?verdict.tcb_status, "box proven");
+        let refused = |code: &str| ProxyError::new(502, format!("box_proof_refused:{code}"));
+        let verdict = if trishool_attest::is_self_attested(&result) {
+            // No TEE: never the hardware path. TEE only stops here, before any card is fetched.
+            if self.cfg.tee_only {
+                return Err(refused("tee_only"));
+            }
+            if self.cfg.operator_key.is_none() {
+                return Err(refused("operator_key_unset"));
+            }
+            if id != server_id {
+                return Err(refused("operator_card_wrong_box"));
+            }
+            let operator_card = self.operator_card(&id).await?;
+            trishool_attest::check_self(
+                &result,
+                &nonce,
+                card.as_bytes(),
+                &operator_card,
+                self.cfg.operator_key.as_deref(),
+                &id,
+                now_ms(),
+            )
+            .map_err(|r| refused(&r.code))?
+        } else {
+            trishool_attest::check(
+                &result,
+                &nonce,
+                Some(card.as_bytes()),
+                &self.cfg.release,
+                self.cfg.cpu.as_ref(),
+                self.cfg.gpu.as_ref(),
+                now_ms(),
+            )
+            .await
+            .map_err(|r| refused(&r.code))?
+        };
+        let Some(e2e_key) = verdict.e2e_key.clone() else {
+            return Err(ProxyError::new(502, "card_has_no_e2e_key"));
+        };
+        tracing::info!(box_id = %id, gpus = verdict.gpu_count, tcb = ?verdict.tcb_status,
+            trust = trust_word(verdict.trust), "box proven");
         Ok(ProvenBox {
             server_id: id,
             model: model.to_owned(),
@@ -444,7 +500,40 @@ impl Engine {
             subject: verdict.subject,
             facts: verdict.facts,
             proven_at_ms: now_ms(),
+            trust: verdict.trust,
         })
+    }
+
+    /// The platform's signed operator card for a self-attested box (public; no API key sent).
+    /// The signature is checked by the caller against the pinned key, never trusted here.
+    async fn operator_card(&self, server_id: &str) -> Result<Value, ProxyError> {
+        let refused = |code: &str| ProxyError::new(502, format!("box_proof_refused:{code}"));
+        if server_id.is_empty()
+            || !server_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(refused("operator_card_wrong_box"));
+        }
+        let answer = self
+            .client
+            .get(format!(
+                "{}/v1/public/operator-cards/{server_id}",
+                self.cfg.platform
+            ))
+            .timeout(OPERATOR_CARD_DEADLINE)
+            .send()
+            .await
+            .map_err(|_| refused("operator_card_unavailable"))?;
+        match answer.status().as_u16() {
+            200 => {}
+            404 => return Err(refused("operator_card_not_found")),
+            _ => return Err(refused("operator_card_unavailable")),
+        }
+        answer
+            .json::<Value>()
+            .await
+            .map_err(|_| refused("operator_card_invalid"))
     }
 
     /// Route, prove, seal and send one request, within the 100 s cap and one retry.

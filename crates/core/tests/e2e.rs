@@ -13,12 +13,13 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
 use trishool_attest::{
@@ -75,6 +76,12 @@ struct Gw {
     /// The next proved box is rebuilt right after its proof: the proof the proxy holds is stale.
     /// (Answers here carry no receipt, so the proxy re-proves after each one anyway.)
     rebuild_after_proof_once: AtomicBool,
+    /// Self-attested (non-TEE) boxes: they answer with the box key's signature, not a quote.
+    self_boxes: Mutex<HashSet<String>>,
+    /// Operator cards served.
+    cards: AtomicUsize,
+    /// Sign operator cards with this seed instead of the vectors' operator seed.
+    card_seed: Mutex<Option<[u8; 32]>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -153,6 +160,18 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
         gw.rebuild(&id);
     }
     let digest = format!("sha256:{}", hex::encode(Sha256::digest(card.as_bytes())));
+    if lock(&gw.self_boxes).contains(&id) {
+        let sig = vector_seed("box_private_seed_hex").sign(&statement(&digest, nonce));
+        return axum::Json(json!({
+            "server_id": id,
+            "attest_result": {
+                "attestation": "", "info": "{}", "gpu": "", "keyset_digest": digest, "card": card,
+                "self_attested": {"format": "trishool-self-attested-v1", "box_key": vector_box_key(),
+                    "sig": URL_SAFE_NO_PAD.encode(sig.to_bytes())},
+            }
+        }))
+        .into_response();
+    }
     // The "quote" carries what the fake checker needs to answer like dstack-verifier would.
     let quote = json!({"nonce": nonce, "kd": digest, "bad": lock(&gw.bad).contains(&id)});
     let evidence = json!([{"arch": "HOPPER", "certificate": "c", "evidence": "e"}]);
@@ -245,6 +264,53 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
     ([("content-type", "application/x-ndjson")], out).into_response()
 }
 
+fn vectors() -> Value {
+    serde_json::from_str(include_str!("../../../vectors/self_attested_v1.json")).unwrap()
+}
+
+fn vector_seed(name: &str) -> SigningKey {
+    let raw: [u8; 32] = hex::decode(vectors()[name].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    SigningKey::from_bytes(&raw)
+}
+
+fn vector_box_key() -> String {
+    vectors()["customer_attest"]["box_key"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn operator_key() -> String {
+    vectors()["operator_public_key"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// `GET /v1/public/operator-cards/{id}`: public, signed by the operator key, valid 1 h.
+async fn gw_operator_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> Response {
+    gw.cards.fetch_add(1, Ordering::SeqCst);
+    if !lock(&gw.self_boxes).contains(&id) {
+        return gw_error(404, "card_not_found");
+    }
+    let now = trishool_proxy_core::usage::now_ms();
+    let mut card = vectors()["operator_card"].as_object().unwrap().clone();
+    card.remove("sig");
+    card.insert("server_id".into(), json!(id));
+    card.insert("issued_at_ms".into(), json!(now));
+    card.insert("not_after_ms".into(), json!(now + 3_600_000));
+    let signer = match *lock(&gw.card_seed) {
+        Some(seed) => SigningKey::from_bytes(&seed),
+        None => vector_seed("operator_private_seed_hex"),
+    };
+    let sig = signer.sign(&trishool_attest::canonical(&Value::Object(card.clone())).unwrap());
+    card.insert("sig".into(), json!(URL_SAFE_NO_PAD.encode(sig.to_bytes())));
+    axum::Json(Value::Object(card)).into_response()
+}
+
 async fn gateway() -> (Arc<Gw>, String) {
     let gw = Arc::new(Gw::default());
     *lock(&gw.offer) = vec!["box-a1".into(), "box-b2".into()];
@@ -253,6 +319,7 @@ async fn gateway() -> (Arc<Gw>, String) {
         .route("/v1/e2e/route", post(gw_route))
         .route("/v1/e2e/attest", post(gw_attest))
         .route("/v1/e2e/chat/completions", post(gw_chat))
+        .route("/v1/public/operator-cards/{id}", get(gw_operator_card))
         .with_state(gw.clone());
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", tcp.local_addr().unwrap());
@@ -814,4 +881,141 @@ async fn a_refused_api_key_is_not_kept() {
     let snap = p.svc.snapshot();
     assert_eq!(snap.key_hint.as_deref(), Some("…cdef"));
     assert!(!serde_json::to_string(&snap).unwrap().contains(KEY));
+}
+
+// ---------------------------------------------------------------- self-attested (non-TEE) boxes
+
+fn self_box(gw: &Gw) {
+    lock(&gw.self_boxes).insert("self-c3".into());
+    *lock(&gw.offer) = vec!["self-c3".into()];
+}
+
+fn pinned(s: &mut Settings) {
+    s.strict_receipts = false;
+    s.operator_key = operator_key();
+}
+
+#[tokio::test]
+async fn a_self_attested_box_is_proven_by_its_operator_card_and_shown_as_not_tee() {
+    let (gw, url) = gateway().await;
+    self_box(&gw);
+    let p = protected(&url, pinned).await;
+
+    let v = p.svc.verification().unwrap();
+    assert!(v.ok);
+    assert!(!v.tee);
+    assert_eq!(v.trust, "self-attested (proved by operator)");
+    assert_eq!(v.summary, "Self-attested (proved by operator)");
+    // The hardware and firmware checks are not applicable, never passed.
+    assert_eq!(v.checks[0].ok, None);
+    assert!(v.checks[0].detail.starts_with("Not applicable"));
+    assert_eq!(v.checks[3].ok, None);
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 1);
+
+    let snap = p.svc.snapshot();
+    assert_eq!(snap.boxes.len(), 1);
+    assert!(!snap.boxes[0].tee);
+    assert_eq!(snap.boxes[0].trust, "self_attested");
+    assert_eq!(
+        snap.boxes[0].trust_label,
+        "self-attested (proved by operator)"
+    );
+
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], json!(ANSWER));
+    assert!(!lock(&gw.carried).iter().any(|c| c.contains(PROMPT)));
+    let record = p.svc.usage(1, None).remove(0);
+    assert_eq!(record.trust.as_deref(), Some("self_attested"));
+    let view = p.svc.receipt(&record.id).unwrap();
+    assert_eq!(view.tee, Some(false));
+    assert_eq!(
+        view.trust.as_deref(),
+        Some("self-attested (proved by operator)")
+    );
+    assert_eq!(view.checks[0].title, "Signed by the proven box");
+}
+
+#[tokio::test]
+async fn tee_only_refuses_a_self_attested_box_before_anything_is_sealed() {
+    let (gw, url) = gateway().await;
+    self_box(&gw);
+    let p = proxy(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    let snap = p.svc.start().await;
+    assert_eq!(snap.protection, Protection::Failed);
+    let v = p.svc.verification().unwrap();
+    assert_eq!(v.checks[0].ok, Some(false));
+    assert!(
+        v.checks[0].detail.contains("TEE only"),
+        "{}",
+        v.checks[0].detail
+    );
+    // Refused before the operator card was even fetched, and nothing was sealed or sent.
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn tee_only_still_accepts_a_tee_box() {
+    let (_gw, url) = gateway().await;
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    let v = p.svc.verification().unwrap();
+    assert!(v.tee);
+    assert_eq!(v.trust, "secure hardware (TEE)");
+    assert!(v.checks.iter().all(|c| c.ok == Some(true)));
+    assert!(p.svc.snapshot().boxes[0].tee);
+}
+
+#[tokio::test]
+async fn without_a_pinned_operator_key_a_self_attested_box_is_refused() {
+    let (gw, url) = gateway().await;
+    self_box(&gw);
+    let p = proxy(&url, lenient).await;
+    let snap = p.svc.start().await;
+    assert_eq!(snap.protection, Protection::Failed);
+    let v = p.svc.verification().unwrap();
+    assert!(
+        v.checks[0].detail.contains("no valid operator key"),
+        "{}",
+        v.checks[0].detail
+    );
+    // Nothing is learned from the network: the card is not even fetched.
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+    assert!(lock(&gw.sends).is_empty());
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 503);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn an_operator_card_signed_by_another_key_is_refused() {
+    let (gw, url) = gateway().await;
+    self_box(&gw);
+    *lock(&gw.card_seed) = Some([0x55; 32]);
+    let p = proxy(&url, pinned).await;
+    let snap = p.svc.start().await;
+    assert_eq!(snap.protection, Protection::Failed);
+    let v = p.svc.verification().unwrap();
+    assert!(
+        v.checks[0].detail.contains("operator card"),
+        "{}",
+        v.checks[0].detail
+    );
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn a_tee_box_has_no_operator_card_and_never_asks_for_one() {
+    let (gw, url) = gateway().await;
+    let _p = protected(&url, pinned).await;
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
 }

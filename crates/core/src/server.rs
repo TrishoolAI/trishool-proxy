@@ -249,6 +249,7 @@ impl Started {
             error_code: error.map(str::to_owned),
             receipt: receipt.0.to_owned(),
             receipt_failed_step: receipt.1,
+            trust: proven.map(|p| crate::engine::trust_word(p.trust).to_owned()),
         });
         state.bump();
         tracing::info!(id = %self.id, agent = %self.agent, model = %self.model,

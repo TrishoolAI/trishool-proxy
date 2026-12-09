@@ -72,6 +72,9 @@ pub struct UsageRecord {
     pub receipt: String,
     /// First failed receipt step, if any.
     pub receipt_failed_step: Option<String>,
+    /// The box's trust when it answered: `tee` | `self_attested`; None when no box was reached.
+    #[serde(default)]
+    pub trust: Option<String>,
 }
 
 /// A box this proxy proved itself, for the box-proof panel.
@@ -90,6 +93,19 @@ pub struct BoxProof {
     pub weights_hash: Option<String>,
     pub card_expires_ms: u64,
     pub proven_at_ms: u64,
+    /// `false` for a self-attested box (no TEE).
+    #[serde(default = "yes")]
+    pub tee: bool,
+    /// `tee` | `self_attested`.
+    #[serde(default)]
+    pub trust: String,
+    /// e.g. "self-attested (proved by operator)".
+    #[serde(default)]
+    pub trust_label: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A coding agent the proxy can point at its Local API.
@@ -152,6 +168,14 @@ pub struct Settings {
     pub nras_keys_url: String,
     /// The approved release a box must prove.
     pub release: ApprovedRelease,
+    /// The platform's operator key (Ed25519, base64url, 43 characters), pinned here. Needed to
+    /// accept self-attested (non-TEE) boxes; empty = they are refused. Never learned online.
+    pub operator_key: String,
+    /// Where the operator cards are served. Empty = the gateway URL.
+    pub platform_url: String,
+    /// TEE only: refuse self-attested boxes, even if the gateway offers one. Pair it with the
+    /// account or key setting on the Trishool dashboard so the gateway doesn't offer them.
+    pub tee_only: bool,
     /// "system" | "light" | "dark"
     pub appearance: String,
     pub notifications: bool,
@@ -180,6 +204,9 @@ impl Default for Settings {
                 tee_variants: Vec::new(),
                 tcb_statuses: vec!["UpToDate".into()],
             },
+            operator_key: String::new(),
+            platform_url: String::new(),
+            tee_only: false,
             appearance: "system".into(),
             notifications: true,
         }

@@ -13,6 +13,9 @@
 //! | `TRISHOOL_CLIENT_HOSTS` | extra Host values, comma-separated |
 //! | `TRISHOOL_E2E_HINT=0` | no prefix hint |
 //! | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
+//! | `TRISHOOL_OPERATOR_KEY` | the platform's operator key, pinned (self-attested boxes need it) |
+//! | `TRISHOOL_PLATFORM_URL` | where operator cards are served (default: the gateway URL) |
+//! | `TRISHOOL_TEE_ONLY=1` | refuse self-attested (non-TEE) boxes |
 //! | `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID`, `_KEY_PROVIDER_ID`, `_TCB_STATUSES`, `_TEE_VARIANTS` | approved release (same names as the platform's Python proxy) |
 
 use std::path::{Path, PathBuf};
@@ -153,6 +156,15 @@ pub fn apply_env(s: &mut Settings) {
     }
     if let Some(v) = env("TRISHOOL_E2E_VERIFIER") {
         s.verifier_url = v;
+    }
+    if let Some(v) = env("TRISHOOL_OPERATOR_KEY") {
+        s.operator_key = v.trim().to_owned();
+    }
+    if let Some(v) = env("TRISHOOL_PLATFORM_URL") {
+        s.platform_url = v.trim().trim_end_matches('/').to_owned();
+    }
+    if let Some(v) = env("TRISHOOL_TEE_ONLY") {
+        s.tee_only = matches!(v.trim(), "1" | "true" | "yes");
     }
     let r = &mut s.release;
     if let Some(v) = env("TRISHOOL_ADMISSION_OS_IMAGE_HASH") {

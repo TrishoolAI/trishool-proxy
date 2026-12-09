@@ -22,11 +22,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use trishool_attest::{CpuVerifier, DstackVerifierHttp, GpuVerifier, NrasClient};
+use trishool_attest::{
+    CpuVerifier, DstackVerifierHttp, GpuVerifier, NrasClient, SELF_TRUST_LABEL, Trust,
+};
 
 use crate::agents::Agents;
 use crate::config::{self, Paths};
-use crate::engine::{Engine, EngineConfig, ProvenBox, ProxyError};
+use crate::engine::{Engine, EngineConfig, ProvenBox, ProxyError, trust_label};
 use crate::secrets::{self, DEFAULT_AGENT, SecretStore};
 use crate::types::*;
 use crate::usage::{UsageLog, now_ms};
@@ -54,12 +56,22 @@ pub struct Verification {
     pub details: Vec<(String, String)>,
     /// Short one-liner for the protection card ("Intel TDX + NVIDIA GPU").
     pub summary: String,
+    /// `false` when the proven box is self-attested (no TEE).
+    #[serde(default)]
+    pub tee: bool,
+    /// "secure hardware (TEE)" or "self-attested (proved by operator)"; empty before a proof.
+    #[serde(default)]
+    pub trust: String,
 }
 
 /// One request's receipt panel.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReceiptView {
     pub record: UsageRecord,
+    /// `Some(false)` when the box was self-attested (no TEE); None when no box was reached.
+    pub tee: Option<bool>,
+    /// e.g. "self-attested (proved by operator)".
+    pub trust: Option<String>,
     pub checks: Vec<CheckView>,
     pub receipt: Option<Value>,
 }
@@ -116,8 +128,64 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
             0,
             "NVIDIA's GPU checker can't be reached, so nothing could be verified.",
         ),
+        "tee_only" => (
+            0,
+            "This box has no secure hardware (it is self-attested), and TEE only is on.",
+        ),
+        "operator_key_unset" | "operator_key_invalid" => (
+            0,
+            "This box is vouched for by Trishool's operator, but no valid operator key is set on this computer.",
+        ),
+        "operator_card_invalid"
+        | "operator_card_expired"
+        | "operator_card_wrong_box"
+        | "operator_card_not_found"
+        | "operator_card_unavailable"
+        | "box_key_mismatch"
+        | "self_attested_box" => (0, "Trishool's operator card for this box didn't check out."),
+        "bad_box_signature" => (
+            1,
+            "The box's signature didn't answer this app's challenge, so it could be a replay.",
+        ),
         _ => (0, "The hardware proof didn't check out."),
     }
+}
+
+/// The five checks for a self-attested box (no TEE): the hardware and firmware checks are not
+/// applicable, never "passed".
+fn self_attested_checks() -> Vec<CheckView> {
+    let check = |title: &str, detail: &str, ok: Option<bool>| CheckView {
+        title: title.into(),
+        detail: detail.into(),
+        ok,
+    };
+    vec![
+        check(
+            CHECK_TITLES[0].0,
+            "Not applicable: this box has no secure hardware (TEE). Trishool's operator vouches for it with a signed operator card, checked with the operator key set on this computer.",
+            None,
+        ),
+        check(
+            CHECK_TITLES[1].0,
+            "The box's own key signed a random challenge this app sent just now, so it can't be an old recording.",
+            Some(true),
+        ),
+        check(
+            CHECK_TITLES[2].0,
+            "Not proven by hardware: Trishool's operator card says this box was approved to run its build.",
+            None,
+        ),
+        check(
+            CHECK_TITLES[3].0,
+            "Not applicable: there is no secure hardware to report its firmware.",
+            None,
+        ),
+        check(
+            CHECK_TITLES[4].0,
+            "The sealing key is the one this box's operator-approved key signed. The box's operator could read your prompts; Trishool's gateway can't.",
+            Some(true),
+        ),
+    ]
 }
 
 fn checks_for(failed: Option<&str>) -> Vec<CheckView> {
@@ -155,6 +223,9 @@ fn fingerprint(s: &str) -> String {
 }
 
 fn verification_from(p: &ProvenBox) -> Verification {
+    if !p.trust.is_tee() {
+        return self_attested_verification(p);
+    }
     let fact = |k: &str| {
         p.facts
             .get(k)
@@ -210,6 +281,39 @@ fn verification_from(p: &ProvenBox) -> Verification {
         } else {
             "Intel TDX".into()
         },
+        tee: true,
+        trust: trust_label(p.trust).into(),
+    }
+}
+
+fn self_attested_verification(p: &ProvenBox) -> Verification {
+    let fact = |k: &str| p.facts.get(k).and_then(Value::as_str).map(str::to_owned);
+    let gpus = match (p.gpu_count, fact("gpu_model")) {
+        (0, _) => String::new(),
+        (1, model) => format!(" · 1 {} GPU", model.unwrap_or_else(|| "NVIDIA".into())),
+        (n, model) => format!(" · {n} {} GPUs", model.unwrap_or_else(|| "NVIDIA".into())),
+    };
+    let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
+    let mut details = vec![
+        ("Trust".to_owned(), SELF_TRUST_LABEL.to_owned()),
+        (
+            "Hardware".to_owned(),
+            format!("No secure hardware (TEE: no){gpus}"),
+        ),
+    ];
+    if let Some(build) = fact("build") {
+        details.push(("Build".into(), format!("{build} · approved by operator")));
+    }
+    details.push(("Sealing key".into(), fingerprint(&key_fp)));
+    Verification {
+        ok: true,
+        checked_at_ms: p.proven_at_ms,
+        valid_until_ms: Some(p.not_after_ms),
+        checks: self_attested_checks(),
+        details,
+        summary: "Self-attested (proved by operator)".into(),
+        tee: false,
+        trust: SELF_TRUST_LABEL.into(),
     }
 }
 
@@ -617,6 +721,18 @@ impl Service {
                 release: settings.release.clone(),
                 cpu,
                 gpu,
+                platform: if settings.platform_url.trim().is_empty() {
+                    settings.gateway_url.clone()
+                } else {
+                    settings
+                        .platform_url
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_owned()
+                },
+                operator_key: Some(settings.operator_key.trim().to_owned())
+                    .filter(|k| !k.is_empty()),
+                tee_only: settings.tee_only,
             },
             i.client.clone(),
         );
@@ -777,7 +893,10 @@ impl Service {
         }
         let proof_changed = before.gateway_url != next.gateway_url
             || before.release != next.release
-            || before.verifier_url != next.verifier_url;
+            || before.verifier_url != next.verifier_url
+            || before.operator_key != next.operator_key
+            || before.platform_url != next.platform_url
+            || before.tee_only != next.tee_only;
         if proof_changed && self.inner.protection() != Protection::Off {
             self.start().await;
         }
@@ -815,8 +934,15 @@ impl Service {
             .as_ref()
             .and_then(|k| k.get("receipt").cloned())
             .filter(|v| !v.is_null());
+        let trust = match record.trust.as_deref() {
+            Some("self_attested") => Some(Trust::SelfAttested),
+            Some("tee") => Some(Trust::Tee),
+            _ => None,
+        };
         Some(ReceiptView {
             checks: receipt_checks(&record),
+            tee: trust.map(Trust::is_tee),
+            trust: trust.map(|t| trust_label(t).to_owned()),
             record,
             receipt,
         })
@@ -920,15 +1046,26 @@ fn failed_verification(code: &str) -> Verification {
         checks: checks_for(Some(code)),
         details: vec![],
         summary: String::new(),
+        tee: false,
+        trust: String::new(),
     }
 }
 
 fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
-    let titles = [
+    let self_attested = r.trust.as_deref() == Some("self_attested");
+    let signed = if self_attested {
+        (
+            "Signed by the proven box",
+            "The signature comes from the same box the app proved (self-attested, proved by operator; no secure hardware).",
+        )
+    } else {
         (
             "Signed by the verified hardware",
             "The signature comes from the same hardware the app proved.",
-        ),
+        )
+    };
+    let titles = [
+        signed,
         (
             "Matches what you sent",
             "The fingerprint of your request matches the one in the receipt.",
@@ -940,8 +1077,10 @@ fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
         ("Token counts are signed", ""),
     ];
     let counts = format!(
-        "{} in · {} out, as counted on the hardware.",
-        r.prompt_tokens, r.completion_tokens
+        "{} in · {} out, as counted on the {}.",
+        r.prompt_tokens,
+        r.completion_tokens,
+        if self_attested { "box" } else { "hardware" }
     );
     // The receipt checker's step names, mapped to the four plain checks.
     let failed_at = r.receipt_failed_step.as_deref().map(|s| match s {
@@ -1010,6 +1149,27 @@ mod tests {
         let c = checks_for(Some("box_proof_refused:tcb_out_of_date"));
         assert_eq!(c[3].ok, Some(false));
         assert!(checks_for(None).iter().all(|c| c.ok == Some(true)));
+    }
+
+    #[test]
+    fn self_attested_refusals_point_at_a_plain_check() {
+        for code in [
+            "tee_only",
+            "operator_key_unset",
+            "operator_card_invalid",
+            "operator_card_expired",
+            "operator_card_wrong_box",
+            "box_key_mismatch",
+        ] {
+            let c = checks_for(Some(&format!("box_proof_refused:{code}")));
+            assert_eq!(c[0].ok, Some(false), "{code}");
+        }
+        let c = checks_for(Some("box_proof_refused:bad_box_signature"));
+        assert_eq!(c[1].ok, Some(false));
+        // A self-attested box never shows the hardware or firmware check as passed.
+        let s = self_attested_checks();
+        assert_eq!(s[0].ok, None);
+        assert_eq!(s[3].ok, None);
     }
 
     #[test]

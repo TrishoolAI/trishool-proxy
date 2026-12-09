@@ -81,7 +81,21 @@ docker exec trishool-proxy trishool-proxy token show --reveal
 | `TRISHOOL_E2E_HINT=0` | Don't send the keyed prefix hint |
 | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
 | `TRISHOOL_ADMISSION_*` | The approved release: `OS_IMAGE_HASH`, `COMPOSE_HASHES`, `APP_ID`, `KEY_PROVIDER_ID`, `TCB_STATUSES`, `TEE_VARIANTS` |
+| `TRISHOOL_OPERATOR_KEY` | Trishool's operator key (from `GET /v1/public/operator-key`), pinned. Needed for self-attested boxes; unset = they are refused |
+| `TRISHOOL_PLATFORM_URL` | Where operator cards are served (default: the gateway URL) |
+| `TRISHOOL_TEE_ONLY=1` | Refuse self-attested (non-TEE) boxes; also set TEE only on your account or key so the gateway doesn't offer them |
 | `TRISHOOL_LOG` | Log filter, e.g. `info` |
+
+## Self-attested boxes (no TEE)
+
+Some boxes run without secure hardware. They prove themselves with their own box key, which signs
+this app's random challenge, and Trishool's operator vouches for them with a signed operator card
+(`GET /v1/public/operator-cards/{server_id}`). The proxy accepts one only if the card verifies with
+the operator key **pinned in settings** (`operator_key`, never learned online), is unexpired, names
+this box and its box key, and the box's signature covers this app's nonce and the sealing-key
+card. Such boxes are shown as `tee: false`, "self-attested (proved by operator)"; the hardware and
+firmware checks read "not applicable", never passed. The box's operator could read prompts sent to
+it; Trishool's gateway still can't. With `tee_only` on, the proxy refuses them before sealing.
 
 ## What is never kept, logged or shown
 

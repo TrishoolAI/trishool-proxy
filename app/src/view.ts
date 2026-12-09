@@ -270,6 +270,8 @@ export function sampleVerification(failed?: boolean): VerificationView {
           ["Sealing key", "9f3ac1e0…61b7a3e4"],
         ],
     summary: failed ? "" : "Intel TDX + NVIDIA GPU",
+    tee: !failed,
+    trust: failed ? "" : "secure hardware (TEE)",
   };
 }
 

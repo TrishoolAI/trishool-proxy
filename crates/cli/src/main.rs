@@ -315,6 +315,10 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 bail!("no request with id {id}")
             };
             out(j, &json!(view), || {
+                if let Some(trust) = &view.trust {
+                    let tee = view.tee.unwrap_or(false);
+                    println!("Box: {trust} · TEE: {}", if tee { "yes" } else { "no" });
+                }
                 for c in &view.checks {
                     let mark = match c.ok {
                         Some(true) => "✓",
@@ -612,11 +616,15 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
         if !j {
             for b in &proved.boxes {
                 println!(
-                    "  {} {} · {} GPU · TCB {} · card valid until {}",
+                    "  {} {} · {} · TEE {} · {} GPU · TCB {} · card valid until {}",
                     b.short,
                     b.model,
+                    b.trust_label,
+                    if b.tee { "yes" } else { "no" },
                     b.gpu_count,
-                    b.tcb_status.as_deref().unwrap_or("?"),
+                    b.tcb_status
+                        .as_deref()
+                        .unwrap_or(if b.tee { "?" } else { "n/a" }),
                     b.card_expires_ms / 1000
                 );
             }
