@@ -13,15 +13,18 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
-use trishool_attest::{ApprovedRelease, BoxFut, CpuVerifier, GpuVerifier, Refused, binding, statement};
+use trishool_attest::{
+    ApprovedRelease, BoxFut, CpuVerifier, GpuVerifier, Refused, binding, statement,
+};
 use trishool_proxy_core::config::{self, Paths};
 use trishool_proxy_core::seal::testbox::TestBox;
 use trishool_proxy_core::{Protection, Service, Settings};
@@ -73,6 +76,14 @@ struct Gw {
     /// The next proved box is rebuilt right after its proof: the proof the proxy holds is stale.
     /// (Answers here carry no receipt, so the proxy re-proves after each one anyway.)
     rebuild_after_proof_once: AtomicBool,
+    /// Operator-attested (non-TEE) boxes: they answer with the box key's signature, not a quote.
+    operator_boxes: Mutex<HashSet<String>>,
+    /// Operator cards served.
+    cards: AtomicUsize,
+    /// Sign operator cards with this seed instead of the vectors' operator seed.
+    card_seed: Mutex<Option<[u8; 32]>>,
+    /// Answer the operator card route with this status instead of the card.
+    card_status: Mutex<Option<u16>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -107,7 +118,11 @@ impl Gw {
 }
 
 fn gw_error(status: u16, code: &str) -> Response {
-    (StatusCode::from_u16(status).unwrap(), axum::Json(json!({"error": {"code": code}}))).into_response()
+    (
+        StatusCode::from_u16(status).unwrap(),
+        axum::Json(json!({"error": {"code": code}})),
+    )
+        .into_response()
 }
 
 fn authed(h: &HeaderMap) -> bool {
@@ -118,7 +133,8 @@ async fn gw_models(h: HeaderMap) -> Response {
     if !authed(&h) {
         return gw_error(401, "unauthorized");
     }
-    axum::Json(json!({"data": [{"id": "plain-model", "sealed": false}, {"id": "sealed-model"}]})).into_response()
+    axum::Json(json!({"data": [{"id": "plain-model", "sealed": false}, {"id": "sealed-model"}]}))
+        .into_response()
 }
 
 async fn gw_route(State(gw): State<Arc<Gw>>, h: HeaderMap) -> Response {
@@ -146,6 +162,18 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
         gw.rebuild(&id);
     }
     let digest = format!("sha256:{}", hex::encode(Sha256::digest(card.as_bytes())));
+    if lock(&gw.operator_boxes).contains(&id) {
+        let sig = vector_seed("box_private_seed_hex").sign(&statement(&digest, nonce));
+        return axum::Json(json!({
+            "server_id": id,
+            "attest_result": {
+                "attestation": "", "info": "{}", "gpu": "", "keyset_digest": digest, "card": card,
+                "operator_attested": {"format": "trishool-operator-attested-v1", "box_key": vector_box_key(),
+                    "sig": URL_SAFE_NO_PAD.encode(sig.to_bytes())},
+            }
+        }))
+        .into_response();
+    }
     // The "quote" carries what the fake checker needs to answer like dstack-verifier would.
     let quote = json!({"nonce": nonce, "kd": digest, "bad": lock(&gw.bad).contains(&id)});
     let evidence = json!([{"arch": "HOPPER", "certificate": "c", "evidence": "e"}]);
@@ -170,17 +198,32 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
     }
     let text = String::from_utf8_lossy(&body).into_owned();
     lock(&gw.carried).push(text);
-    let id = h.get("x-trishool-box").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-    let token = h.get("x-trishool-route-token").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let id = h
+        .get("x-trishool-box")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let token = h
+        .get("x-trishool-route-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     lock(&gw.sends).push((id.clone(), token.clone()));
-    if gw.refuse_token_once.swap(false, Ordering::SeqCst) || !token.as_ref().is_some_and(|t| lock(&gw.issued).contains(t)) {
+    if gw.refuse_token_once.swap(false, Ordering::SeqCst)
+        || !token.as_ref().is_some_and(|t| lock(&gw.issued).contains(t))
+    {
         return gw_error(403, "route_token_refused");
     }
     if lock(&gw.full).contains(&id) {
-        let others: Vec<String> = lock(&gw.offer).iter().filter(|b| !lock(&gw.full).contains(*b)).cloned().collect();
+        let others: Vec<String> = lock(&gw.offer)
+            .iter()
+            .filter(|b| !lock(&gw.full).contains(*b))
+            .cloned()
+            .collect();
         let mut r = gw_error(409, "sealed_box_unavailable");
-        r.headers_mut().insert("X-Trishool-Route", others.join(",").parse().unwrap());
-        r.headers_mut().insert("X-Trishool-Route-Token", gw.token().parse().unwrap());
+        r.headers_mut()
+            .insert("X-Trishool-Route", others.join(",").parse().unwrap());
+        r.headers_mut()
+            .insert("X-Trishool-Route-Token", gw.token().parse().unwrap());
         return r;
     }
     if gw.moved_once.swap(false, Ordering::SeqCst) {
@@ -189,7 +232,12 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
     let sent: Value = serde_json::from_slice(&body).unwrap();
     let blob = STANDARD.decode(sent["blob"].as_str().unwrap()).unwrap();
     // The box can't open a blob sealed to its old key: the gateway's 400, before any answer.
-    let Some(plaintext) = gw.test_box(&id).open_request(&blob).ok().filter(|_| !lock(&gw.never_opens).contains(&id)) else {
+    let Some(plaintext) = gw
+        .test_box(&id)
+        .open_request(&blob)
+        .ok()
+        .filter(|_| !lock(&gw.never_opens).contains(&id))
+    else {
         return gw_error(400, "e2e_open_failed");
     };
     let opened: Value = serde_json::from_slice(&plaintext).unwrap();
@@ -197,7 +245,8 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
     lock(&gw.opened).push(opened);
     let usage = json!({"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14});
     let events = if stream {
-        let mut events = TestBox::seal_stream(&plaintext, &["Hello from ", "the sealed box"]).unwrap();
+        let mut events =
+            TestBox::seal_stream(&plaintext, &["Hello from ", "the sealed box"]).unwrap();
         let done = events.pop().unwrap();
         events.push(json!({"usage": usage}));
         events.push(done);
@@ -217,6 +266,56 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
     ([("content-type", "application/x-ndjson")], out).into_response()
 }
 
+fn vectors() -> Value {
+    serde_json::from_str(include_str!("../../../vectors/operator_attested_v1.json")).unwrap()
+}
+
+fn vector_seed(name: &str) -> SigningKey {
+    let raw: [u8; 32] = hex::decode(vectors()[name].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    SigningKey::from_bytes(&raw)
+}
+
+fn vector_box_key() -> String {
+    vectors()["customer_attest"]["box_key"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn operator_key() -> String {
+    vectors()["operator_public_key"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// `GET /v1/public/operator-cards/{id}`: public, signed by the operator key, valid 1 h.
+async fn gw_operator_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> Response {
+    gw.cards.fetch_add(1, Ordering::SeqCst);
+    if let Some(status) = *lock(&gw.card_status) {
+        return gw_error(status, "card_route_failed");
+    }
+    if !lock(&gw.operator_boxes).contains(&id) {
+        return gw_error(404, "card_not_found");
+    }
+    let now = trishool_proxy_core::usage::now_ms();
+    let mut card = vectors()["operator_card"].as_object().unwrap().clone();
+    card.remove("sig");
+    card.insert("server_id".into(), json!(id));
+    card.insert("issued_at_ms".into(), json!(now));
+    card.insert("not_after_ms".into(), json!(now + 3_600_000));
+    let signer = match *lock(&gw.card_seed) {
+        Some(seed) => SigningKey::from_bytes(&seed),
+        None => vector_seed("operator_private_seed_hex"),
+    };
+    let sig = signer.sign(&trishool_attest::canonical(&Value::Object(card.clone())).unwrap());
+    card.insert("sig".into(), json!(URL_SAFE_NO_PAD.encode(sig.to_bytes())));
+    axum::Json(Value::Object(card)).into_response()
+}
+
 async fn gateway() -> (Arc<Gw>, String) {
     let gw = Arc::new(Gw::default());
     *lock(&gw.offer) = vec!["box-a1".into(), "box-b2".into()];
@@ -225,6 +324,7 @@ async fn gateway() -> (Arc<Gw>, String) {
         .route("/v1/e2e/route", post(gw_route))
         .route("/v1/e2e/attest", post(gw_attest))
         .route("/v1/e2e/chat/completions", post(gw_chat))
+        .route("/v1/public/operator-cards/{id}", get(gw_operator_card))
         .with_state(gw.clone());
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", tcp.local_addr().unwrap());
@@ -239,8 +339,15 @@ struct FakeCpu;
 impl CpuVerifier for FakeCpu {
     fn verify<'a>(&'a self, attestation_hex: &'a str) -> BoxFut<'a, Result<Value, Refused>> {
         let quote: Value = serde_json::from_slice(&hex::decode(attestation_hex).unwrap()).unwrap();
-        let report = binding(&statement(quote["kd"].as_str().unwrap(), quote["nonce"].as_str().unwrap()));
-        let compose = if quote["bad"] == json!(true) { "dd".repeat(32) } else { "c0".repeat(32) };
+        let report = binding(&statement(
+            quote["kd"].as_str().unwrap(),
+            quote["nonce"].as_str().unwrap(),
+        ));
+        let compose = if quote["bad"] == json!(true) {
+            "dd".repeat(32)
+        } else {
+            "c0".repeat(32)
+        };
         let answer = json!({"is_valid": true, "details": {
             "quote_verified": true, "event_log_verified": true, "os_image_hash_verified": true,
             "tee_variant": "dstack-gcp-tdx",
@@ -257,7 +364,9 @@ struct FakeGpu;
 
 impl GpuVerifier for FakeGpu {
     fn verify<'a>(&'a self, _: &'a [Value], _: &'a str) -> BoxFut<'a, Result<Vec<Value>, Refused>> {
-        let claims = vec![json!({"measres": "success", "x-nvidia-gpu-attestation-report-nonce-match": true, "hwmodel": "GH100 A01 GSP BROM"})];
+        let claims = vec![
+            json!({"measres": "success", "x-nvidia-gpu-attestation-report-nonce-match": true, "hwmodel": "GH100 A01 GSP BROM"}),
+        ];
         Box::pin(async move { Ok(claims) })
     }
 }
@@ -273,22 +382,40 @@ struct Proxy {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 async fn proxy(gateway_url: &str, tweak: impl FnOnce(&mut Settings)) -> Proxy {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::isolated(dir.path().to_path_buf());
     paths.ensure().unwrap();
-    let mut s = Settings { gateway_url: gateway_url.into(), port: free_port(), release: release(), ..Settings::default() };
+    let mut s = Settings {
+        gateway_url: gateway_url.into(),
+        port: free_port(),
+        release: release(),
+        ..Settings::default()
+    };
     tweak(&mut s);
     config::save_settings(&paths, &s).unwrap();
     let svc = Service::open(paths).unwrap();
     svc.use_checkers(Arc::new(FakeCpu), Arc::new(FakeGpu));
-    svc.inner().secrets.update(|x| x.api_key = Some(KEY.into())).unwrap();
+    svc.inner()
+        .secrets
+        .update(|x| x.api_key = Some(KEY.into()))
+        .unwrap();
     let addr = svc.serve().await.unwrap();
     let token = svc.reveal_token(None).unwrap();
-    Proxy { svc, dir, url: format!("http://{addr}"), token, http: reqwest::Client::new() }
+    Proxy {
+        svc,
+        dir,
+        url: format!("http://{addr}"),
+        token,
+        http: reqwest::Client::new(),
+    }
 }
 
 impl Proxy {
@@ -319,7 +446,9 @@ impl Proxy {
             if entry.file_name().is_some_and(|n| n == "credentials.json") {
                 continue;
             }
-            all.push_str(&String::from_utf8_lossy(&std::fs::read(&entry).unwrap_or_default()));
+            all.push_str(&String::from_utf8_lossy(
+                &std::fs::read(&entry).unwrap_or_default(),
+            ));
         }
         all
     }
@@ -329,7 +458,11 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = vec![];
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         let p = e.path();
-        if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+        if p.is_dir() {
+            out.extend(walk(&p))
+        } else {
+            out.push(p)
+        }
     }
     out
 }
@@ -367,7 +500,11 @@ async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
     // The box read the prompt; the gateway only ever carried sealed bytes.
     assert_eq!(lock(&gw.opened)[0]["messages"][0]["content"], PROMPT);
     assert_eq!(lock(&gw.opened)[0]["max_tokens"], 4096);
-    assert!(lock(&gw.carried).iter().all(|b| !b.contains(PROMPT) && !b.contains("blue folder")));
+    assert!(
+        lock(&gw.carried)
+            .iter()
+            .all(|b| !b.contains(PROMPT) && !b.contains("blue folder"))
+    );
     // Sent to the gateway's first choice with the token it issued for that list.
     let (sent_to, token) = lock(&gw.sends)[0].clone();
     assert_eq!(sent_to, "box-a1");
@@ -376,7 +513,10 @@ async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
     // Usage keeps counts, never content or keys.
     let recent = p.svc.snapshot().recent;
     assert_eq!(recent.len(), 1);
-    assert_eq!((recent[0].prompt_tokens, recent[0].completion_tokens), (9, 5));
+    assert_eq!(
+        (recent[0].prompt_tokens, recent[0].completion_tokens),
+        (9, 5)
+    );
     assert_eq!(recent[0].agent, "default");
     let written = p.written();
     for secret in [PROMPT, ANSWER, KEY, p.token.as_str()] {
@@ -420,7 +560,10 @@ async fn a_full_box_moves_to_the_gateways_next_choice_with_its_new_token() {
     assert_eq!(sends[1].0, "box-b2");
     // The 409's own token, not the one issued for the first list.
     assert_ne!(sends[1].1, sends[0].1);
-    assert_eq!(sends[1].1.as_deref(), lock(&gw.issued).last().map(String::as_str));
+    assert_eq!(
+        sends[1].1.as_deref(),
+        lock(&gw.issued).last().map(String::as_str)
+    );
 }
 
 #[tokio::test]
@@ -431,7 +574,10 @@ async fn a_refused_route_token_is_retried_once_on_a_fresh_route() {
     gw.refuse_token_once.store(true, Ordering::SeqCst);
     let r = p.chat(false).await;
     assert_eq!(r.status(), 200);
-    assert!(gw.routes.load(Ordering::SeqCst) > routes, "asked for a fresh route");
+    assert!(
+        gw.routes.load(Ordering::SeqCst) > routes,
+        "asked for a fresh route"
+    );
     let sends = lock(&gw.sends).clone();
     assert_eq!(sends.len(), 2);
     assert_ne!(sends[0].1, sends[1].1);
@@ -452,9 +598,16 @@ async fn a_rebuilt_box_is_proven_again_and_the_first_request_still_served() {
     let r = p.chat(false).await;
 
     assert_eq!(r.status(), 200);
-    assert_eq!(gw.attests.load(Ordering::SeqCst), attests + 2, "the stale proof, then one new one");
+    assert_eq!(
+        gw.attests.load(Ordering::SeqCst),
+        attests + 2,
+        "the stale proof, then one new one"
+    );
     let sends = lock(&gw.sends)[sends..].to_vec();
-    assert_eq!(sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["box-a1", "box-a1"]);
+    assert_eq!(
+        sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+        ["box-a1", "box-a1"]
+    );
 }
 
 #[tokio::test]
@@ -469,7 +622,11 @@ async fn a_box_moved_to_another_model_is_proven_again_and_the_request_still_serv
     let r = p.chat(false).await;
 
     assert_eq!(r.status(), 200);
-    assert_eq!(gw.attests.load(Ordering::SeqCst), attests + 2, "its moved proof dropped, proven again");
+    assert_eq!(
+        gw.attests.load(Ordering::SeqCst),
+        attests + 2,
+        "its moved proof dropped, proven again"
+    );
     assert_eq!(lock(&gw.sends).len() - sends, 2);
 }
 
@@ -484,8 +641,15 @@ async fn a_box_still_refusing_after_its_new_proof_is_returned_as_is_without_a_lo
     let r = p.chat(false).await;
 
     assert_eq!(r.status(), 400);
-    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "e2e_open_failed");
-    assert_eq!(lock(&gw.sends).len() - sends, 2, "one resend, never a second");
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "e2e_open_failed"
+    );
+    assert_eq!(
+        lock(&gw.sends).len() - sends,
+        2,
+        "one resend, never a second"
+    );
 }
 
 #[tokio::test]
@@ -499,12 +663,23 @@ async fn a_token_older_than_six_seconds_is_renewed_before_sending() {
     let started = std::time::Instant::now();
     let r = p.chat_in(false, "c-slow").await;
     assert_eq!(r.status(), 200);
-    assert!(started.elapsed() >= Duration::from_secs(6), "the slow proof ran");
+    assert!(
+        started.elapsed() >= Duration::from_secs(6),
+        "the slow proof ran"
+    );
     let sends = lock(&gw.sends).clone();
     assert_eq!(sends.len(), 1, "no refusal and no retry");
     assert_eq!(sends[0].0, "box-c3");
-    assert_eq!(lock(&gw.issued).len(), issued_before + 2, "one route, then one renewal");
-    assert_eq!(sends[0].1.as_deref(), lock(&gw.issued).last().map(String::as_str), "sent with the renewed token");
+    assert_eq!(
+        lock(&gw.issued).len(),
+        issued_before + 2,
+        "one route, then one renewal"
+    );
+    assert_eq!(
+        sends[0].1.as_deref(),
+        lock(&gw.issued).last().map(String::as_str),
+        "sent with the renewed token"
+    );
 }
 
 // ---------------------------------------------------------------- fail closed
@@ -518,10 +693,18 @@ async fn a_box_with_the_wrong_software_is_never_sent_anything() {
     assert_eq!(snap.protection, Protection::Failed);
     let problem = snap.problem.unwrap();
     assert_eq!(problem.code, "verification_failed");
-    assert!(problem.plain.contains("Nothing was sent"), "{}", problem.plain);
+    assert!(
+        problem.plain.contains("Nothing was sent"),
+        "{}",
+        problem.plain
+    );
     let v = p.svc.verification().unwrap();
     assert!(!v.ok);
-    assert_eq!(v.checks[2].ok, Some(false), "the software check is the one that failed");
+    assert_eq!(
+        v.checks[2].ok,
+        Some(false),
+        "the software check is the one that failed"
+    );
     let r = p.chat(false).await;
     assert_eq!(r.status(), 503);
     assert!(r.text().await.unwrap().contains("not_protected"));
@@ -554,17 +737,48 @@ async fn the_local_api_needs_a_local_token() {
     let (_gw, url) = gateway().await;
     let p = protected(&url, lenient).await;
     let body = Proxy::chat_body(false);
-    let none = p.http.post(format!("{}/v1/chat/completions", p.url)).json(&body).send().await.unwrap();
+    let none = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(none.status(), 401);
-    let wrong = p.http.post(format!("{}/v1/chat/completions", p.url)).bearer_auth("sk-tri-local-nope").json(&body).send().await.unwrap();
+    let wrong = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .bearer_auth("sk-tri-local-nope")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(wrong.status(), 401);
     // The real API key is not a local token.
-    let real = p.http.post(format!("{}/v1/chat/completions", p.url)).bearer_auth(KEY).json(&body).send().await.unwrap();
+    let real = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .bearer_auth(KEY)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(real.status(), 401);
-    let models = p.http.get(format!("{}/v1/models", p.url)).send().await.unwrap();
+    let models = p
+        .http
+        .get(format!("{}/v1/models", p.url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(models.status(), 401);
     // Anthropic clients send x-api-key.
-    let anthropic = p.http.get(format!("{}/v1/models", p.url)).header("x-api-key", &p.token).send().await.unwrap();
+    let anthropic = p
+        .http
+        .get(format!("{}/v1/models", p.url))
+        .header("x-api-key", &p.token)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(anthropic.status(), 200);
     let listed: Value = anthropic.json().await.unwrap();
     assert_eq!(listed["data"].as_array().unwrap().len(), 2);
@@ -574,18 +788,42 @@ async fn the_local_api_needs_a_local_token() {
 async fn browser_pages_and_strange_hosts_are_refused() {
     let (_gw, url) = gateway().await;
     let p = protected(&url, lenient).await;
-    let page = p.http.post(format!("{}/v1/chat/completions", p.url)).bearer_auth(&p.token)
-        .header("Origin", "https://evil.example").json(&Proxy::chat_body(false)).send().await.unwrap();
+    let page = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .bearer_auth(&p.token)
+        .header("Origin", "https://evil.example")
+        .json(&Proxy::chat_body(false))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(page.status(), 403);
     // DNS rebinding: a name that resolves here but isn't ours.
-    let rebound = p.http.get(format!("{}/health", p.url)).header("Host", "evil.example:8787").send().await.unwrap();
+    let rebound = p
+        .http
+        .get(format!("{}/health", p.url))
+        .header("Host", "evil.example:8787")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(rebound.status(), 421);
-    let health = p.http.get(format!("{}/health", p.url)).send().await.unwrap();
+    let health = p
+        .http
+        .get(format!("{}/health", p.url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(health.status(), 200);
     let h: Value = health.json().await.unwrap();
     assert_eq!(h["protected"], true);
     // Only the listed endpoints exist; nothing else is forwarded.
-    let other = p.http.get(format!("{}/v1/e2e/route", p.url)).bearer_auth(&p.token).send().await.unwrap();
+    let other = p
+        .http
+        .get(format!("{}/v1/e2e/route", p.url))
+        .bearer_auth(&p.token)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(other.status(), 404);
 }
 
@@ -598,7 +836,13 @@ async fn an_allowed_client_host_is_accepted() {
     })
     .await;
     let port = p.svc.snapshot().local_api.port;
-    let r = p.http.get(format!("{}/health", p.url)).header("Host", format!("proxy.internal:{port}")).send().await.unwrap();
+    let r = p
+        .http
+        .get(format!("{}/health", p.url))
+        .header("Host", format!("proxy.internal:{port}"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200);
 }
 
@@ -632,10 +876,238 @@ async fn before_protection_every_inference_is_refused() {
 async fn a_refused_api_key_is_not_kept() {
     let (_gw, url) = gateway().await;
     let p = proxy(&url, lenient).await;
-    let refused = p.svc.sign_in("tri-wrong-key-0123456789abcdef").await.unwrap_err();
+    let refused = p
+        .svc
+        .sign_in("tri-wrong-key-0123456789abcdef")
+        .await
+        .unwrap_err();
     assert_eq!(refused.code, "key_refused");
     assert_eq!(p.svc.inner().secrets.get().api_key.as_deref(), Some(KEY));
     let snap = p.svc.snapshot();
     assert_eq!(snap.key_hint.as_deref(), Some("…cdef"));
     assert!(!serde_json::to_string(&snap).unwrap().contains(KEY));
+}
+
+// ---------------------------------------------------------------- operator-attested (non-TEE) boxes
+
+fn operator_box(gw: &Gw) {
+    lock(&gw.operator_boxes).insert("opr-c3".into());
+    *lock(&gw.offer) = vec!["opr-c3".into()];
+}
+
+fn pinned(s: &mut Settings) {
+    s.strict_receipts = false;
+    s.operator_key = operator_key();
+}
+
+#[tokio::test]
+async fn a_operator_attested_box_is_proven_by_its_operator_card_and_shown_as_not_tee() {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    let p = protected(&url, pinned).await;
+
+    let v = p.svc.verification().unwrap();
+    assert!(v.ok);
+    assert!(!v.tee);
+    assert_eq!(v.trust, "operator-attested (proved by operator)");
+    assert_eq!(v.summary, "Operator-attested (proved by operator)");
+    // The hardware and firmware checks are not applicable, never passed.
+    assert_eq!(v.checks[0].ok, None);
+    assert!(v.checks[0].detail.starts_with("Not applicable"));
+    assert_eq!(v.checks[3].ok, None);
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 1);
+
+    let snap = p.svc.snapshot();
+    assert_eq!(snap.boxes.len(), 1);
+    assert!(!snap.boxes[0].tee);
+    assert_eq!(snap.boxes[0].trust, "operator_attested");
+    assert_eq!(
+        snap.boxes[0].trust_label,
+        "operator-attested (proved by operator)"
+    );
+
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], json!(ANSWER));
+    assert!(!lock(&gw.carried).iter().any(|c| c.contains(PROMPT)));
+    let record = p.svc.usage(1, None).remove(0);
+    assert_eq!(record.trust.as_deref(), Some("operator_attested"));
+    let view = p.svc.receipt(&record.id).unwrap();
+    assert_eq!(view.tee, Some(false));
+    assert_eq!(
+        view.trust.as_deref(),
+        Some("operator-attested (proved by operator)")
+    );
+    assert_eq!(view.checks[0].title, "Signed by the proven box");
+}
+
+#[tokio::test]
+async fn tee_only_refuses_a_operator_attested_box_before_anything_is_sealed() {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    let p = proxy(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    let snap = p.svc.start().await;
+    assert_eq!(snap.protection, Protection::Failed);
+    let v = p.svc.verification().unwrap();
+    assert_eq!(v.checks[0].ok, Some(false));
+    assert!(
+        v.checks[0].detail.contains("TEE only"),
+        "{}",
+        v.checks[0].detail
+    );
+    // Refused before the operator card was even fetched, and nothing was sealed or sent.
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn tee_only_still_accepts_a_tee_box() {
+    let (_gw, url) = gateway().await;
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    let v = p.svc.verification().unwrap();
+    assert!(v.tee);
+    assert_eq!(v.trust, "secure hardware (TEE)");
+    assert!(v.checks.iter().all(|c| c.ok == Some(true)));
+    assert!(p.svc.snapshot().boxes[0].tee);
+}
+
+#[tokio::test]
+async fn without_a_pinned_operator_key_a_operator_attested_box_is_refused() {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    let p = proxy(&url, lenient).await;
+    let snap = p.svc.start().await;
+    assert_eq!(snap.protection, Protection::Failed);
+    let v = p.svc.verification().unwrap();
+    assert!(
+        v.checks[0].detail.contains("no valid operator key"),
+        "{}",
+        v.checks[0].detail
+    );
+    // Nothing is learned from the network: the card is not even fetched.
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+    assert!(lock(&gw.sends).is_empty());
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 503);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn an_operator_card_signed_by_another_key_is_refused() {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    *lock(&gw.card_seed) = Some([0x55; 32]);
+    let p = proxy(&url, pinned).await;
+    let snap = p.svc.start().await;
+    assert_eq!(snap.protection, Protection::Failed);
+    let v = p.svc.verification().unwrap();
+    assert!(
+        v.checks[0].detail.contains("operator card"),
+        "{}",
+        v.checks[0].detail
+    );
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn a_tee_box_has_no_operator_card_and_never_asks_for_one() {
+    let (gw, url) = gateway().await;
+    let _p = protected(&url, pinned).await;
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn tee_only_passes_over_an_operator_box_on_the_route_list_to_a_tee_box() {
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("opr-c3".into());
+    *lock(&gw.offer) = vec!["opr-c3".into(), "box-a1".into()];
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    let v = p.svc.verification().unwrap();
+    assert!(v.tee);
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    // Nothing was ever sealed to, or a card fetched for, the operator-attested box.
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "box-a1"));
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+    assert!(p.svc.snapshot().boxes.iter().all(|b| b.tee));
+}
+
+#[tokio::test]
+async fn tee_only_passes_over_an_operator_box_on_the_gateways_409_list() {
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("opr-c3".into());
+    *lock(&gw.offer) = vec!["box-a1".into(), "opr-c3".into(), "box-b2".into()];
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    lock(&gw.full).insert("box-a1".into());
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    let sends: Vec<String> = lock(&gw.sends).iter().map(|(b, _)| b.clone()).collect();
+    assert_eq!(sends, vec!["box-a1".to_string(), "box-b2".to_string()]);
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn tee_only_with_only_operator_boxes_offered_refuses_with_tee_only() {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    let p = proxy(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    assert_eq!(p.svc.start().await.protection, Protection::Failed);
+    let v = p.svc.verification().unwrap();
+    assert!(
+        v.checks[0].detail.contains("TEE only"),
+        "{}",
+        v.checks[0].detail
+    );
+    assert!(lock(&gw.sends).is_empty());
+}
+
+async fn card_failure_detail(tweak: impl FnOnce(&Gw, &mut Settings)) -> String {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    let mut extra = Settings::default();
+    tweak(&gw, &mut extra);
+    let p = proxy(&url, |s| {
+        pinned(s);
+        if !extra.platform_url.is_empty() {
+            s.platform_url = extra.platform_url.clone();
+        }
+    })
+    .await;
+    assert_eq!(p.svc.start().await.protection, Protection::Failed);
+    assert!(lock(&gw.sends).is_empty());
+    p.svc.verification().unwrap().checks[0].detail.clone()
+}
+
+#[tokio::test]
+async fn an_operator_card_that_cant_be_fetched_is_refused_with_its_own_reason() {
+    let down = card_failure_detail(|gw, _| *lock(&gw.card_status) = Some(503)).await;
+    assert!(down.contains("can't be reached"), "{down}");
+    let gone = card_failure_detail(|gw, _| *lock(&gw.card_status) = Some(404)).await;
+    assert!(gone.contains("no operator card"), "{gone}");
+    let unreachable = card_failure_detail(|_, s| {
+        s.platform_url = format!("http://127.0.0.1:{}", free_port());
+    })
+    .await;
+    assert!(unreachable.contains("can't be reached"), "{unreachable}");
 }

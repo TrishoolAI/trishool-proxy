@@ -67,7 +67,8 @@ pub fn card_key(e2e_key: &str) -> Result<EncapsulationKey, SealedError> {
         .as_slice()
         .try_into()
         .map_err(|_| err("the card's e2e_key is not an ML-KEM-768 public key"))?;
-    EncapsulationKey::new(key).map_err(|_| err("the card's e2e_key is not an ML-KEM-768 public key"))
+    EncapsulationKey::new(key)
+        .map_err(|_| err("the card's e2e_key is not an ML-KEM-768 public key"))
 }
 
 pub fn encode_card_key(key: &EncapsulationKey) -> String {
@@ -83,17 +84,24 @@ fn cipher(shared: &[u8], ct: &[u8], info: &[u8]) -> ChaCha20Poly1305 {
 }
 
 fn b64(text: Option<&Value>) -> Result<Vec<u8>, SealedError> {
-    let text = text.and_then(Value::as_str).ok_or_else(|| err("expected base64 text"))?;
-    STANDARD.decode(text).map_err(|_| err("expected base64 text"))
+    let text = text
+        .and_then(Value::as_str)
+        .ok_or_else(|| err("expected base64 text"))?;
+    STANDARD
+        .decode(text)
+        .map_err(|_| err("expected base64 text"))
 }
 
 fn open(cipher: &ChaCha20Poly1305, nonce: &[u8], sealed: &[u8]) -> Result<Vec<u8>, SealedError> {
-    cipher.decrypt(Nonce::from_slice(nonce), sealed).map_err(|_| err("the answer does not open"))
+    cipher
+        .decrypt(Nonce::from_slice(nonce), sealed)
+        .map_err(|_| err("the answer does not open"))
 }
 
 fn decaps(key: &DecapsulationKey, ct: &[u8]) -> Result<Vec<u8>, SealedError> {
-    let ct: Ciphertext =
-        ct.try_into().map_err(|_| err("not an ML-KEM-768 ciphertext"))?;
+    let ct: Ciphertext = ct
+        .try_into()
+        .map_err(|_| err("not an ML-KEM-768 ciphertext"))?;
     Ok(key.decapsulate(&ct).to_vec())
 }
 
@@ -160,7 +168,13 @@ impl SealedRequest {
     }
 
     pub fn stream_opener(&self) -> StreamOpener<'_> {
-        StreamOpener { key: &self.response, cipher: None, next: 0, done: false, usage: None }
+        StreamOpener {
+            key: &self.response,
+            cipher: None,
+            next: 0,
+            done: false,
+            usage: None,
+        }
     }
 }
 
@@ -205,7 +219,10 @@ impl StreamOpener<'_> {
         let mut expected = [0u8; NONCE_BYTES];
         expected[4..].copy_from_slice(&self.next.to_be_bytes());
         if nonce != expected {
-            return Err(SealedError(format!("piece {} missing or out of order", self.next)));
+            return Err(SealedError(format!(
+                "piece {} missing or out of order",
+                self.next
+            )));
         }
         let text = String::from_utf8(open(cipher, nonce, sealed)?)
             .map_err(|_| err("a sealed piece is not UTF-8"))?;
@@ -221,7 +238,10 @@ impl StreamOpener<'_> {
 /// The JSON sealed: the OpenAI body plus our response key (and cache salt), Python-sorted.
 fn plaintext(body: &Map<String, Value>, response_key: &[u8], cache_salt: Option<&str>) -> Vec<u8> {
     let mut sealed = body.clone();
-    sealed.insert("e2e_response_pk".into(), Value::String(STANDARD.encode(response_key)));
+    sealed.insert(
+        "e2e_response_pk".into(),
+        Value::String(STANDARD.encode(response_key)),
+    );
     if let Some(salt) = cache_salt {
         sealed.insert("cache_salt".into(), Value::String(salt.to_owned()));
     }
@@ -229,8 +249,18 @@ fn plaintext(body: &Map<String, Value>, response_key: &[u8], cache_salt: Option<
 }
 
 /// Seals `body` (an OpenAI chat body) to the box's card key.
-pub fn seal_request(e2e_key: &str, body: &Map<String, Value>) -> Result<SealedRequest, SealedError> {
-    seal_with(e2e_key, body, None, ResponseKey::generate(), random::<32>(), random::<NONCE_BYTES>())
+pub fn seal_request(
+    e2e_key: &str,
+    body: &Map<String, Value>,
+) -> Result<SealedRequest, SealedError> {
+    seal_with(
+        e2e_key,
+        body,
+        None,
+        ResponseKey::generate(),
+        random::<32>(),
+        random::<NONCE_BYTES>(),
+    )
 }
 
 /// [`seal_request`] with every random input given: for test vectors only.
@@ -271,7 +301,12 @@ pub fn seal_with(
         "stream": body.get("stream") == Some(&Value::Bool(true)),
         "path": PATH,
     });
-    Ok(SealedRequest { blob, headers, plaintext: plain, response })
+    Ok(SealedRequest {
+        blob,
+        headers,
+        plaintext: plain,
+        response,
+    })
 }
 
 /// Test-side helpers: a box that opens requests and seals answers, so the whole path is tested
@@ -307,7 +342,10 @@ pub mod testbox {
         fn response_key(plaintext: &[u8]) -> Result<EncapsulationKey, SealedError> {
             let body: Value = serde_json::from_slice(plaintext).map_err(|_| err("bad body"))?;
             let pk = b64(body.get("e2e_response_pk"))?;
-            let key = pk.as_slice().try_into().map_err(|_| err("bad response key"))?;
+            let key = pk
+                .as_slice()
+                .try_into()
+                .map_err(|_| err("bad response key"))?;
             EncapsulationKey::new(key).map_err(|_| err("bad response key"))
         }
 
@@ -316,7 +354,8 @@ pub mod testbox {
             let key = Self::response_key(plaintext)?;
             let (ct, shared) = key.encapsulate_deterministic(&random::<32>().into());
             let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-            gz.write_all(answer.to_string().as_bytes()).map_err(|_| err("gzip"))?;
+            gz.write_all(answer.to_string().as_bytes())
+                .map_err(|_| err("gzip"))?;
             let compressed = gz.finish().map_err(|_| err("gzip"))?;
             let nonce = random::<NONCE_BYTES>();
             let sealed = cipher(&shared, &ct, ANSWER_INFO)
@@ -353,8 +392,8 @@ pub mod testbox {
 mod tests {
     use super::testbox::TestBox;
     use super::*;
-    use sha2::{Digest, Sha512};
     use serde_json::json;
+    use sha2::{Digest, Sha512};
 
     fn seed(text: &str) -> [u8; 64] {
         Sha512::digest(text.as_bytes()).into()
@@ -377,15 +416,28 @@ mod tests {
             serde_json::from_str(include_str!("../../../vectors/box_protocol_v1.json")).unwrap();
         assert_eq!(test.e2e_key(), vectors["aci"]["e2e_key"].as_str().unwrap());
         let response = ResponseKey::from_seed(seed("trishool box protocol v1 test customer"));
-        let sealed = seal_with(&test.e2e_key(), &body(), Some("customer-salt"), response,
-            [7u8; 32], [0u8; NONCE_BYTES]).unwrap();
+        let sealed = seal_with(
+            &test.e2e_key(),
+            &body(),
+            Some("customer-salt"),
+            response,
+            [7u8; 32],
+            [0u8; NONCE_BYTES],
+        )
+        .unwrap();
         let opened = test.open_request(&sealed.blob).unwrap();
         assert_eq!(opened, sealed.plaintext);
         let text = String::from_utf8(opened).unwrap();
-        assert!(text.starts_with(r#"{"cache_salt":"customer-salt","e2e_response_pk":""#), "{text}");
+        assert!(
+            text.starts_with(r#"{"cache_salt":"customer-salt","e2e_response_pk":""#),
+            "{text}"
+        );
         assert!(text.ends_with(r#"","max_tokens":64,"messages":[{"content":"Say hi.","role":"user"}],"model":"rel-1","stream":true}"#));
-        assert_eq!(sealed.headers, json!({"model":"rel-1","max_tokens":64,
-            "body_bytes": text.len(), "stream": true, "path": "/v1/chat/completions"}));
+        assert_eq!(
+            sealed.headers,
+            json!({"model":"rel-1","max_tokens":64,
+            "body_bytes": text.len(), "stream": true, "path": "/v1/chat/completions"})
+        );
     }
 
     #[test]
@@ -405,7 +457,10 @@ mod tests {
         let plain = test.open_request(&sealed.blob).unwrap();
         let events = TestBox::seal_stream(&plain, &["Hel", "lo"]).unwrap();
         let mut opener = sealed.stream_opener();
-        let texts: Vec<_> = events.iter().filter_map(|e| opener.feed(e).unwrap()).collect();
+        let texts: Vec<_> = events
+            .iter()
+            .filter_map(|e| opener.feed(e).unwrap())
+            .collect();
         assert_eq!(texts, ["Hel", "lo"]);
         assert!(opener.done);
 
@@ -425,7 +480,10 @@ mod tests {
         let plain = test.open_request(&sealed.blob).unwrap();
         let event = TestBox::seal_answer(&plain, &json!({})).unwrap();
         let second = seal_request(&test.e2e_key(), &body()).unwrap();
-        assert!(second.open_answer(&event).is_err(), "a one-time key opens only its own answer");
+        assert!(
+            second.open_answer(&event).is_err(),
+            "a one-time key opens only its own answer"
+        );
     }
 
     #[test]

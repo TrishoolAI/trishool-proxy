@@ -22,11 +22,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use trishool_attest::{CpuVerifier, DstackVerifierHttp, GpuVerifier, NrasClient};
+use trishool_attest::{
+    CpuVerifier, DstackVerifierHttp, GpuVerifier, NrasClient, OPERATOR_TRUST_LABEL, Trust,
+};
 
 use crate::agents::Agents;
 use crate::config::{self, Paths};
-use crate::engine::{Engine, EngineConfig, ProvenBox, ProxyError};
+use crate::engine::{Engine, EngineConfig, ProvenBox, ProxyError, trust_label};
 use crate::secrets::{self, DEFAULT_AGENT, SecretStore};
 use crate::types::*;
 use crate::usage::{UsageLog, now_ms};
@@ -54,40 +56,142 @@ pub struct Verification {
     pub details: Vec<(String, String)>,
     /// Short one-liner for the protection card ("Intel TDX + NVIDIA GPU").
     pub summary: String,
+    /// `false` when the proven box is operator-attested (no TEE).
+    #[serde(default)]
+    pub tee: bool,
+    /// "secure hardware (TEE)" or "operator-attested (proved by operator)"; empty before a proof.
+    #[serde(default)]
+    pub trust: String,
 }
 
 /// One request's receipt panel.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReceiptView {
     pub record: UsageRecord,
+    /// `Some(false)` when the box was operator-attested (no TEE); None when no box was reached.
+    pub tee: Option<bool>,
+    /// e.g. "operator-attested (proved by operator)".
+    pub trust: Option<String>,
     pub checks: Vec<CheckView>,
     pub receipt: Option<Value>,
 }
 
 const CHECK_TITLES: [(&str, &str); 5] = [
-    ("Genuine secure hardware", "The hardware proof is signed by Intel and NVIDIA, and it checks out."),
-    ("Fresh proof, made for you", "It answers a random challenge this app sent just now, so it can't be an old recording."),
-    ("Trishool's approved software", "It runs exactly the release Trishool published, not a modified copy."),
-    ("Security patches up to date", "The hardware reports its security firmware is current."),
-    ("Your prompts are sealed for it", "The sealing key belongs to that proven hardware. Nobody in between, including Trishool, can read your prompts."),
+    (
+        "Genuine secure hardware",
+        "The hardware proof is signed by Intel and NVIDIA, and it checks out.",
+    ),
+    (
+        "Fresh proof, made for you",
+        "It answers a random challenge this app sent just now, so it can't be an old recording.",
+    ),
+    (
+        "Trishool's approved software",
+        "It runs exactly the release Trishool published, not a modified copy.",
+    ),
+    (
+        "Security patches up to date",
+        "The hardware reports its security firmware is current.",
+    ),
+    (
+        "Your prompts are sealed for it",
+        "The sealing key belongs to that proven hardware. Nobody in between, including Trishool, can read your prompts.",
+    ),
 ];
 
 /// Which of the five checks a refusal code belongs to, and the plain reason.
 fn refusal_check(code: &str) -> (usize, &'static str) {
     let c = code.strip_prefix("box_proof_refused:").unwrap_or(code);
     match c {
-        "bad_nonce" | "report_data_mismatch" => (1, "The proof didn't answer this app's challenge, so it could be a replay."),
+        "bad_nonce" | "report_data_mismatch" => (
+            1,
+            "The proof didn't answer this app's challenge, so it could be a replay.",
+        ),
         "card_expired" => (1, "The hardware's proof has expired."),
-        "wrong_compose" | "wrong_os_image" | "wrong_app_id" | "wrong_key_provider" => {
-            (2, "The software it runs is not a release Trishool published.")
-        }
-        "release_not_configured" => (2, "No approved release is set on this computer, so the software can't be checked."),
+        "wrong_compose" | "wrong_os_image" | "wrong_app_id" | "wrong_key_provider" => (
+            2,
+            "The software it runs is not a release Trishool published.",
+        ),
+        "release_not_configured" => (
+            2,
+            "No approved release is set on this computer, so the software can't be checked.",
+        ),
         "tcb_out_of_date" => (3, "The hardware's security firmware is out of date."),
-        "card_mismatch" | "card_has_no_e2e_key" => (4, "The sealing key doesn't belong to the proven hardware."),
-        "dstack_verifier_unavailable" => (0, "The hardware checker can't be reached, so nothing could be verified."),
-        "nras_unavailable" => (0, "NVIDIA's GPU checker can't be reached, so nothing could be verified."),
+        "card_mismatch" | "card_has_no_e2e_key" => {
+            (4, "The sealing key doesn't belong to the proven hardware.")
+        }
+        "dstack_verifier_unavailable" => (
+            0,
+            "The hardware checker can't be reached, so nothing could be verified.",
+        ),
+        "nras_unavailable" => (
+            0,
+            "NVIDIA's GPU checker can't be reached, so nothing could be verified.",
+        ),
+        "tee_only" => (
+            0,
+            "This box has no secure hardware (it is operator-attested), and TEE only is on.",
+        ),
+        "operator_key_unset" | "operator_key_invalid" => (
+            0,
+            "This box is vouched for by Trishool's operator, but no valid operator key is set on this computer.",
+        ),
+        "operator_card_unavailable" => (
+            0,
+            "Trishool's operator card for this box can't be reached right now, so the box wasn't used.",
+        ),
+        "operator_card_not_found" => (
+            0,
+            "Trishool has no operator card for this box (it is not approved, or no longer), so it wasn't used.",
+        ),
+        "operator_card_invalid"
+        | "operator_card_expired"
+        | "operator_card_wrong_box"
+        | "box_key_mismatch"
+        | "operator_attested_box" => (0, "Trishool's operator card for this box didn't check out."),
+        "bad_box_signature" => (
+            1,
+            "The box's signature didn't answer this app's challenge, so it could be a replay.",
+        ),
         _ => (0, "The hardware proof didn't check out."),
     }
+}
+
+/// The five checks for an operator-attested box (no TEE): the hardware and firmware checks are not
+/// applicable, never "passed".
+fn operator_attested_checks() -> Vec<CheckView> {
+    let check = |title: &str, detail: &str, ok: Option<bool>| CheckView {
+        title: title.into(),
+        detail: detail.into(),
+        ok,
+    };
+    vec![
+        check(
+            CHECK_TITLES[0].0,
+            "Not applicable: this box has no secure hardware (TEE). Trishool's operator vouches for it with a signed operator card, checked with the operator key set on this computer.",
+            None,
+        ),
+        check(
+            CHECK_TITLES[1].0,
+            "The box's own key signed a random challenge this app sent just now, so it can't be an old recording.",
+            Some(true),
+        ),
+        check(
+            CHECK_TITLES[2].0,
+            "Not proven by hardware: Trishool's operator card says this box was approved to run its build.",
+            None,
+        ),
+        check(
+            CHECK_TITLES[3].0,
+            "Not applicable: there is no secure hardware to report its firmware.",
+            None,
+        ),
+        check(
+            CHECK_TITLES[4].0,
+            "The sealing key is the one this box's operator-approved key signed. The box's operator could read your prompts; Trishool's gateway can't.",
+            Some(true),
+        ),
+    ]
 }
 
 fn checks_for(failed: Option<&str>) -> Vec<CheckView> {
@@ -96,32 +200,73 @@ fn checks_for(failed: Option<&str>) -> Vec<CheckView> {
         .iter()
         .enumerate()
         .map(|(i, (t, d))| match fail {
-            Some((at, why)) if i == at => CheckView { title: (*t).into(), detail: format!("{why} Nothing was sent."), ok: Some(false) },
-            Some((at, _)) if i > at => CheckView { title: (*t).into(), detail: "Not checked: an earlier check failed.".into(), ok: None },
-            _ => CheckView { title: (*t).into(), detail: (*d).into(), ok: Some(true) },
+            Some((at, why)) if i == at => CheckView {
+                title: (*t).into(),
+                detail: format!("{why} Nothing was sent."),
+                ok: Some(false),
+            },
+            Some((at, _)) if i > at => CheckView {
+                title: (*t).into(),
+                detail: "Not checked: an earlier check failed.".into(),
+                ok: None,
+            },
+            _ => CheckView {
+                title: (*t).into(),
+                detail: (*d).into(),
+                ok: Some(true),
+            },
         })
         .collect()
 }
 
 fn fingerprint(s: &str) -> String {
     let h = s.trim_start_matches("0x");
-    if h.len() > 20 { format!("{}…{}", &h[..8], &h[h.len() - 8..]) } else { h.to_owned() }
+    if h.len() > 20 {
+        format!("{}…{}", &h[..8], &h[h.len() - 8..])
+    } else {
+        h.to_owned()
+    }
 }
 
 fn verification_from(p: &ProvenBox) -> Verification {
-    let fact = |k: &str| p.facts.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+    if !p.trust.is_tee() {
+        return operator_attested_verification(p);
+    }
+    let fact = |k: &str| {
+        p.facts
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     let tee = fact("tee_variant");
-    let hw = if tee.contains("tdx") || tee.is_empty() { "Intel TDX confidential VM" } else { "Confidential VM" };
+    let hw = if tee.contains("tdx") || tee.is_empty() {
+        "Intel TDX confidential VM"
+    } else {
+        "Confidential VM"
+    };
     let gpus = match p.gpu_count {
         0 => String::new(),
         1 => " · 1 NVIDIA GPU, confidential computing on".into(),
         n => format!(" · {n} NVIDIA GPUs, confidential computing on"),
     };
-    let release = p.subject.get("release").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| fact("app_id"));
+    let release = p
+        .subject
+        .get("release")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| fact("app_id"));
     let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
     let mut details = vec![
         ("Hardware".to_owned(), format!("{hw}{gpus}")),
-        ("Security firmware".to_owned(), if p.tcb_status.as_deref() == Some("UpToDate") { "Up to date".into() } else { p.tcb_status.clone().unwrap_or_else(|| "Unknown".into()) }),
+        (
+            "Security firmware".to_owned(),
+            if p.tcb_status.as_deref() == Some("UpToDate") {
+                "Up to date".into()
+            } else {
+                p.tcb_status.clone().unwrap_or_else(|| "Unknown".into())
+            },
+        ),
     ];
     if !release.is_empty() {
         details.push(("Software release".into(), format!("{release} · approved")));
@@ -137,7 +282,44 @@ fn verification_from(p: &ProvenBox) -> Verification {
         valid_until_ms: Some(p.not_after_ms),
         checks: checks_for(None),
         details,
-        summary: if p.gpu_count > 0 { "Intel TDX + NVIDIA GPU".into() } else { "Intel TDX".into() },
+        summary: if p.gpu_count > 0 {
+            "Intel TDX + NVIDIA GPU".into()
+        } else {
+            "Intel TDX".into()
+        },
+        tee: true,
+        trust: trust_label(p.trust).into(),
+    }
+}
+
+fn operator_attested_verification(p: &ProvenBox) -> Verification {
+    let fact = |k: &str| p.facts.get(k).and_then(Value::as_str).map(str::to_owned);
+    let gpus = match (p.gpu_count, fact("gpu_model")) {
+        (0, _) => String::new(),
+        (1, model) => format!(" · 1 {} GPU", model.unwrap_or_else(|| "NVIDIA".into())),
+        (n, model) => format!(" · {n} {} GPUs", model.unwrap_or_else(|| "NVIDIA".into())),
+    };
+    let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
+    let mut details = vec![
+        ("Trust".to_owned(), OPERATOR_TRUST_LABEL.to_owned()),
+        (
+            "Hardware".to_owned(),
+            format!("No secure hardware (TEE: no){gpus}"),
+        ),
+    ];
+    if let Some(build) = fact("build") {
+        details.push(("Build".into(), format!("{build} · approved by operator")));
+    }
+    details.push(("Sealing key".into(), fingerprint(&key_fp)));
+    Verification {
+        ok: true,
+        checked_at_ms: p.proven_at_ms,
+        valid_until_ms: Some(p.not_after_ms),
+        checks: operator_attested_checks(),
+        details,
+        summary: "Operator-attested (proved by operator)".into(),
+        tee: false,
+        trust: OPERATOR_TRUST_LABEL.into(),
     }
 }
 
@@ -178,7 +360,9 @@ pub struct Inner {
 
 impl std::fmt::Debug for Inner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Inner").field("paths", &self.paths).finish_non_exhaustive()
+        f.debug_struct("Inner")
+            .field("paths", &self.paths)
+            .finish_non_exhaustive()
     }
 }
 
@@ -187,7 +371,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn problem(code: &str, plain: impl Into<String>, action: impl Into<String>) -> Problem {
-    Problem { code: code.into(), plain: plain.into(), action: action.into() }
+    Problem {
+        code: code.into(),
+        plain: plain.into(),
+        action: action.into(),
+    }
 }
 
 impl Inner {
@@ -212,11 +400,16 @@ impl Inner {
     pub async fn models(&self, refresh: bool) -> Result<Vec<ModelInfo>, Problem> {
         if !refresh
             && let Some((list, at)) = lock(&self.models).as_ref()
-                && at.elapsed() < MODELS_TTL {
-                    return Ok(list.clone());
-                }
+            && at.elapsed() < MODELS_TTL
+        {
+            return Ok(list.clone());
+        }
         let Some(key) = self.secrets.get().api_key else {
-            return Err(problem("signed_out", "No API key is saved.", "Add your API key."));
+            return Err(problem(
+                "signed_out",
+                "No API key is saved.",
+                "Add your API key.",
+            ));
         };
         let gateway = self.settings().gateway_url;
         let answer = self
@@ -226,13 +419,37 @@ impl Inner {
             .timeout(Duration::from_secs(15))
             .send()
             .await
-            .map_err(|_| problem("gateway_unreachable", "Can't reach the Trishool gateway.", "Check your connection; the app retries on its own."))?;
+            .map_err(|_| {
+                problem(
+                    "gateway_unreachable",
+                    "Can't reach the Trishool gateway.",
+                    "Check your connection; the app retries on its own.",
+                )
+            })?;
         match answer.status().as_u16() {
             200 => {}
-            401 | 403 => return Err(problem("key_refused", "The gateway refused this API key.", "Add a new key from your Trishool dashboard.")),
-            s => return Err(problem("gateway_error", format!("The gateway answered {s} when listing models."), "Try again in a moment.")),
+            401 | 403 => {
+                return Err(problem(
+                    "key_refused",
+                    "The gateway refused this API key.",
+                    "Add a new key from your Trishool dashboard.",
+                ));
+            }
+            s => {
+                return Err(problem(
+                    "gateway_error",
+                    format!("The gateway answered {s} when listing models."),
+                    "Try again in a moment.",
+                ));
+            }
         }
-        let body: Value = answer.json().await.map_err(|_| problem("gateway_error", "The gateway's model list was unreadable.", "Try again in a moment."))?;
+        let body: Value = answer.json().await.map_err(|_| {
+            problem(
+                "gateway_error",
+                "The gateway's model list was unreadable.",
+                "Try again in a moment.",
+            )
+        })?;
         let list: Vec<ModelInfo> = body
             .get("data")
             .and_then(Value::as_array)
@@ -242,7 +459,10 @@ impl Inner {
                     .filter_map(|m| {
                         let id = m.get("id")?.as_str()?.to_owned();
                         // A model the gateway marks as not sealed is listed but never routed to.
-                        let sealed = ["sealed", "e2e"].iter().find_map(|k| m.get(*k).and_then(Value::as_bool)).unwrap_or(true);
+                        let sealed = ["sealed", "e2e"]
+                            .iter()
+                            .find_map(|k| m.get(*k).and_then(Value::as_bool))
+                            .unwrap_or(true);
                         Some(ModelInfo { id, sealed })
                     })
                     .collect()
@@ -254,7 +474,10 @@ impl Inner {
 
     /// A receipt failed: stop using that box until it proves itself again, and tell the window.
     pub fn notice_receipt_failed(&self, proven: &ProvenBox, step: Option<&str>) {
-        tracing::warn!(step = step.unwrap_or("unknown"), "receipt failed; box will be proven again");
+        tracing::warn!(
+            step = step.unwrap_or("unknown"),
+            "receipt failed; box will be proven again"
+        );
         if let Some(e) = self.engine() {
             e.forget_box(&proven.server_id);
         }
@@ -281,7 +504,11 @@ impl Service {
             .user_agent(concat!("trishool-proxy/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .build()?;
-        let gpu = Arc::new(NrasClient::new(&settings.nras_url, &settings.nras_keys_url, client.clone()));
+        let gpu = Arc::new(NrasClient::new(
+            &settings.nras_url,
+            &settings.nras_keys_url,
+            client.clone(),
+        ));
         let (changed, _) = tokio::sync::watch::channel(0);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -345,12 +572,19 @@ impl Service {
                 listening: listening.is_some(),
                 network_access: settings.allow_network_access,
             },
-            token_hint: secrets.tokens.get(DEFAULT_AGENT).map(|t| secrets::mask(t)).unwrap_or_default(),
+            token_hint: secrets
+                .tokens
+                .get(DEFAULT_AGENT)
+                .map(|t| secrets::mask(t))
+                .unwrap_or_default(),
             session: i.usage.session(),
             recent: i.usage.list(RECENT, None),
             agents: i.agents.list(),
             // Kept for the CLI's diagnostics; the window never shows boxes.
-            boxes: i.engine().map(|e| e.proven_boxes().iter().map(ProvenBox::to_view).collect()).unwrap_or_default(),
+            boxes: i
+                .engine()
+                .map(|e| e.proven_boxes().iter().map(ProvenBox::to_view).collect())
+                .unwrap_or_default(),
             release_configured: config::release_configured(&settings),
         }
     }
@@ -418,7 +652,11 @@ impl Service {
                 st.verification = Some(v);
             }
             Err((p, v)) => {
-                st.protection = if p.code == "gateway_unreachable" { Protection::Offline } else { Protection::Failed };
+                st.protection = if p.code == "gateway_unreachable" {
+                    Protection::Offline
+                } else {
+                    Protection::Failed
+                };
                 st.since_ms = None;
                 st.verification = v;
                 st.problem = Some(p);
@@ -456,7 +694,10 @@ impl Service {
         let settings = i.settings();
         let secrets = i.secrets.get();
         let Some(api_key) = secrets.api_key.clone() else {
-            return Err((problem("signed_out", "No API key is saved.", "Add your API key."), None));
+            return Err((
+                problem("signed_out", "No API key is saved.", "Add your API key."),
+                None,
+            ));
         };
         if !config::release_configured(&settings) {
             let p = problem(
@@ -469,7 +710,13 @@ impl Service {
         let custom = i.checkers.read().ok().and_then(|c| c.clone());
         let (cpu, gpu): (Arc<dyn CpuVerifier>, Arc<dyn GpuVerifier>) = match custom {
             Some(pair) => pair,
-            None => (Arc::new(DstackVerifierHttp::new(&settings.verifier_url, i.client.clone())), i.gpu.clone()),
+            None => (
+                Arc::new(DstackVerifierHttp::new(
+                    &settings.verifier_url,
+                    i.client.clone(),
+                )),
+                i.gpu.clone(),
+            ),
         };
         let engine = Engine::new(
             EngineConfig {
@@ -480,27 +727,64 @@ impl Service {
                 release: settings.release.clone(),
                 cpu,
                 gpu,
+                platform: if settings.platform_url.trim().is_empty() {
+                    settings.gateway_url.clone()
+                } else {
+                    settings
+                        .platform_url
+                        .trim()
+                        .trim_end_matches('/')
+                        .to_owned()
+                },
+                operator_key: Some(settings.operator_key.trim().to_owned())
+                    .filter(|k| !k.is_empty()),
+                tee_only: settings.tee_only,
             },
             i.client.clone(),
         );
         let models = i.models(true).await.map_err(|p| (p, None))?;
         let Some(model) = models.iter().find(|m| m.sealed) else {
-            return Err((problem("no_sealed_model", "Your key has no models that run sealed.", "Check your plan in the Trishool dashboard."), None));
+            return Err((
+                problem(
+                    "no_sealed_model",
+                    "Your key has no models that run sealed.",
+                    "Check your plan in the Trishool dashboard.",
+                ),
+                None,
+            ));
         };
-        let route = engine.route(&model.id, &[], true).await.map_err(|e| (from_proxy(&e), None))?;
-        let Some(first) = route.ids.first() else {
-            return Err((problem("no_sealed_box", "No sealed hardware is free for your models right now.", "The app retries on its own."), None));
-        };
-        match engine.box_for(&model.id, first).await {
-            Ok(proven) => {
-                let v = verification_from(&proven);
-                if let Ok(mut e) = i.engine.write() {
-                    *e = Some(engine);
-                }
-                Ok(v)
-            }
-            Err(e) => Err((from_proxy(&e), Some(failed_verification(&e.code)))),
+        let route = engine
+            .route(&model.id, &[], true)
+            .await
+            .map_err(|e| (from_proxy(&e), None))?;
+        if route.ids.is_empty() {
+            return Err((
+                problem(
+                    "no_sealed_box",
+                    "No sealed hardware is free for your models right now.",
+                    "The app retries on its own.",
+                ),
+                None,
+            ));
         }
+        // The first box, unless this proxy passes it over (TEE only, no operator key): then the
+        // next, up to the usual three. Any other refusal stops here.
+        let mut last = None;
+        for id in route.ids.iter().take(crate::engine::BOX_TRIES) {
+            match engine.box_for(&model.id, id).await {
+                Ok(proven) => {
+                    let v = verification_from(&proven);
+                    if let Ok(mut e) = i.engine.write() {
+                        *e = Some(engine);
+                    }
+                    return Ok(v);
+                }
+                Err(e) if crate::engine::passed_over(&e.code) => last = Some(e),
+                Err(e) => return Err((from_proxy(&e), Some(failed_verification(&e.code)))),
+            }
+        }
+        let e = last.unwrap_or_else(|| ProxyError::new(503, "no_sealed_box"));
+        Err((from_proxy(&e), Some(failed_verification(&e.code))))
     }
 
     // ---- account ----
@@ -509,18 +793,29 @@ impl Service {
     pub async fn sign_in(&self, api_key: &str) -> Result<Snapshot, Problem> {
         let key = api_key.trim();
         if key.len() < 16 || key.chars().any(char::is_whitespace) {
-            return Err(problem("bad_key", "That doesn't look like a Trishool API key.", "Copy the whole key from your dashboard."));
+            return Err(problem(
+                "bad_key",
+                "That doesn't look like a Trishool API key.",
+                "Copy the whole key from your dashboard.",
+            ));
         }
         let old = self.inner.secrets.get().api_key;
         self.inner
             .secrets
             .update(|s| s.api_key = Some(key.to_owned()))
-            .map_err(|e| problem("keychain_failed", format!("The key couldn't be saved: {e}"), "Unlock your keychain and try again."))?;
+            .map_err(|e| {
+                problem(
+                    "keychain_failed",
+                    format!("The key couldn't be saved: {e}"),
+                    "Unlock your keychain and try again.",
+                )
+            })?;
         if let Err(p) = self.inner.models(true).await
-            && p.code == "key_refused" {
-                let _ = self.inner.secrets.update(|s| s.api_key = old);
-                return Err(p);
-            }
+            && p.code == "key_refused"
+        {
+            let _ = self.inner.secrets.update(|s| s.api_key = old);
+            return Err(p);
+        }
         self.inner.bump();
         Ok(self.snapshot())
     }
@@ -534,7 +829,12 @@ impl Service {
 
     /// The whole local token, for one agent ("default" when none). Only on request.
     pub fn reveal_token(&self, agent: Option<&str>) -> Option<String> {
-        self.inner.secrets.get().tokens.get(agent.unwrap_or(DEFAULT_AGENT)).cloned()
+        self.inner
+            .secrets
+            .get()
+            .tokens
+            .get(agent.unwrap_or(DEFAULT_AGENT))
+            .cloned()
     }
 
     pub fn rotate_token(&self, agent: Option<&str>) -> anyhow::Result<String> {
@@ -545,9 +845,18 @@ impl Service {
         })?;
         // A connected agent holds its token in its own settings: write the new one there.
         if agent != DEFAULT_AGENT && self.inner.agents.connected_ids().contains(&agent) {
-            let model = self.inner.agents.list().into_iter().find(|a| a.id == agent).and_then(|a| a.model).unwrap_or_default();
+            let model = self
+                .inner
+                .agents
+                .list()
+                .into_iter()
+                .find(|a| a.id == agent)
+                .and_then(|a| a.model)
+                .unwrap_or_default();
             let plan = self.inner.agents.plan(&agent, &self.base_url(), &model)?;
-            self.inner.agents.connect(&agent, &self.base_url(), &model, &token, &plan.revision)?;
+            self.inner
+                .agents
+                .connect(&agent, &self.base_url(), &model, &token, &plan.revision)?;
         }
         self.inner.bump();
         Ok(token)
@@ -565,20 +874,43 @@ impl Service {
 
     /// Saves settings. A changed port or network setting restarts the listener.
     pub async fn save_settings(&self, next: Settings) -> Result<Snapshot, Problem> {
-        if next.allow_network_access && next.client_hosts.is_empty() && !next.listen_address.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
-            return Err(problem("client_hosts_needed", "Other devices need an allowed host name.", "Add the host names clients will use (for Docker: the container's name)."));
+        if next.allow_network_access
+            && next.client_hosts.is_empty()
+            && !next
+                .listen_address
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        {
+            return Err(problem(
+                "client_hosts_needed",
+                "Other devices need an allowed host name.",
+                "Add the host names clients will use (for Docker: the container's name).",
+            ));
         }
         let before = self.inner.settings();
-        config::save_settings(&self.inner.paths, &next).map_err(|e| problem("settings_not_saved", format!("Settings couldn't be saved: {e}"), "Check the settings folder is writable."))?;
+        config::save_settings(&self.inner.paths, &next).map_err(|e| {
+            problem(
+                "settings_not_saved",
+                format!("Settings couldn't be saved: {e}"),
+                "Check the settings folder is writable.",
+            )
+        })?;
         if let Ok(mut s) = self.inner.settings.write() {
             *s = next.clone();
         }
-        let listener_changed = before.port != next.port || before.allow_network_access != next.allow_network_access || before.listen_address != next.listen_address;
+        let listener_changed = before.port != next.port
+            || before.allow_network_access != next.allow_network_access
+            || before.listen_address != next.listen_address;
         if listener_changed && lock(&self.inner.listener).is_some() {
             self.stop_serving();
             self.serve().await?;
         }
-        let proof_changed = before.gateway_url != next.gateway_url || before.release != next.release || before.verifier_url != next.verifier_url;
+        let proof_changed = before.gateway_url != next.gateway_url
+            || before.release != next.release
+            || before.verifier_url != next.verifier_url
+            || before.operator_key != next.operator_key
+            || before.platform_url != next.platform_url
+            || before.tee_only != next.tee_only;
         if proof_changed && self.inner.protection() != Protection::Off {
             self.start().await;
         }
@@ -605,10 +937,29 @@ impl Service {
     }
 
     pub fn receipt(&self, id: &str) -> Option<ReceiptView> {
-        let record = self.inner.usage.list(usize::MAX, None).into_iter().find(|r| r.id == id)?;
+        let record = self
+            .inner
+            .usage
+            .list(usize::MAX, None)
+            .into_iter()
+            .find(|r| r.id == id)?;
         let kept = self.inner.usage.receipt(id);
-        let receipt = kept.as_ref().and_then(|k| k.get("receipt").cloned()).filter(|v| !v.is_null());
-        Some(ReceiptView { checks: receipt_checks(&record), record, receipt })
+        let receipt = kept
+            .as_ref()
+            .and_then(|k| k.get("receipt").cloned())
+            .filter(|v| !v.is_null());
+        let trust = match record.trust.as_deref() {
+            Some("operator_attested") => Some(Trust::OperatorAttested),
+            Some("tee") => Some(Trust::Tee),
+            _ => None,
+        };
+        Some(ReceiptView {
+            checks: receipt_checks(&record),
+            tee: trust.map(Trust::is_tee),
+            trust: trust.map(|t| trust_label(t).to_owned()),
+            record,
+            receipt,
+        })
     }
 
     pub fn export_usage(&self, path: &Path, format: &str) -> anyhow::Result<()> {
@@ -628,7 +979,13 @@ impl Service {
     }
 
     pub async fn default_model(&self) -> Option<String> {
-        self.inner.models(false).await.ok()?.into_iter().find(|m| m.sealed).map(|m| m.id)
+        self.inner
+            .models(false)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|m| m.sealed)
+            .map(|m| m.id)
     }
 
     pub fn plan_agent(&self, id: &str, model: &str) -> anyhow::Result<AgentPlan> {
@@ -647,7 +1004,9 @@ impl Service {
                 t
             }
         };
-        self.inner.agents.connect(id, &self.base_url(), model, &token, revision)?;
+        self.inner
+            .agents
+            .connect(id, &self.base_url(), model, &token, revision)?;
         self.inner.bump();
         Ok(self.snapshot())
     }
@@ -673,29 +1032,75 @@ impl Service {
 fn from_proxy(e: &ProxyError) -> Problem {
     let code = e.code.as_str();
     if code == "upstream_unreachable" {
-        return problem("gateway_unreachable", "Can't reach the Trishool gateway. Requests are held, never sent unprotected.", "Check your connection; the app retries on its own.");
+        return problem(
+            "gateway_unreachable",
+            "Can't reach the Trishool gateway. Requests are held, never sent unprotected.",
+            "Check your connection; the app retries on its own.",
+        );
     }
-    if code.starts_with("box_proof_refused") || code == "card_has_no_e2e_key" || code == "box_sent_no_card" {
+    if code.starts_with("box_proof_refused")
+        || code == "card_has_no_e2e_key"
+        || code == "box_sent_no_card"
+    {
         let (_, why) = refusal_check(code);
-        return problem("verification_failed", format!("{why} Nothing was sent."), "The app retries on its own, or press Try again.");
+        return problem(
+            "verification_failed",
+            format!("{why} Nothing was sent."),
+            "The app retries on its own, or press Try again.",
+        );
     }
     problem(code, crate::server::plain(code), "Try again in a moment.")
 }
 
 fn failed_verification(code: &str) -> Verification {
-    Verification { ok: false, checked_at_ms: now_ms(), valid_until_ms: None, checks: checks_for(Some(code)), details: vec![], summary: String::new() }
+    Verification {
+        ok: false,
+        checked_at_ms: now_ms(),
+        valid_until_ms: None,
+        checks: checks_for(Some(code)),
+        details: vec![],
+        summary: String::new(),
+        tee: false,
+        trust: String::new(),
+    }
 }
 
 fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
+    let operator_attested = r.trust.as_deref() == Some("operator_attested");
+    let signed = if operator_attested {
+        (
+            "Signed by the proven box",
+            "The signature comes from the same box the app proved (operator-attested, proved by operator; no secure hardware).",
+        )
+    } else {
+        (
+            "Signed by the verified hardware",
+            "The signature comes from the same hardware the app proved.",
+        )
+    };
     let titles = [
-        ("Signed by the verified hardware", "The signature comes from the same hardware the app proved."),
-        ("Matches what you sent", "The fingerprint of your request matches the one in the receipt."),
-        ("Answer arrived unchanged", "The fingerprint of the answer you got matches the signed one."),
+        signed,
+        (
+            "Matches what you sent",
+            "The fingerprint of your request matches the one in the receipt.",
+        ),
+        (
+            "Answer arrived unchanged",
+            "The fingerprint of the answer you got matches the signed one.",
+        ),
         ("Token counts are signed", ""),
     ];
-    let counts = format!("{} in · {} out, as counted on the hardware.", r.prompt_tokens, r.completion_tokens);
+    let counts = format!(
+        "{} in · {} out, as counted on the {}.",
+        r.prompt_tokens,
+        r.completion_tokens,
+        if operator_attested { "box" } else { "hardware" }
+    );
     // The receipt checker's step names, mapped to the four plain checks.
+    let trust_mismatch =
+        r.receipt_failed_step.as_deref() == Some(crate::server::TRUST_MISMATCH_STEP);
     let failed_at = r.receipt_failed_step.as_deref().map(|s| match s {
+        crate::server::TRUST_MISMATCH_STEP => 0,
         s if s.contains("sign") || s.contains("key") || s.contains("attest") => 0,
         s if s.contains("request") || s.contains("nonce") => 1,
         s if s.contains("response") || s.contains("answer") || s.contains("hash") => 2,
@@ -706,12 +1111,36 @@ fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
         .iter()
         .enumerate()
         .map(|(i, (t, d))| {
-            let detail = if i == 3 { counts.clone() } else { (*d).to_owned() };
+            let detail = if i == 3 {
+                counts.clone()
+            } else {
+                (*d).to_owned()
+            };
             match failed_at {
-                Some(at) if i == at => CheckView { title: (*t).into(), detail: failure_detail(i), ok: Some(false) },
-                Some(at) if i > at => CheckView { title: (*t).into(), detail: "Not checked: an earlier check failed.".into(), ok: None },
-                _ if unchecked => CheckView { title: (*t).into(), detail: "Not checked yet.".into(), ok: None },
-                _ => CheckView { title: (*t).into(), detail, ok: Some(true) },
+                Some(at) if i == at => CheckView {
+                    title: (*t).into(),
+                    detail: if trust_mismatch {
+                        "The receipt claims a different kind of box (secure hardware or operator-attested) than the one the app proved.".into()
+                    } else {
+                        failure_detail(i)
+                    },
+                    ok: Some(false),
+                },
+                Some(at) if i > at => CheckView {
+                    title: (*t).into(),
+                    detail: "Not checked: an earlier check failed.".into(),
+                    ok: None,
+                },
+                _ if unchecked => CheckView {
+                    title: (*t).into(),
+                    detail: "Not checked yet.".into(),
+                    ok: None,
+                },
+                _ => CheckView {
+                    title: (*t).into(),
+                    detail,
+                    ok: Some(true),
+                },
             }
         })
         .collect()
@@ -732,16 +1161,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_receipt_trust_mismatch_fails_the_signed_by_check_with_its_own_words() {
+        let r: UsageRecord = serde_json::from_value(serde_json::json!({
+            "id": "r1", "at_ms": 0, "agent": "a", "model": "m", "box_id": "b", "stream": false,
+            "prompt_tokens": 1, "completion_tokens": 1, "latency_ms": 1, "status": "ok",
+            "error_code": null, "receipt": "failed",
+            "receipt_failed_step": crate::server::TRUST_MISMATCH_STEP,
+            "trust": "operator_attested"
+        }))
+        .expect("record");
+        let c = receipt_checks(&r);
+        assert_eq!(c[0].ok, Some(false));
+        assert!(c[0].detail.contains("kind of box"), "{}", c[0].detail);
+        assert_eq!(c[1].ok, None);
+    }
+
+    #[test]
     fn refusals_point_at_the_right_plain_check() {
         let c = checks_for(Some("box_proof_refused:wrong_compose"));
-        assert_eq!(c.iter().map(|c| c.ok).collect::<Vec<_>>(), [Some(true), Some(true), Some(false), None, None]);
+        assert_eq!(
+            c.iter().map(|c| c.ok).collect::<Vec<_>>(),
+            [Some(true), Some(true), Some(false), None, None]
+        );
         let c = checks_for(Some("box_proof_refused:tcb_out_of_date"));
         assert_eq!(c[3].ok, Some(false));
         assert!(checks_for(None).iter().all(|c| c.ok == Some(true)));
     }
 
     #[test]
+    fn operator_attested_refusals_point_at_a_plain_check() {
+        for code in [
+            "tee_only",
+            "operator_key_unset",
+            "operator_card_invalid",
+            "operator_card_expired",
+            "operator_card_wrong_box",
+            "box_key_mismatch",
+        ] {
+            let c = checks_for(Some(&format!("box_proof_refused:{code}")));
+            assert_eq!(c[0].ok, Some(false), "{code}");
+        }
+        let c = checks_for(Some("box_proof_refused:bad_box_signature"));
+        assert_eq!(c[1].ok, Some(false));
+        // A operator-attested box never shows the hardware or firmware check as passed.
+        let s = operator_attested_checks();
+        assert_eq!(s[0].ok, None);
+        assert_eq!(s[3].ok, None);
+    }
+
+    #[test]
     fn fingerprints_are_short() {
-        assert_eq!(fingerprint("0xa3f9c07d1e2b4c5800112233445e1c90d2"), "a3f9c07d…5e1c90d2");
+        assert_eq!(
+            fingerprint("0xa3f9c07d1e2b4c5800112233445e1c90d2"),
+            "a3f9c07d…5e1c90d2"
+        );
     }
 }

@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 mod binding;
 mod dstack;
 mod nras;
+mod operator_attested;
 mod retry;
 mod rules;
 
@@ -29,6 +30,10 @@ pub use dstack::{DSTACK_VERIFIER_DEADLINE, DstackVerifierHttp};
 pub use nras::{
     Clock, NRAS_ATTEST_DEADLINE, NRAS_ATTEST_URL, NRAS_KEYS_DEADLINE,
     NRAS_KEYS_REFETCH_GAP_SECONDS, NRAS_KEYS_URL, NrasClient,
+};
+pub use operator_attested::{
+    OPERATOR_CARD_PURPOSE, OPERATOR_FORMAT, OPERATOR_TRUST_LABEL, OperatorCard, canonical,
+    check_operator_attested, check_operator_card, is_operator_attested, verify_box_signature,
 };
 pub use rules::GOOGLE_TDX;
 
@@ -69,6 +74,24 @@ impl Refused {
     }
 }
 
+/// How a passed box earned the customer's trust.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    /// Proven by its hardware (Intel TDX + NVIDIA confidential computing).
+    #[default]
+    Tee,
+    /// No TEE: proven by its own box key and vouched for by the platform's signed operator card.
+    OperatorAttested,
+}
+
+impl Trust {
+    /// `true` only for a hardware-proven (TEE) box.
+    pub fn is_tee(self) -> bool {
+        matches!(self, Trust::Tee)
+    }
+}
+
 /// What a passed proof tells the customer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Verdict {
@@ -83,6 +106,9 @@ pub struct Verdict {
     /// subject's release / model_release_id / replica / manifest_hash, gpu_count, gpu_proof
     /// (`boot_record` or `nras`), card_checked. Never secrets or keys.
     pub facts: Value,
+    /// TEE for [`check`], operator-attested for [`check_operator_attested`].
+    #[serde(default)]
+    pub trust: Trust,
 }
 
 /// Checks the CPU (TDX) proof: answers dstack-verifier's `/verify` JSON shape.
@@ -110,13 +136,12 @@ pub async fn check(
     gpu: &dyn GpuVerifier,
     now_ms: u64,
 ) -> Result<Verdict, Refused> {
-    let good_nonce = nonce.len() == 64
-        && nonce
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && nonce.bytes().any(|b| b != b'0');
-    if !good_nonce {
+    if !good_nonce(nonce) {
         return Err(refused("bad_nonce"));
+    }
+    // A operator-attested answer is never checked as a TEE one (no fall-through to "trusted").
+    if is_operator_attested(answer) {
+        return Err(refused("operator_attested_box"));
     }
     let fields = answer.as_object().filter(|a| {
         RESULT_FIELDS
@@ -202,16 +227,26 @@ pub async fn check(
         tcb_status,
         not_after_ms: parsed_card.as_ref().map(|c| c.not_after_ms),
         facts,
+        trust: Trust::Tee,
     })
 }
 
-struct Card {
-    fields: Map<String, Value>,
-    not_after_ms: u64,
+/// 64 lowercase hex, not all zeros.
+pub(crate) fn good_nonce(nonce: &str) -> bool {
+    nonce.len() == 64
+        && nonce
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && nonce.bytes().any(|b| b != b'0')
+}
+
+pub(crate) struct Card {
+    pub(crate) fields: Map<String, Value>,
+    pub(crate) not_after_ms: u64,
 }
 
 /// The card, if its SHA-256 is the box's `keyset_digest` and it has not expired.
-fn read_card(card: &[u8], keyset_digest: &str, now_ms: u64) -> Result<Card, Refused> {
+pub(crate) fn read_card(card: &[u8], keyset_digest: &str, now_ms: u64) -> Result<Card, Refused> {
     use sha2::{Digest, Sha256};
     let expected = format!("sha256:{}", hex::encode(Sha256::digest(card)));
     if !same_bytes(expected.as_bytes(), keyset_digest.as_bytes()) {

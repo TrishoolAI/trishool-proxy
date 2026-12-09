@@ -13,6 +13,9 @@
 //! | `TRISHOOL_CLIENT_HOSTS` | extra Host values, comma-separated |
 //! | `TRISHOOL_E2E_HINT=0` | no prefix hint |
 //! | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
+//! | `TRISHOOL_OPERATOR_KEY` | the platform's operator key, pinned (operator-attested boxes need it) |
+//! | `TRISHOOL_PLATFORM_URL` | where operator cards are served (default: the gateway URL) |
+//! | `TRISHOOL_TEE_ONLY=1` | refuse operator-attested (non-TEE) boxes |
 //! | `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID`, `_KEY_PROVIDER_ID`, `_TCB_STATUSES`, `_TEE_VARIANTS` | approved release (same names as the platform's Python proxy) |
 
 use std::path::{Path, PathBuf};
@@ -38,17 +41,28 @@ impl Paths {
         }
         let dirs = directories::ProjectDirs::from("ai", "Trishool", "Trishool Proxy")
             .context("couldn't find this user's home folder")?;
-        Ok(Self { config_dir: dirs.config_dir().to_path_buf(), data_dir: dirs.data_dir().to_path_buf(), keychain: true })
+        Ok(Self {
+            config_dir: dirs.config_dir().to_path_buf(),
+            data_dir: dirs.data_dir().to_path_buf(),
+            keychain: true,
+        })
     }
 
     /// Everything in one folder (tests, Docker).
     pub fn single(dir: PathBuf) -> Self {
-        Self { config_dir: dir.clone(), data_dir: dir, keychain: true }
+        Self {
+            config_dir: dir.clone(),
+            data_dir: dir,
+            keychain: true,
+        }
     }
 
     /// One folder and the owner-only secrets file, never the keychain.
     pub fn isolated(dir: PathBuf) -> Self {
-        Self { keychain: false, ..Self::single(dir) }
+        Self {
+            keychain: false,
+            ..Self::single(dir)
+        }
     }
 
     pub fn settings_file(&self) -> PathBuf {
@@ -110,7 +124,22 @@ fn env(name: &str) -> Option<String> {
 }
 
 fn list(text: &str) -> Vec<String> {
-    text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `TRISHOOL_TEE_ONLY`: off only for a clear no (`0`, `false`, `no`, `off`); anything else, a
+/// typo included, keeps TEE only on (fail closed).
+fn tee_only_flag(v: &str) -> bool {
+    let v = v.trim().to_ascii_lowercase();
+    let off = matches!(v.as_str(), "0" | "false" | "no" | "off");
+    if !off && !matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+        tracing::warn!("TRISHOOL_TEE_ONLY has an unknown value; TEE only stays on");
+    }
+    !off
 }
 
 /// Environment variables win over the settings file.
@@ -118,7 +147,10 @@ pub fn apply_env(s: &mut Settings) {
     if let Some(v) = env("TRISHOOL_GATEWAY").or_else(|| env("TRISHOOL_E2E_GATEWAY")) {
         s.gateway_url = v.trim_end_matches('/').to_owned();
     }
-    if let Some(p) = env("TRISHOOL_PORT").or_else(|| env("TRISHOOL_E2E_PORT")).and_then(|v| v.parse().ok()) {
+    if let Some(p) = env("TRISHOOL_PORT")
+        .or_else(|| env("TRISHOOL_E2E_PORT"))
+        .and_then(|v| v.parse().ok())
+    {
         s.port = p;
     }
     if let Some(v) = env("TRISHOOL_LISTEN") {
@@ -135,6 +167,15 @@ pub fn apply_env(s: &mut Settings) {
     }
     if let Some(v) = env("TRISHOOL_E2E_VERIFIER") {
         s.verifier_url = v;
+    }
+    if let Some(v) = env("TRISHOOL_OPERATOR_KEY") {
+        s.operator_key = v.trim().to_owned();
+    }
+    if let Some(v) = env("TRISHOOL_PLATFORM_URL") {
+        s.platform_url = v.trim().trim_end_matches('/').to_owned();
+    }
+    if let Some(v) = env("TRISHOOL_TEE_ONLY") {
+        s.tee_only = tee_only_flag(&v);
     }
     let r = &mut s.release;
     if let Some(v) = env("TRISHOOL_ADMISSION_OS_IMAGE_HASH") {
@@ -174,11 +215,24 @@ mod tests {
     fn settings_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::single(dir.path().to_path_buf());
-        let mut s = Settings { port: 9999, ..Settings::default() };
+        let mut s = Settings {
+            port: 9999,
+            ..Settings::default()
+        };
         s.release.compose_hashes = vec!["ab".into()];
         save_settings(&paths, &s).unwrap();
         let loaded = load_settings(&paths).unwrap();
         assert_eq!(loaded.port, 9999);
         assert_eq!(loaded.release.compose_hashes, vec!["ab".to_string()]);
+    }
+
+    #[test]
+    fn tee_only_env_turns_off_only_for_a_clear_no() {
+        for on in ["1", "true", "TRUE", "yes", "on", " On ", "ture", "2"] {
+            assert!(tee_only_flag(on), "{on}");
+        }
+        for off in ["0", "false", "False", "no", "off", " OFF "] {
+            assert!(!tee_only_flag(off), "{off}");
+        }
     }
 }

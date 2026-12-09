@@ -5884,6 +5884,7 @@ name = "trishool-attest"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-dalek",
  "hex",
  "jsonwebtoken",
  "rand 0.8.8",
@@ -5940,6 +5941,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "directories",
+ "ed25519-dalek",
  "flate2",
  "futures-util",
  "getrandom 0.3.4",

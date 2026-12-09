@@ -43,7 +43,7 @@ pub fn binding(statement_bytes: &[u8]) -> [u8; 32] {
 
 /// Python's `json.dumps` string escaping with `ensure_ascii=False`: `"` and `\`, the five
 /// short control escapes, every other control character below 0x20 as `\u00xx`, the rest raw.
-fn push_json_string(out: &mut String, text: &str) {
+pub(crate) fn push_json_string(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {

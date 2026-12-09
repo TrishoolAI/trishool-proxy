@@ -18,7 +18,11 @@ use trishool_proxy_core::{Problem, Protection, Service, Snapshot};
 const RETRY_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Parser)]
-#[command(name = "trishool-proxy", version, about = "Seal your AI requests so only verified secure hardware can read them.")]
+#[command(
+    name = "trishool-proxy",
+    version,
+    about = "Seal your AI requests so only verified secure hardware can read them."
+)]
 struct Cli {
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
@@ -119,14 +123,19 @@ enum AgentsCmd {
         #[arg(long)]
         revision: Option<String>,
     },
-    Disconnect { id: String },
+    Disconnect {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum SettingsCmd {
     Show,
     /// e.g. `settings set port 8788`, `settings set client_hosts '["proxy"]'`.
-    Set { key: String, value: String },
+    Set {
+        key: String,
+        value: String,
+    },
     /// Back to the defaults (keeps the key and tokens).
     Reset,
 }
@@ -138,8 +147,13 @@ fn main() {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("TRISHOOL_LOG")
-                .unwrap_or_else(|_| if verbose { "info".into() } else { "warn".into() }),
+            tracing_subscriber::EnvFilter::try_from_env("TRISHOOL_LOG").unwrap_or_else(|_| {
+                if verbose {
+                    "info".into()
+                } else {
+                    "warn".into()
+                }
+            }),
         )
         .init();
     let runtime = match tokio::runtime::Runtime::new() {
@@ -163,7 +177,10 @@ fn problem(p: &Problem) -> anyhow::Error {
 
 fn out(json_mode: bool, value: &Value, text: impl FnOnce()) {
     if json_mode {
-        println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(value).unwrap_or_default()
+        );
     } else {
         text();
     }
@@ -182,21 +199,34 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Command::Login { stdin } => {
             let key = read_key(stdin)?;
             let snap = svc.sign_in(&key).await.map_err(|p| problem(&p))?;
-            out(j, &json!({"signed_in": true, "key_hint": snap.key_hint}), || {
-                println!("Saved your API key ({}).", snap.key_hint.as_deref().unwrap_or(""));
-            });
+            out(
+                j,
+                &json!({"signed_in": true, "key_hint": snap.key_hint}),
+                || {
+                    println!(
+                        "Saved your API key ({}).",
+                        snap.key_hint.as_deref().unwrap_or("")
+                    );
+                },
+            );
             Ok(0)
         }
         Command::Logout => {
             svc.sign_out()?;
-            out(j, &json!({"signed_in": false}), || println!("Signed out. The key was removed."));
+            out(j, &json!({"signed_in": false}), || {
+                println!("Signed out. The key was removed.")
+            });
             Ok(0)
         }
         Command::Token(TokenCmd::Show { agent, reveal }) => {
             let Some(token) = svc.reveal_token(agent.as_deref()) else {
                 bail!("no token for that agent; connect it first");
             };
-            let shown = if reveal { token } else { trishool_proxy_core::secrets::mask(&token) };
+            let shown = if reveal {
+                token
+            } else {
+                trishool_proxy_core::secrets::mask(&token)
+            };
             out(j, &json!({"token": shown}), || println!("{shown}"));
             Ok(0)
         }
@@ -204,7 +234,9 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             let token = svc.rotate_token(agent.as_deref())?;
             let masked = trishool_proxy_core::secrets::mask(&token);
             out(j, &json!({"token": masked}), || {
-                println!("New token {masked}. The old one no longer works. Show it with `token show --reveal`.");
+                println!(
+                    "New token {masked}. The old one no longer works. Show it with `token show --reveal`."
+                );
             });
             Ok(0)
         }
@@ -212,12 +244,23 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             let list = svc.models(true).await.map_err(|p| problem(&p))?;
             out(j, &json!(list), || {
                 for m in &list {
-                    println!("{}{}", m.id, if m.sealed { "" } else { "  (not sealed: not available here)" });
+                    println!(
+                        "{}{}",
+                        m.id,
+                        if m.sealed {
+                            ""
+                        } else {
+                            "  (not sealed: not available here)"
+                        }
+                    );
                 }
             });
             Ok(0)
         }
-        Command::Usage { command: None, limit } => {
+        Command::Usage {
+            command: None,
+            limit,
+        } => {
             let records = svc.usage(limit, None);
             out(j, &json!(records), || {
                 if records.is_empty() {
@@ -226,38 +269,68 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 for r in &records {
                     println!(
                         "{}  {:<12} {:<28} {:>6} in {:>6} out  {:<8} receipt {}",
-                        r.id, r.agent, r.model, r.prompt_tokens, r.completion_tokens, r.status, r.receipt
+                        r.id,
+                        r.agent,
+                        r.model,
+                        r.prompt_tokens,
+                        r.completion_tokens,
+                        r.status,
+                        r.receipt
                     );
                 }
             });
             Ok(0)
         }
-        Command::Usage { command: Some(UsageCmd::Export { path, format }), .. } => {
+        Command::Usage {
+            command: Some(UsageCmd::Export { path, format }),
+            ..
+        } => {
             if !matches!(format.as_str(), "csv" | "json") {
                 bail!("--format is csv or json");
             }
-            let path = path.unwrap_or_else(|| Service::downloads_dir().join(format!("trishool-usage.{format}")));
+            let path = path.unwrap_or_else(|| {
+                Service::downloads_dir().join(format!("trishool-usage.{format}"))
+            });
             svc.export_usage(&path, &format)?;
-            out(j, &json!({"path": path}), || println!("Wrote {}", path.display()));
+            out(j, &json!({"path": path}), || {
+                println!("Wrote {}", path.display())
+            });
             Ok(0)
         }
-        Command::Usage { command: Some(UsageCmd::Clear { yes }), .. } => {
+        Command::Usage {
+            command: Some(UsageCmd::Clear { yes }),
+            ..
+        } => {
             if !yes {
                 bail!("this deletes the usage history on this computer; add --yes to confirm");
             }
             svc.clear_usage()?;
-            out(j, &json!({"cleared": true}), || println!("Usage history deleted."));
+            out(j, &json!({"cleared": true}), || {
+                println!("Usage history deleted.")
+            });
             Ok(0)
         }
         Command::Receipt { id } => {
-            let Some(view) = svc.receipt(&id) else { bail!("no request with id {id}") };
+            let Some(view) = svc.receipt(&id) else {
+                bail!("no request with id {id}")
+            };
             out(j, &json!(view), || {
+                if let Some(trust) = &view.trust {
+                    let tee = view.tee.unwrap_or(false);
+                    println!("Box: {trust} · TEE: {}", if tee { "yes" } else { "no" });
+                }
                 for c in &view.checks {
-                    let mark = match c.ok { Some(true) => "✓", Some(false) => "✗", None => "–" };
+                    let mark = match c.ok {
+                        Some(true) => "✓",
+                        Some(false) => "✗",
+                        None => "–",
+                    };
                     println!("{mark} {}: {}", c.title, c.detail);
                 }
                 match &view.receipt {
-                    Some(r) => println!("\n{}", serde_json::to_string_pretty(r).unwrap_or_default()),
+                    Some(r) => {
+                        println!("\n{}", serde_json::to_string_pretty(r).unwrap_or_default())
+                    }
                     None => println!("\nThis request has no signed receipt."),
                 }
             });
@@ -297,7 +370,9 @@ async fn serve(svc: &Service, no_protect: bool) -> anyhow::Result<i32> {
     eprintln!("Local API: http://{addr}/v1  (token: `trishool-proxy token show --reveal`)");
     if !no_protect {
         if !svc.snapshot().signed_in {
-            eprintln!("No API key yet: run `trishool-proxy login`. Requests are refused until then.");
+            eprintln!(
+                "No API key yet: run `trishool-proxy login`. Requests are refused until then."
+            );
         } else {
             eprintln!("{}", describe(&svc.start().await));
         }
@@ -328,13 +403,14 @@ async fn serve(svc: &Service, no_protect: bool) -> anyhow::Result<i32> {
 async fn shutdown() {
     #[cfg(unix)]
     {
-        let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-                return;
-            }
-        };
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(s) => s,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}
@@ -349,19 +425,33 @@ async fn shutdown() {
 /// What a running proxy says about itself (no token needed for /health).
 async fn running(port: u16) -> Option<Value> {
     let client = reqwest_lite();
-    let health: Value = client.get(format!("http://127.0.0.1:{port}/health")).send().await.ok()?.json().await.ok()?;
+    let health: Value = client
+        .get(format!("http://127.0.0.1:{port}/health"))
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
     // Something else may hold the port: only a Trishool proxy's own health answer counts.
     (health.get("protection").is_some() && health.get("version").is_some()).then_some(health)
 }
 
 fn reqwest_lite() -> reqwest::Client {
-    reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap_or_default()
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap_or_default()
 }
 
 async fn status(svc: &Service, j: bool) -> anyhow::Result<i32> {
     let snap = svc.snapshot();
     let live = running(snap.local_api.port).await;
-    let protected = live.as_ref().and_then(|h| h.get("protected")).and_then(Value::as_bool).unwrap_or(false);
+    let protected = live
+        .as_ref()
+        .and_then(|h| h.get("protected"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let value = json!({
         "running": live.is_some(),
         "protected": protected,
@@ -376,12 +466,21 @@ async fn status(svc: &Service, j: bool) -> anyhow::Result<i32> {
     out(j, &value, || {
         match &live {
             None => println!("Not running. Start it with `trishool-proxy serve`."),
-            Some(_) if protected => println!("Protected: requests are sealed to verified hardware."),
-            Some(_) => println!("Running, not protected: requests are refused. `trishool-proxy doctor` says why."),
+            Some(_) if protected => {
+                println!("Protected: requests are sealed to verified hardware.")
+            }
+            Some(_) => println!(
+                "Running, not protected: requests are refused. `trishool-proxy doctor` says why."
+            ),
         }
         println!("Endpoint   {}/v1", snap.local_api.url);
         println!("Token      {}", snap.token_hint);
-        println!("API key    {}", snap.key_hint.as_deref().unwrap_or("not set (`trishool-proxy login`)"));
+        println!(
+            "API key    {}",
+            snap.key_hint
+                .as_deref()
+                .unwrap_or("not set (`trishool-proxy login`)")
+        );
     });
     Ok(if protected { 0 } else { 2 })
 }
@@ -392,15 +491,29 @@ async fn agents(svc: &Service, cmd: AgentsCmd, j: bool) -> anyhow::Result<i32> {
             let list = svc.agents();
             out(j, &json!(list), || {
                 for a in &list {
-                    let state = if a.connected { "connected" } else if a.installed { "found" } else { "not installed" };
+                    let state = if a.connected {
+                        "connected"
+                    } else if a.installed {
+                        "found"
+                    } else {
+                        "not installed"
+                    };
                     println!("{:<14} {:<22} {state}", a.id, a.name);
                 }
             });
         }
-        AgentsCmd::Connect { id, model, dry_run, revision } => {
+        AgentsCmd::Connect {
+            id,
+            model,
+            dry_run,
+            revision,
+        } => {
             let model = match model {
                 Some(m) => m,
-                None => svc.default_model().await.context("no sealed model found; pass --model")?,
+                None => svc
+                    .default_model()
+                    .await
+                    .context("no sealed model found; pass --model")?,
             };
             let plan = svc.plan_agent(&id, &model)?;
             if dry_run {
@@ -409,21 +522,33 @@ async fn agents(svc: &Service, cmd: AgentsCmd, j: bool) -> anyhow::Result<i32> {
                     for c in &plan.changes {
                         println!("  • {c}");
                     }
-                    println!("Apply with: trishool-proxy agents connect {id} --model {model} --revision {}", plan.revision);
+                    println!(
+                        "Apply with: trishool-proxy agents connect {id} --model {model} --revision {}",
+                        plan.revision
+                    );
                 });
                 return Ok(0);
             }
             if revision.as_ref().is_some_and(|r| *r != plan.revision) {
-                bail!("{} changed since the dry run; run --dry-run again", plan.config_path);
+                bail!(
+                    "{} changed since the dry run; run --dry-run again",
+                    plan.config_path
+                );
             }
             svc.connect_agent(&id, &model, revision.as_deref().unwrap_or(&plan.revision))?;
-            out(j, &json!({"connected": id, "model": model, "config_path": plan.config_path}), || {
-                println!("Connected {id} ({model}). Changed {}.", plan.config_path);
-            });
+            out(
+                j,
+                &json!({"connected": id, "model": model, "config_path": plan.config_path}),
+                || {
+                    println!("Connected {id} ({model}). Changed {}.", plan.config_path);
+                },
+            );
         }
         AgentsCmd::Disconnect { id } => {
             svc.disconnect_agent(&id)?;
-            out(j, &json!({"disconnected": id}), || println!("Disconnected {id}; its token no longer works."));
+            out(j, &json!({"disconnected": id}), || {
+                println!("Disconnected {id}; its token no longer works.")
+            });
         }
     }
     Ok(0)
@@ -440,18 +565,32 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
     };
     let snap = svc.snapshot();
     let settings = svc.settings();
-    let mut good = step("API key", snap.signed_in, snap.key_hint.clone().unwrap_or_else(|| "not set: run `trishool-proxy login`".into()));
+    let mut good = step(
+        "API key",
+        snap.signed_in,
+        snap.key_hint
+            .clone()
+            .unwrap_or_else(|| "not set: run `trishool-proxy login`".into()),
+    );
     good &= step(
         "Approved release",
         snap.release_configured,
-        if snap.release_configured { "set".into() } else { "not set (TRISHOOL_ADMISSION_* or settings)".into() },
+        if snap.release_configured {
+            "set".into()
+        } else {
+            "not set (TRISHOOL_ADMISSION_* or settings)".into()
+        },
     );
     let models = svc.models(true).await;
     good &= step(
         "Gateway",
         models.is_ok(),
         match &models {
-            Ok(list) => format!("{} answers; {} sealed models", settings.gateway_url, list.iter().filter(|m| m.sealed).count()),
+            Ok(list) => format!(
+                "{} answers; {} sealed models",
+                settings.gateway_url,
+                list.iter().filter(|m| m.sealed).count()
+            ),
             Err(p) => format!("{} {}", p.plain, p.action),
         },
     );
@@ -463,7 +602,11 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
         if let Some(v) = svc.verification() {
             for c in &v.checks {
                 if !j {
-                    let mark = match c.ok { Some(true) => "  ✓", Some(false) => "  ✗", None => "  –" };
+                    let mark = match c.ok {
+                        Some(true) => "  ✓",
+                        Some(false) => "  ✗",
+                        None => "  –",
+                    };
                     println!("{mark} {}: {}", c.title, c.detail);
                 }
             }
@@ -473,11 +616,15 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
         if !j {
             for b in &proved.boxes {
                 println!(
-                    "  {} {} · {} GPU · TCB {} · card valid until {}",
+                    "  {} {} · {} · TEE {} · {} GPU · TCB {} · card valid until {}",
                     b.short,
                     b.model,
+                    b.trust_label,
+                    if b.tee { "yes" } else { "no" },
                     b.gpu_count,
-                    b.tcb_status.as_deref().unwrap_or("?"),
+                    b.tcb_status
+                        .as_deref()
+                        .unwrap_or(if b.tee { "?" } else { "n/a" }),
                     b.card_expires_ms / 1000
                 );
             }
@@ -494,7 +641,10 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
         },
     );
     if j {
-        println!("{}", serde_json::to_string_pretty(&json!({"ok": good, "steps": steps, "boxes": boxes}))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"ok": good, "steps": steps, "boxes": boxes}))?
+        );
     }
     Ok(if good { 0 } else { 1 })
 }
@@ -514,16 +664,21 @@ async fn settings(svc: &Service, cmd: SettingsCmd, j: bool) -> anyhow::Result<i3
         }
         SettingsCmd::Set { key, value } => {
             let mut current = serde_json::to_value(svc.settings())?;
-            let Some(slot) = current.get_mut(&key) else { bail!("no setting named {key}") };
+            let Some(slot) = current.get_mut(&key) else {
+                bail!("no setting named {key}")
+            };
             // JSON when it parses (numbers, booleans, lists), else plain text.
             *slot = serde_json::from_str(&value).unwrap_or(Value::String(value));
-            let next = serde_json::from_value(current).with_context(|| format!("{key} doesn't take that value"))?;
+            let next = serde_json::from_value(current)
+                .with_context(|| format!("{key} doesn't take that value"))?;
             svc.save_settings(next).await.map_err(|p| problem(&p))?;
             out(j, &json!({"saved": key}), || println!("Saved {key}."));
         }
         SettingsCmd::Reset => {
             svc.reset_settings().await.map_err(|p| problem(&p))?;
-            out(j, &json!({"reset": true}), || println!("Settings are back to the defaults."));
+            out(j, &json!({"reset": true}), || {
+                println!("Settings are back to the defaults.")
+            });
         }
     }
     Ok(0)

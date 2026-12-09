@@ -48,7 +48,9 @@ pub struct SecretStore {
 
 impl std::fmt::Debug for SecretStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecretStore").field("backend", &self.backend).finish_non_exhaustive()
+        f.debug_struct("SecretStore")
+            .field("backend", &self.backend)
+            .finish_non_exhaustive()
     }
 }
 
@@ -58,30 +60,53 @@ pub fn new_token(agent: &str) -> String {
     if getrandom::fill(&mut raw).is_err() {
         panic!("the operating system's random source failed");
     }
-    let label = if agent == DEFAULT_AGENT { "local" } else { agent };
+    let label = if agent == DEFAULT_AGENT {
+        "local"
+    } else {
+        agent
+    };
     format!("{TOKEN_PREFIX}{label}-{}", URL_SAFE_NO_PAD.encode(raw))
 }
 
 /// "sk-tri-local-••••3kQx": enough to recognise, not to use.
 pub fn mask(token: &str) -> String {
-    let tail: String = token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = token
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     // "sk-tri-<label>-<random>": the random part may itself hold '-', so find the label from the front.
     let head = token
         .strip_prefix(TOKEN_PREFIX)
         .and_then(|rest| rest.split_once('-'))
-        .map_or_else(|| TOKEN_PREFIX.trim_end_matches('-').to_owned(), |(label, _)| format!("{TOKEN_PREFIX}{label}"));
+        .map_or_else(
+            || TOKEN_PREFIX.trim_end_matches('-').to_owned(),
+            |(label, _)| format!("{TOKEN_PREFIX}{label}"),
+        );
     format!("{head}-••••{tail}")
 }
 
 pub fn last4(key: &str) -> String {
-    let tail: String = key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = key
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("…{tail}")
 }
 
 impl SecretStore {
     pub fn open(paths: &Paths) -> anyhow::Result<Self> {
         let file = paths.config_dir.join("credentials.json");
-        let env_key = std::env::var("TRISHOOL_API_KEY").ok().filter(|k| !k.trim().is_empty());
+        let env_key = std::env::var("TRISHOOL_API_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty());
         let wants_file = std::env::var("TRISHOOL_SECRETS").is_ok_and(|v| v == "file");
         let (backend, secrets) = if wants_file || !paths.keychain || !cfg!(feature = "keychain") {
             (Backend::File, read_file(&file)?)
@@ -94,7 +119,12 @@ impl SecretStore {
                 }
             }
         };
-        let store = Self { backend, file, cache: Mutex::new(secrets), env_key };
+        let store = Self {
+            backend,
+            file,
+            cache: Mutex::new(secrets),
+            env_key,
+        };
         store.ensure_default_token()?;
         Ok(store)
     }
@@ -112,7 +142,10 @@ impl SecretStore {
     }
 
     pub fn update(&self, change: impl FnOnce(&mut Secrets)) -> anyhow::Result<Secrets> {
-        let mut guard = self.cache.lock().map_err(|_| anyhow::anyhow!("secret store poisoned"))?;
+        let mut guard = self
+            .cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("secret store poisoned"))?;
         let mut next = guard.clone();
         change(&mut next);
         match self.backend {
@@ -219,12 +252,18 @@ mod tests {
         store.ensure_default_token().unwrap();
         let token = store.get().tokens[DEFAULT_AGENT].clone();
         assert!(token.starts_with("sk-tri-local-"));
-        assert_eq!(store.agent_for_token(&token).as_deref(), Some(DEFAULT_AGENT));
+        assert_eq!(
+            store.agent_for_token(&token).as_deref(),
+            Some(DEFAULT_AGENT)
+        );
         assert_eq!(store.agent_for_token("sk-tri-local-wrong"), None);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join("credentials.json")).unwrap().permissions().mode();
+            let mode = std::fs::metadata(dir.path().join("credentials.json"))
+                .unwrap()
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
         assert!(mask(&token).starts_with("sk-tri-local-••••"));
