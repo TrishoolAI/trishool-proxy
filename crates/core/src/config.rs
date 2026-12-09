@@ -38,17 +38,28 @@ impl Paths {
         }
         let dirs = directories::ProjectDirs::from("ai", "Trishool", "Trishool Proxy")
             .context("couldn't find this user's home folder")?;
-        Ok(Self { config_dir: dirs.config_dir().to_path_buf(), data_dir: dirs.data_dir().to_path_buf(), keychain: true })
+        Ok(Self {
+            config_dir: dirs.config_dir().to_path_buf(),
+            data_dir: dirs.data_dir().to_path_buf(),
+            keychain: true,
+        })
     }
 
     /// Everything in one folder (tests, Docker).
     pub fn single(dir: PathBuf) -> Self {
-        Self { config_dir: dir.clone(), data_dir: dir, keychain: true }
+        Self {
+            config_dir: dir.clone(),
+            data_dir: dir,
+            keychain: true,
+        }
     }
 
     /// One folder and the owner-only secrets file, never the keychain.
     pub fn isolated(dir: PathBuf) -> Self {
-        Self { keychain: false, ..Self::single(dir) }
+        Self {
+            keychain: false,
+            ..Self::single(dir)
+        }
     }
 
     pub fn settings_file(&self) -> PathBuf {
@@ -110,7 +121,11 @@ fn env(name: &str) -> Option<String> {
 }
 
 fn list(text: &str) -> Vec<String> {
-    text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Environment variables win over the settings file.
@@ -118,7 +133,10 @@ pub fn apply_env(s: &mut Settings) {
     if let Some(v) = env("TRISHOOL_GATEWAY").or_else(|| env("TRISHOOL_E2E_GATEWAY")) {
         s.gateway_url = v.trim_end_matches('/').to_owned();
     }
-    if let Some(p) = env("TRISHOOL_PORT").or_else(|| env("TRISHOOL_E2E_PORT")).and_then(|v| v.parse().ok()) {
+    if let Some(p) = env("TRISHOOL_PORT")
+        .or_else(|| env("TRISHOOL_E2E_PORT"))
+        .and_then(|v| v.parse().ok())
+    {
         s.port = p;
     }
     if let Some(v) = env("TRISHOOL_LISTEN") {
@@ -174,7 +192,10 @@ mod tests {
     fn settings_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::single(dir.path().to_path_buf());
-        let mut s = Settings { port: 9999, ..Settings::default() };
+        let mut s = Settings {
+            port: 9999,
+            ..Settings::default()
+        };
         s.release.compose_hashes = vec!["ab".into()];
         save_settings(&paths, &s).unwrap();
         let loaded = load_settings(&paths).unwrap();

@@ -14,7 +14,11 @@ use crate::server::Piece;
 
 pub fn error(status: u16, kind: &str, message: &str) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    (status, axum::Json(json!({"type": "error", "error": {"type": kind, "message": message}}))).into_response()
+    (
+        status,
+        axum::Json(json!({"type": "error", "error": {"type": kind, "message": message}})),
+    )
+        .into_response()
 }
 
 fn text_of(content: &Value) -> String {
@@ -31,7 +35,10 @@ fn text_of(content: &Value) -> String {
 
 /// A Messages request as a chat body. Returns (body, has_tools).
 pub fn to_chat(req: &Value) -> Result<(Map<String, Value>, bool), String> {
-    let model = req.get("model").and_then(Value::as_str).ok_or("model is required")?;
+    let model = req
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or("model is required")?;
     let mut messages: Vec<Value> = vec![];
     if let Some(system) = req.get("system") {
         let text = text_of(system);
@@ -39,7 +46,11 @@ pub fn to_chat(req: &Value) -> Result<(Map<String, Value>, bool), String> {
             messages.push(json!({"role": "system", "content": text}));
         }
     }
-    for m in req.get("messages").and_then(Value::as_array).ok_or("messages is required")? {
+    for m in req
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or("messages is required")?
+    {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
         let content = m.get("content").cloned().unwrap_or(Value::Null);
         let Value::Array(blocks) = content else {
@@ -87,7 +98,13 @@ pub fn to_chat(req: &Value) -> Result<(Map<String, Value>, bool), String> {
         }
         let only_text = parts.iter().all(|p| p.get("type") == Some(&json!("text")));
         let content = if only_text {
-            Value::String(parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"))
+            Value::String(
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
         } else {
             Value::Array(parts)
         };
@@ -103,7 +120,11 @@ pub fn to_chat(req: &Value) -> Result<(Map<String, Value>, bool), String> {
     if let Some(n) = req.get("max_tokens") {
         body.insert("max_tokens".into(), n.clone());
     }
-    for (from, to) in [("temperature", "temperature"), ("top_p", "top_p"), ("stop_sequences", "stop")] {
+    for (from, to) in [
+        ("temperature", "temperature"),
+        ("top_p", "top_p"),
+        ("stop_sequences", "stop"),
+    ] {
         if let Some(v) = req.get(from) {
             body.insert(to.into(), v.clone());
         }
@@ -114,11 +135,13 @@ pub fn to_chat(req: &Value) -> Result<(Map<String, Value>, bool), String> {
         .map(|t| {
             t.iter()
                 .filter(|t| t.get("input_schema").is_some())
-                .map(|t| json!({"type": "function", "function": {
-                    "name": t.get("name").cloned().unwrap_or_default(),
-                    "description": t.get("description").cloned().unwrap_or_default(),
-                    "parameters": t.get("input_schema").cloned().unwrap_or_default(),
-                }}))
+                .map(|t| {
+                    json!({"type": "function", "function": {
+                        "name": t.get("name").cloned().unwrap_or_default(),
+                        "description": t.get("description").cloned().unwrap_or_default(),
+                        "parameters": t.get("input_schema").cloned().unwrap_or_default(),
+                    }})
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -129,7 +152,9 @@ pub fn to_chat(req: &Value) -> Result<(Map<String, Value>, bool), String> {
             let mapped = match choice.get("type").and_then(Value::as_str) {
                 Some("any") => json!("required"),
                 Some("none") => json!("none"),
-                Some("tool") => json!({"type": "function", "function": {"name": choice.get("name").cloned().unwrap_or_default()}}),
+                Some("tool") => {
+                    json!({"type": "function", "function": {"name": choice.get("name").cloned().unwrap_or_default()}})
+                }
                 _ => json!("auto"),
             };
             body.insert("tool_choice".into(), mapped);
@@ -140,13 +165,28 @@ pub fn to_chat(req: &Value) -> Result<(Map<String, Value>, bool), String> {
 
 /// A whole chat answer as a Messages response.
 pub fn from_chat(answer: &Value, model: &str, id: &str) -> Value {
-    let message = answer.pointer("/choices/0/message").cloned().unwrap_or_default();
+    let message = answer
+        .pointer("/choices/0/message")
+        .cloned()
+        .unwrap_or_default();
     let mut content = vec![];
-    if let Some(text) = message.get("content").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+    if let Some(text) = message
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
         content.push(json!({"type": "text", "text": text}));
     }
-    for call in message.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
-        let args = call.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("{}");
+    for call in message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let args = call
+            .pointer("/function/arguments")
+            .and_then(Value::as_str)
+            .unwrap_or("{}");
         content.push(json!({
             "type": "tool_use",
             "id": call.get("id").cloned().unwrap_or_default(),
@@ -154,7 +194,9 @@ pub fn from_chat(answer: &Value, model: &str, id: &str) -> Value {
             "input": serde_json::from_str::<Value>(args).unwrap_or(json!({})),
         }));
     }
-    let finish = answer.pointer("/choices/0/finish_reason").and_then(Value::as_str);
+    let finish = answer
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str);
     let stop = match finish {
         Some("tool_calls") => "tool_use",
         Some("length") => "max_tokens",
@@ -180,7 +222,9 @@ fn sse_response(stream: impl Stream<Item = Bytes> + Send + 'static) -> Response 
     Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(stream.map(Ok::<_, std::convert::Infallible>)))
+        .body(Body::from_stream(
+            stream.map(Ok::<_, std::convert::Infallible>),
+        ))
         .unwrap_or_else(|_| error(500, "api_error", "internal"))
 }
 
@@ -190,18 +234,32 @@ pub fn replay_as_stream(message: &Value) -> Response {
     let mut start = message.clone();
     start["content"] = json!([]);
     start["stop_reason"] = Value::Null;
-    out.push(event("message_start", &json!({"type": "message_start", "message": start})));
-    for (i, block) in message["content"].as_array().into_iter().flatten().enumerate() {
+    out.push(event(
+        "message_start",
+        &json!({"type": "message_start", "message": start}),
+    ));
+    for (i, block) in message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
         if block["type"] == "text" {
             out.push(event("content_block_start", &json!({"type": "content_block_start", "index": i, "content_block": {"type": "text", "text": ""}})));
             out.push(event("content_block_delta", &json!({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": block["text"]}})));
         } else {
             let mut empty = block.clone();
             empty["input"] = json!({});
-            out.push(event("content_block_start", &json!({"type": "content_block_start", "index": i, "content_block": empty})));
+            out.push(event(
+                "content_block_start",
+                &json!({"type": "content_block_start", "index": i, "content_block": empty}),
+            ));
             out.push(event("content_block_delta", &json!({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": block["input"].to_string()}})));
         }
-        out.push(event("content_block_stop", &json!({"type": "content_block_stop", "index": i})));
+        out.push(event(
+            "content_block_stop",
+            &json!({"type": "content_block_stop", "index": i}),
+        ));
     }
     out.push(event("message_delta", &json!({"type": "message_delta", "delta": {"stop_reason": message["stop_reason"], "stop_sequence": null}, "usage": {"output_tokens": message["usage"]["output_tokens"]}})));
     out.push(event("message_stop", &json!({"type": "message_stop"})));
@@ -209,12 +267,22 @@ pub fn replay_as_stream(message: &Value) -> Response {
 }
 
 /// A sealed text stream as a Messages event stream.
-pub fn stream_response(pieces: impl Stream<Item = Piece> + Send + 'static, model: String, id: String) -> Response {
+pub fn stream_response(
+    pieces: impl Stream<Item = Piece> + Send + 'static,
+    model: String,
+    id: String,
+) -> Response {
     let head = futures_util::stream::iter(vec![
-        event("message_start", &json!({"type": "message_start", "message": {
+        event(
+            "message_start",
+            &json!({"type": "message_start", "message": {
             "id": id, "type": "message", "role": "assistant", "model": model, "content": [],
-            "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 0, "output_tokens": 0}}})),
-        event("content_block_start", &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
+            "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 0, "output_tokens": 0}}}),
+        ),
+        event(
+            "content_block_start",
+            &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ),
     ]);
     let body = pieces.map(|piece| match piece {
         Piece::Text(t) => vec![event("content_block_delta", &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}))],
@@ -248,8 +316,14 @@ mod tests {
         assert!(tools);
         let msgs = body["messages"].as_array().unwrap();
         assert_eq!(msgs[0], json!({"role": "system", "content": "Be brief."}));
-        assert_eq!(msgs[2]["tool_calls"][0]["function"]["arguments"], json!("{\"path\":\"a.txt\"}"));
-        assert_eq!(msgs[3], json!({"role": "tool", "tool_call_id": "t1", "content": "hello"}));
+        assert_eq!(
+            msgs[2]["tool_calls"][0]["function"]["arguments"],
+            json!("{\"path\":\"a.txt\"}")
+        );
+        assert_eq!(
+            msgs[3],
+            json!({"role": "tool", "tool_call_id": "t1", "content": "hello"})
+        );
         assert_eq!(body["tools"][0]["function"]["name"], json!("read"));
     }
 

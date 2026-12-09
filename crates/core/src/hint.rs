@@ -61,39 +61,74 @@ fn text_of(v: Option<&Value>) -> String {
 }
 
 fn part(p: &Value) -> Part {
-    let media = |text: String| Part { text, is_media: true, is_whole: false };
-    let Some(obj) = p.as_object() else { return media(compact(p)) };
+    let media = |text: String| Part {
+        text,
+        is_media: true,
+        is_whole: false,
+    };
+    let Some(obj) = p.as_object() else {
+        return media(compact(p));
+    };
     let kind = obj.get("type").and_then(Value::as_str);
     if kind == Some("text") {
-        return Part { text: text_of(obj.get("text")), is_media: false, is_whole: false };
+        return Part {
+            text: text_of(obj.get("text")),
+            is_media: false,
+            is_whole: false,
+        };
     }
     if kind == Some("image_url")
-        && let Some(url) = obj.get("image_url").and_then(|i| i.get("url")).and_then(Value::as_str)
-            && !url.is_empty() {
-                return media(url.to_owned());
-            }
+        && let Some(url) = obj
+            .get("image_url")
+            .and_then(|i| i.get("url"))
+            .and_then(Value::as_str)
+        && !url.is_empty()
+    {
+        return media(url.to_owned());
+    }
     if kind == Some("file")
-        && let Some(file) = obj.get("file").and_then(Value::as_object) {
-            for name in ["file_data", "file_id"] {
-                if let Some(t) = file.get(name).and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                    return media(t.to_owned());
-                }
+        && let Some(file) = obj.get("file").and_then(Value::as_object)
+    {
+        for name in ["file_data", "file_id"] {
+            if let Some(t) = file
+                .get(name)
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+            {
+                return media(t.to_owned());
             }
         }
+    }
     media(compact(p))
 }
 
 fn message(m: &Value) -> Message {
-    let Some(obj) = m.as_object() else { return Message { role: String::new(), parts: vec![] } };
+    let Some(obj) = m.as_object() else {
+        return Message {
+            role: String::new(),
+            parts: vec![],
+        };
+    };
     let mut parts = match obj.get("content") {
-        Some(Value::String(s)) => vec![Part { text: s.clone(), is_media: false, is_whole: false }],
+        Some(Value::String(s)) => vec![Part {
+            text: s.clone(),
+            is_media: false,
+            is_whole: false,
+        }],
         Some(Value::Array(items)) => items.iter().map(part).collect(),
         _ => vec![],
     };
     if let Some(calls @ Value::Array(_)) = obj.get("tool_calls") {
-        parts.push(Part { text: compact(calls), is_media: false, is_whole: true });
+        parts.push(Part {
+            text: compact(calls),
+            is_media: false,
+            is_whole: true,
+        });
     }
-    Message { role: text_of(obj.get("role")), parts }
+    Message {
+        role: text_of(obj.get("role")),
+        parts,
+    }
 }
 
 /// The opening as routing reads it: each tool's compact JSON, then every message.
@@ -125,7 +160,13 @@ impl Builder {
             budgets.push(depth);
             depth *= 2;
         }
-        Self { hasher: Sha256::new(), chars: 0, budgets, reached: 0, cuts: vec![] }
+        Self {
+            hasher: Sha256::new(),
+            chars: 0,
+            budgets,
+            reached: 0,
+            cuts: vec![],
+        }
     }
 
     fn mark_reached(&mut self) {
@@ -138,7 +179,12 @@ impl Builder {
 
     fn record(&mut self, msg: usize, end: u64) {
         let opening: [u8; 32] = self.hasher.clone().finalize().into();
-        self.cuts.push(Cut { depth: self.budgets[0], msg, end, opening });
+        self.cuts.push(Cut {
+            depth: self.budgets[0],
+            msg,
+            end,
+            opening,
+        });
         let drop = self.reached.max(1).min(self.budgets.len());
         self.budgets.drain(..drop);
         self.reached = 0;
@@ -227,7 +273,13 @@ pub fn hint(found: &[Cut], key: &[u8; 32]) -> Option<String> {
     let mut out = String::from(HINT_VERSION);
     for c in found {
         let keyed = hmac(key, &c.opening);
-        out.push_str(&format!(",{}:{}:{}:{}", c.depth, c.msg, c.end, hex::encode(keyed)));
+        out.push_str(&format!(
+            ",{}:{}:{}:{}",
+            c.depth,
+            c.msg,
+            c.end,
+            hex::encode(keyed)
+        ));
     }
     Some(out)
 }
@@ -250,14 +302,24 @@ mod tests {
     fn case_input(input: &Value) -> (Vec<String>, Vec<Message>) {
         let text = |p: &Value| -> String {
             let base = match p.get("json").and_then(Value::as_str) {
-                Some(j) => serde_json::from_str::<String>(&crate::pyjson::fix_lone_surrogates(j)).unwrap(),
-                None => p.get("value").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                Some(j) => {
+                    serde_json::from_str::<String>(&crate::pyjson::fix_lone_surrogates(j)).unwrap()
+                }
+                None => p
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
             };
             base.repeat(p.get("repeat").and_then(Value::as_u64).unwrap_or(1) as usize)
         };
         let tools = input["tools"]
             .as_array()
-            .map(|t| t.iter().map(|x| x.as_str().map_or_else(|| text(x), str::to_owned)).collect())
+            .map(|t| {
+                t.iter()
+                    .map(|x| x.as_str().map_or_else(|| text(x), str::to_owned))
+                    .collect()
+            })
             .unwrap_or_default();
         let messages = input["messages"]
             .as_array()
@@ -271,7 +333,11 @@ mod tests {
                     .iter()
                     .map(|p| {
                         let kind = p["type"].as_str().unwrap_or_default();
-                        Part { text: text(p), is_media: kind == "media", is_whole: kind == "whole" }
+                        Part {
+                            text: text(p),
+                            is_media: kind == "media",
+                            is_whole: kind == "whole",
+                        }
                     })
                     .collect(),
             })
@@ -287,13 +353,17 @@ mod tests {
         for case in v["cases"].as_array().unwrap() {
             let input = &case["input"];
             let expected = &case["expected"];
-            let Some(prefix) = expected["prefix"].as_array() else { continue };
+            let Some(prefix) = expected["prefix"].as_array() else {
+                continue;
+            };
             let (tools, messages) = case_input(input);
             let got = cuts(&tools, &messages, input["context_tokens"].as_u64().unwrap());
             let salt = input["cache_salt"].as_str().unwrap();
             let got: Vec<Value> = got
                 .iter()
-                .map(|c| serde_json::json!({"fp": fingerprint(salt, c), "msg": c.msg, "end": c.end}))
+                .map(
+                    |c| serde_json::json!({"fp": fingerprint(salt, c), "msg": c.msg, "end": c.end}),
+                )
                 .collect();
             assert_eq!(&got, prefix, "case {}", case["name"]);
             checked += 1;
@@ -316,7 +386,10 @@ mod tests {
         let a = hint(&found, &hint_key("customer-a")).unwrap();
         let b = hint(&found, &hint_key("customer-b")).unwrap();
         assert!(a.starts_with("v2,1024:0:"));
-        assert_ne!(a, b, "two customers' identical openings must look different");
+        assert_ne!(
+            a, b,
+            "two customers' identical openings must look different"
+        );
         assert!(!a.contains("word"));
     }
 }

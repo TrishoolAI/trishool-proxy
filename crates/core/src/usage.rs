@@ -50,16 +50,29 @@ impl UsageLog {
                 }
             }
         }
-        let session = SessionTotals { since_ms: now_ms(), ..Default::default() };
-        Self { file, receipts_dir, inner: Mutex::new(Inner { records, session }) }
+        let session = SessionTotals {
+            since_ms: now_ms(),
+            ..Default::default()
+        };
+        Self {
+            file,
+            receipts_dir,
+            inner: Mutex::new(Inner { records, session }),
+        }
     }
 
     pub fn record(&self, r: UsageRecord) {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.file)
-            && let Ok(line) = serde_json::to_string(&r) {
-                let _ = writeln!(f, "{line}");
-            }
-        let Ok(mut inner) = self.inner.lock() else { return };
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.file)
+            && let Ok(line) = serde_json::to_string(&r)
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
         let s = &mut inner.session;
         s.requests += 1;
         s.prompt_tokens += r.prompt_tokens;
@@ -80,16 +93,25 @@ impl UsageLog {
 
     /// Keeps a request's receipt and its check steps for the detail panel.
     pub fn keep_receipt(&self, id: &str, receipt: &Value, steps: &Value) {
-        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return;
         }
         let _ = std::fs::create_dir_all(&self.receipts_dir);
         let body = serde_json::json!({ "receipt": receipt, "steps": steps });
-        let _ = std::fs::write(self.receipts_dir.join(format!("{id}.json")), body.to_string());
+        let _ = std::fs::write(
+            self.receipts_dir.join(format!("{id}.json")),
+            body.to_string(),
+        );
     }
 
     pub fn receipt(&self, id: &str) -> Option<Value> {
-        if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return None;
         }
         let text = std::fs::read_to_string(self.receipts_dir.join(format!("{id}.json"))).ok()?;
@@ -98,7 +120,9 @@ impl UsageLog {
 
     /// Newest first.
     pub fn list(&self, limit: usize, before_ms: Option<u64>) -> Vec<UsageRecord> {
-        let Ok(inner) = self.inner.lock() else { return vec![] };
+        let Ok(inner) = self.inner.lock() else {
+            return vec![];
+        };
         inner
             .records
             .iter()
@@ -110,7 +134,10 @@ impl UsageLog {
     }
 
     pub fn session(&self) -> SessionTotals {
-        self.inner.lock().map(|i| i.session.clone()).unwrap_or_default()
+        self.inner
+            .lock()
+            .map(|i| i.session.clone())
+            .unwrap_or_default()
     }
 
     pub fn clear(&self) -> std::io::Result<()> {
@@ -166,7 +193,12 @@ pub fn to_csv(records: &[UsageRecord]) -> String {
             r.receipt.clone(),
             r.receipt_failed_step.clone().unwrap_or_default(),
         ];
-        out.push_str(&row.iter().map(|c| csv_cell(c)).collect::<Vec<_>>().join(","));
+        out.push_str(
+            &row.iter()
+                .map(|c| csv_cell(c))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
         out.push('\n');
     }
     out
@@ -200,7 +232,13 @@ mod tests {
         let log = UsageLog::open(dir.path());
         log.record(rec("a", 1));
         log.record(rec("b", 2));
-        assert_eq!(log.list(10, None).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        assert_eq!(
+            log.list(10, None)
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
         assert_eq!(log.session().requests, 2);
         assert_eq!(log.session().receipts_verified, 2);
         let again = UsageLog::open(dir.path());

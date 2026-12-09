@@ -18,11 +18,20 @@ pub struct Style {
 }
 
 /// `json.dumps(v, sort_keys=True, separators=(",", ":"))`: the sealed plaintext.
-pub const SEALED: Style = Style { sort_keys: true, ensure_ascii: true };
+pub const SEALED: Style = Style {
+    sort_keys: true,
+    ensure_ascii: true,
+};
 /// `json.dumps(v, separators=(",", ":"), ensure_ascii=False)`: tools in the routing hint.
-pub const COMPACT_UNICODE: Style = Style { sort_keys: false, ensure_ascii: false };
+pub const COMPACT_UNICODE: Style = Style {
+    sort_keys: false,
+    ensure_ascii: false,
+};
 /// `json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
-pub const SORTED_UNICODE: Style = Style { sort_keys: true, ensure_ascii: false };
+pub const SORTED_UNICODE: Style = Style {
+    sort_keys: true,
+    ensure_ascii: false,
+};
 
 pub fn dumps(value: &Value, style: Style) -> String {
     let mut out = String::new();
@@ -106,10 +115,18 @@ pub fn float_repr(f: f64) -> String {
         return "NaN".into();
     }
     if f.is_infinite() {
-        return if f > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+        return if f > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
     }
     if f == 0.0 {
-        return if f.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        return if f.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
     }
     // Rust's `{:e}` gives the shortest round-trip digits, e.g. "1.2345e-5".
     let sci = format!("{f:e}");
@@ -180,13 +197,19 @@ mod tests {
         // python3 -c 'import json;print(json.dumps({"b":"é😀\n","a":[1,2.0,None,True]},
         //   sort_keys=True,separators=(",",":")))'
         let v = json!({"b": "é😀\n", "a": [1, 2.0, null, true]});
-        assert_eq!(dumps(&v, SEALED), r#"{"a":[1,2.0,null,true],"b":"\u00e9\ud83d\ude00\n"}"#);
+        assert_eq!(
+            dumps(&v, SEALED),
+            r#"{"a":[1,2.0,null,true],"b":"\u00e9\ud83d\ude00\n"}"#
+        );
     }
 
     #[test]
     fn unicode_style_keeps_order_and_text() {
         let v: Value = serde_json::from_str(r#"{"z":"é","a":"\u0001"}"#).unwrap();
-        assert_eq!(dumps(&v, COMPACT_UNICODE), "{\"z\":\"é\",\"a\":\"\\u0001\"}");
+        assert_eq!(
+            dumps(&v, COMPACT_UNICODE),
+            "{\"z\":\"é\",\"a\":\"\\u0001\"}"
+        );
     }
 }
 
@@ -240,7 +263,11 @@ pub fn fix_lone_surrogates(text: &str) -> std::borrow::Cow<'_, str> {
         out.push(ch);
         i += ch.len_utf8();
     }
-    if changed { std::borrow::Cow::Owned(out) } else { std::borrow::Cow::Borrowed(text) }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
 }
 
 #[cfg(test)]
@@ -249,9 +276,15 @@ mod surrogate_tests {
 
     #[test]
     fn lone_surrogates_become_replacement() {
-        assert_eq!(fix_lone_surrogates(r#""a\ud800b""#), concat!(r#""a\"#, "ufffdb\""));
+        assert_eq!(
+            fix_lone_surrogates(r#""a\ud800b""#),
+            concat!(r#""a\"#, "ufffdb\"")
+        );
         assert_eq!(fix_lone_surrogates(r#""😀""#), r#""😀""#);
         assert_eq!(fix_lone_surrogates(r#""\\ud800""#), r#""\\ud800""#);
-        assert_eq!(fix_lone_surrogates(r#""\udc00""#), concat!(r#""\"#, "ufffd\""));
+        assert_eq!(
+            fix_lone_surrogates(r#""\udc00""#),
+            concat!(r#""\"#, "ufffd\"")
+        );
     }
 }

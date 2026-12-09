@@ -54,7 +54,10 @@ pub struct Route {
 
 impl std::fmt::Debug for Route {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Route").field("ids", &self.ids).field("token", &self.token.as_ref().map(|_| "<hidden>")).finish()
+        f.debug_struct("Route")
+            .field("ids", &self.ids)
+            .field("token", &self.token.as_ref().map(|_| "<hidden>"))
+            .finish()
     }
 }
 
@@ -72,7 +75,12 @@ pub struct ProxyError {
 
 impl ProxyError {
     pub fn new(status: u16, code: impl Into<String>) -> Self {
-        Self { status, code: code.into(), route: vec![], token: None }
+        Self {
+            status,
+            code: code.into(),
+            route: vec![],
+            token: None,
+        }
     }
 }
 
@@ -94,7 +102,12 @@ pub struct ProvenBox {
 impl ProvenBox {
     pub fn to_view(&self) -> BoxProof {
         let fact = |k: &str| self.facts.get(k).and_then(Value::as_str).map(str::to_owned);
-        let sub = |k: &str| self.subject.get(k).and_then(Value::as_str).map(str::to_owned);
+        let sub = |k: &str| {
+            self.subject
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
         BoxProof {
             server_id: self.server_id.clone(),
             short: short_box(&self.server_id),
@@ -104,8 +117,12 @@ impl ProvenBox {
             os_image_hash: fact("os_image_hash"),
             compose_hash: fact("compose_hash"),
             app_id: fact("app_id"),
-            release_id: sub("model_release_id").or_else(|| sub("release_id")).or_else(|| fact("release_id")),
-            weights_hash: sub("manifest_hash").or_else(|| sub("weights_manifest_hash")).or_else(|| fact("weights_hash")),
+            release_id: sub("model_release_id")
+                .or_else(|| sub("release_id"))
+                .or_else(|| fact("release_id")),
+            weights_hash: sub("manifest_hash")
+                .or_else(|| sub("weights_manifest_hash"))
+                .or_else(|| fact("weights_hash")),
             card_expires_ms: self.not_after_ms,
             proven_at_ms: self.proven_at_ms,
         }
@@ -114,7 +131,14 @@ impl ProvenBox {
 
 /// "bx-" + the last 4 characters of a box id, as the website names boxes.
 pub fn short_box(server_id: &str) -> String {
-    let tail: String = server_id.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = server_id
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("bx-{tail}")
 }
 
@@ -132,7 +156,9 @@ pub struct EngineConfig {
 
 impl std::fmt::Debug for EngineConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EngineConfig").field("gateway", &self.gateway).finish_non_exhaustive()
+        f.debug_struct("EngineConfig")
+            .field("gateway", &self.gateway)
+            .finish_non_exhaustive()
     }
 }
 
@@ -149,7 +175,9 @@ pub struct Engine {
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Engine").field("cfg", &self.cfg).finish_non_exhaustive()
+        f.debug_struct("Engine")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
     }
 }
 
@@ -164,7 +192,11 @@ pub struct Sent {
 fn code_of(status: u16, body: &[u8]) -> String {
     serde_json::from_slice::<Value>(body)
         .ok()
-        .and_then(|v| v.pointer("/error/code").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|v| {
+            v.pointer("/error/code")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| format!("http_{status}"))
 }
 
@@ -209,7 +241,11 @@ impl Engine {
 
     /// The routing hint headers, read from the plaintext before sealing; adds the hint key to
     /// the body (sealed with it) so the box can recheck.
-    pub fn hint_headers(&self, body: &mut Map<String, Value>, conversation: Option<&str>) -> Vec<(String, String)> {
+    pub fn hint_headers(
+        &self,
+        body: &mut Map<String, Value>,
+        conversation: Option<&str>,
+    ) -> Vec<(String, String)> {
         let mut headers = vec![];
         if let Some(c) = conversation {
             headers.push(("X-Trishool-Conversation-Id".to_owned(), c.to_owned()));
@@ -226,34 +262,56 @@ impl Engine {
         let key = hint::hint_key(&secret);
         if let Some(h) = hint::hint(&hint::body_cuts(body), &key) {
             headers.push((hint::HINT_HEADER.to_owned(), h));
-            body.insert(hint::PREFIX_KEY_FIELD.into(), Value::String(hex::encode(key)));
+            body.insert(
+                hint::PREFIX_KEY_FIELD.into(),
+                Value::String(hex::encode(key)),
+            );
         }
         headers
     }
 
     fn route_key(model: &str, hint: &[(String, String)]) -> RouteKey {
         let get = |name: &str| {
-            hint.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_default()
+            hint.iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
         };
-        (model.to_owned(), get(hint::HINT_HEADER), get("X-Trishool-Conversation-Id"))
+        (
+            model.to_owned(),
+            get(hint::HINT_HEADER),
+            get("X-Trishool-Conversation-Id"),
+        )
     }
 
     fn keep_route(&self, model: &str, hint: &[(String, String)], route: Route) {
-        lock(&self.routes).insert(Self::route_key(model, hint), (route, Instant::now() + ROUTE_TTL));
+        lock(&self.routes).insert(
+            Self::route_key(model, hint),
+            (route, Instant::now() + ROUTE_TTL),
+        );
     }
 
     fn forget_route(&self, model: &str, hint: &[(String, String)]) {
         lock(&self.routes).remove(&Self::route_key(model, hint));
     }
 
-    pub async fn route(&self, model: &str, hint: &[(String, String)], fresh: bool) -> Result<Route, ProxyError> {
+    pub async fn route(
+        &self,
+        model: &str,
+        hint: &[(String, String)],
+        fresh: bool,
+    ) -> Result<Route, ProxyError> {
         let key = Self::route_key(model, hint);
         if !fresh
             && let Some((route, until)) = lock(&self.routes).get(&key)
-                && *until > Instant::now() {
-                    return Ok(route.clone());
-                }
-        let mut req = self.auth(self.client.post(format!("{}/v1/e2e/route", self.cfg.gateway)));
+            && *until > Instant::now()
+        {
+            return Ok(route.clone());
+        }
+        let mut req = self.auth(
+            self.client
+                .post(format!("{}/v1/e2e/route", self.cfg.gateway)),
+        );
         for (k, v) in hint {
             req = req.header(k, v);
         }
@@ -263,29 +321,45 @@ impl Engine {
             .await
             .map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
         let status = answer.status().as_u16();
-        let body = answer.bytes().await.map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
+        let body = answer
+            .bytes()
+            .await
+            .map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
         if status != 200 {
             lock(&self.routes).remove(&key);
             return Err(ProxyError::new(status, code_of(status, &body)));
         }
-        let found: Value = serde_json::from_slice(&body).map_err(|_| ProxyError::new(502, "bad_route_answer"))?;
+        let found: Value =
+            serde_json::from_slice(&body).map_err(|_| ProxyError::new(502, "bad_route_answer"))?;
         let ids: Vec<String> = found
             .get("server_ids")
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .ok_or_else(|| ProxyError::new(502, "bad_route_answer"))?;
-        let token = found.get("route_token").and_then(Value::as_str).map(str::to_owned);
-        let route = Route { ids, token, issued: Instant::now() };
+        let token = found
+            .get("route_token")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let route = Route {
+            ids,
+            token,
+            issued: Instant::now(),
+        };
         self.keep_route(model, hint, route.clone());
         Ok(route)
     }
 
     /// A proven key for this box: cached until near expiry; one proof per box at a time, shared.
-    pub async fn box_for(self: &Arc<Self>, model: &str, server_id: &str) -> Result<ProvenBox, ProxyError> {
+    pub async fn box_for(
+        self: &Arc<Self>,
+        model: &str,
+        server_id: &str,
+    ) -> Result<ProvenBox, ProxyError> {
         if let Some(known) = lock(&self.boxes).get(server_id)
-            && known.not_after_ms.saturating_sub(CARD_MARGIN_MS) > now_ms() {
-                return Ok(known.clone());
-            }
+            && known.not_after_ms.saturating_sub(CARD_MARGIN_MS) > now_ms()
+        {
+            return Ok(known.clone());
+        }
         let proof = {
             let mut proving = lock(&self.proving);
             proving
@@ -308,7 +382,9 @@ impl Engine {
         };
         // A request that gives up drops only its handle: the shared proof keeps running.
         let spawned = tokio::spawn(proof);
-        spawned.await.map_err(|_| ProxyError::new(502, "proof_task_failed"))?
+        spawned
+            .await
+            .map_err(|_| ProxyError::new(502, "proof_task_failed"))?
     }
 
     async fn prove(&self, model: &str, server_id: &str) -> Result<ProvenBox, ProxyError> {
@@ -316,17 +392,24 @@ impl Engine {
         getrandom::fill(&mut raw).map_err(|_| ProxyError::new(500, "no_randomness"))?;
         let nonce = hex::encode(raw);
         let answer = self
-            .auth(self.client.post(format!("{}/v1/e2e/attest", self.cfg.gateway)))
+            .auth(
+                self.client
+                    .post(format!("{}/v1/e2e/attest", self.cfg.gateway)),
+            )
             .json(&serde_json::json!({ "model": model, "nonce": nonce, "server_id": server_id }))
             .send()
             .await
             .map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
         let status = answer.status().as_u16();
-        let body = answer.bytes().await.map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
+        let body = answer
+            .bytes()
+            .await
+            .map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
         if status != 200 {
             return Err(ProxyError::new(status, code_of(status, &body)));
         }
-        let found: Value = serde_json::from_slice(&body).map_err(|_| ProxyError::new(502, "bad_result"))?;
+        let found: Value =
+            serde_json::from_slice(&body).map_err(|_| ProxyError::new(502, "bad_result"))?;
         let result = found.get("attest_result").cloned().unwrap_or(Value::Null);
         let Some(card) = result.get("card").and_then(Value::as_str) else {
             return Err(ProxyError::new(502, "box_sent_no_card"));
@@ -345,7 +428,11 @@ impl Engine {
         let Some(e2e_key) = verdict.e2e_key.clone() else {
             return Err(ProxyError::new(502, "card_has_no_e2e_key"));
         };
-        let id = found.get("server_id").and_then(Value::as_str).unwrap_or(server_id).to_owned();
+        let id = found
+            .get("server_id")
+            .and_then(Value::as_str)
+            .unwrap_or(server_id)
+            .to_owned();
         tracing::info!(box_id = %id, gpus = verdict.gpu_count, tcb = ?verdict.tcb_status, "box proven");
         Ok(ProvenBox {
             server_id: id,
@@ -361,21 +448,33 @@ impl Engine {
     }
 
     /// Route, prove, seal and send one request, within the 100 s cap and one retry.
-    pub async fn send(self: &Arc<Self>, body: Map<String, Value>, hint: Vec<(String, String)>) -> Result<Sent, ProxyError> {
+    pub async fn send(
+        self: &Arc<Self>,
+        body: Map<String, Value>,
+        hint: Vec<(String, String)>,
+    ) -> Result<Sent, ProxyError> {
         match tokio::time::timeout(SEND_DEADLINE, self.send_retrying(&body, &hint)).await {
             Ok(result) => result,
             Err(_) => Err(ProxyError::new(504, "sealed_send_timeout")),
         }
     }
 
-    async fn send_retrying(self: &Arc<Self>, body: &Map<String, Value>, hint: &[(String, String)]) -> Result<Sent, ProxyError> {
+    async fn send_retrying(
+        self: &Arc<Self>,
+        body: &Map<String, Value>,
+        hint: &[(String, String)],
+    ) -> Result<Sent, ProxyError> {
         // Two separate allowances, each used at most once: the resend after a box changed and the
         // retry round, so at most three routed sends per request.
         let (mut resent, mut retried, mut fresh) = (false, false, false);
         loop {
             match self.send_routed(body, hint, fresh).await {
                 Err(e) if !resent && BOX_CHANGED.contains(&e.code.as_str()) => resent = true,
-                Err(e) if !retried && (matches!(e.status, 409 | 502 | 503 | 504) || e.code == "route_token_refused") => {
+                Err(e)
+                    if !retried
+                        && (matches!(e.status, 409 | 502 | 503 | 504)
+                            || e.code == "route_token_refused") =>
+                {
                     retried = true;
                     if e.code == "no_capacity" {
                         tokio::time::sleep(BACK_OFF).await;
@@ -387,8 +486,17 @@ impl Engine {
         }
     }
 
-    async fn send_routed(self: &Arc<Self>, body: &Map<String, Value>, hint: &[(String, String)], fresh: bool) -> Result<Sent, ProxyError> {
-        let model = body.get("model").and_then(Value::as_str).unwrap_or_default().to_owned();
+    async fn send_routed(
+        self: &Arc<Self>,
+        body: &Map<String, Value>,
+        hint: &[(String, String)],
+        fresh: bool,
+    ) -> Result<Sent, ProxyError> {
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         let mut route = self.route(&model, hint, fresh).await?;
         let mut tried: Vec<String> = vec![];
         let mut failure = ProxyError::new(503, "no_sealed_box");
@@ -410,7 +518,12 @@ impl Engine {
                     } else {
                         // The gateway's own list of boxes with room, and its token for that list.
                         route = Route {
-                            ids: e.route.iter().filter(|b| !tried.contains(b)).cloned().collect(),
+                            ids: e
+                                .route
+                                .iter()
+                                .filter(|b| !tried.contains(b))
+                                .cloned()
+                                .collect(),
                             token: e.token.clone(),
                             issued: Instant::now(),
                         };
@@ -423,21 +536,36 @@ impl Engine {
         Err(failure)
     }
 
-    async fn send_to(self: &Arc<Self>, model: &str, server_id: &str, route: &Route, body: &Map<String, Value>, hint: &[(String, String)]) -> Result<Sent, ProxyError> {
+    async fn send_to(
+        self: &Arc<Self>,
+        model: &str,
+        server_id: &str,
+        route: &Route,
+        body: &Map<String, Value>,
+        hint: &[(String, String)],
+    ) -> Result<Sent, ProxyError> {
         let proven = self.box_for(model, server_id).await?;
         let mut token = route.token.clone();
         if token.is_some() && route.issued.elapsed() > TOKEN_FRESH {
             // A slow proof: the token may lapse in flight. A fresh one, if the box is still offered.
             let renewed = self.route(model, hint, true).await?;
             if !renewed.ids.iter().any(|b| b == server_id) {
-                return Err(ProxyError { status: 409, code: "sealed_box_unavailable".into(), route: renewed.ids, token: renewed.token });
+                return Err(ProxyError {
+                    status: 409,
+                    code: "sealed_box_unavailable".into(),
+                    route: renewed.ids,
+                    token: renewed.token,
+                });
             }
             token = renewed.token;
         }
         let sealed = seal::seal_request(&proven.e2e_key, body)
             .map_err(|e| ProxyError::new(400, format!("invalid_request:{}", e.0)))?;
         let mut req = self
-            .auth(self.client.post(format!("{}/v1/e2e/chat/completions", self.cfg.gateway)))
+            .auth(
+                self.client
+                    .post(format!("{}/v1/e2e/chat/completions", self.cfg.gateway)),
+            )
             .header("X-Trishool-Box", &proven.server_id);
         if let Some(t) = &token {
             req = req.header(ROUTE_TOKEN_HEADER, t);
@@ -459,9 +587,19 @@ impl Engine {
                 .headers()
                 .get("X-Trishool-Route")
                 .and_then(|v| v.to_str().ok())
-                .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+                .map(|v| {
+                    v.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
                 .unwrap_or_default();
-            let token = response.headers().get(ROUTE_TOKEN_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let token = response
+                .headers()
+                .get(ROUTE_TOKEN_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let body = response.bytes().await.unwrap_or_default();
             let code = code_of(status, &body);
             if BOX_CHANGED.contains(&code.as_str()) {
@@ -471,19 +609,34 @@ impl Engine {
             if code == "route_token_refused" {
                 self.forget_route(model, hint);
             }
-            return Err(ProxyError { status, code, route, token });
+            return Err(ProxyError {
+                status,
+                code,
+                route,
+                token,
+            });
         }
-        Ok(Sent { proven, sealed, response })
+        Ok(Sent {
+            proven,
+            sealed,
+            response,
+        })
     }
 
     /// The box's kept proof from the public route, for the receipt check.
     pub async fn attested(&self, attestation_id: &str) -> Option<trishool_receipts::Attested> {
-        if !attestation_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if !attestation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return None;
         }
         let answer = self
             .client
-            .get(format!("{}/v1/attestations/{attestation_id}", self.cfg.gateway))
+            .get(format!(
+                "{}/v1/attestations/{attestation_id}",
+                self.cfg.gateway
+            ))
             .send()
             .await
             .ok()?;
@@ -501,7 +654,9 @@ pub fn events(data: &str) -> Vec<Value> {
         .filter_map(|raw| {
             let line = raw.trim();
             let line = line.strip_prefix("data:").unwrap_or(line).trim();
-            line.starts_with('{').then(|| serde_json::from_str(line).ok()).flatten()
+            line.starts_with('{')
+                .then(|| serde_json::from_str(line).ok())
+                .flatten()
         })
         .collect()
 }

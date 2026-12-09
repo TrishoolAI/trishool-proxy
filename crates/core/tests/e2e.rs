@@ -21,7 +21,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
-use trishool_attest::{ApprovedRelease, BoxFut, CpuVerifier, GpuVerifier, Refused, binding, statement};
+use trishool_attest::{
+    ApprovedRelease, BoxFut, CpuVerifier, GpuVerifier, Refused, binding, statement,
+};
 use trishool_proxy_core::config::{self, Paths};
 use trishool_proxy_core::seal::testbox::TestBox;
 use trishool_proxy_core::{Protection, Service, Settings};
@@ -107,7 +109,11 @@ impl Gw {
 }
 
 fn gw_error(status: u16, code: &str) -> Response {
-    (StatusCode::from_u16(status).unwrap(), axum::Json(json!({"error": {"code": code}}))).into_response()
+    (
+        StatusCode::from_u16(status).unwrap(),
+        axum::Json(json!({"error": {"code": code}})),
+    )
+        .into_response()
 }
 
 fn authed(h: &HeaderMap) -> bool {
@@ -118,7 +124,8 @@ async fn gw_models(h: HeaderMap) -> Response {
     if !authed(&h) {
         return gw_error(401, "unauthorized");
     }
-    axum::Json(json!({"data": [{"id": "plain-model", "sealed": false}, {"id": "sealed-model"}]})).into_response()
+    axum::Json(json!({"data": [{"id": "plain-model", "sealed": false}, {"id": "sealed-model"}]}))
+        .into_response()
 }
 
 async fn gw_route(State(gw): State<Arc<Gw>>, h: HeaderMap) -> Response {
@@ -170,17 +177,32 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
     }
     let text = String::from_utf8_lossy(&body).into_owned();
     lock(&gw.carried).push(text);
-    let id = h.get("x-trishool-box").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
-    let token = h.get("x-trishool-route-token").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let id = h
+        .get("x-trishool-box")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let token = h
+        .get("x-trishool-route-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     lock(&gw.sends).push((id.clone(), token.clone()));
-    if gw.refuse_token_once.swap(false, Ordering::SeqCst) || !token.as_ref().is_some_and(|t| lock(&gw.issued).contains(t)) {
+    if gw.refuse_token_once.swap(false, Ordering::SeqCst)
+        || !token.as_ref().is_some_and(|t| lock(&gw.issued).contains(t))
+    {
         return gw_error(403, "route_token_refused");
     }
     if lock(&gw.full).contains(&id) {
-        let others: Vec<String> = lock(&gw.offer).iter().filter(|b| !lock(&gw.full).contains(*b)).cloned().collect();
+        let others: Vec<String> = lock(&gw.offer)
+            .iter()
+            .filter(|b| !lock(&gw.full).contains(*b))
+            .cloned()
+            .collect();
         let mut r = gw_error(409, "sealed_box_unavailable");
-        r.headers_mut().insert("X-Trishool-Route", others.join(",").parse().unwrap());
-        r.headers_mut().insert("X-Trishool-Route-Token", gw.token().parse().unwrap());
+        r.headers_mut()
+            .insert("X-Trishool-Route", others.join(",").parse().unwrap());
+        r.headers_mut()
+            .insert("X-Trishool-Route-Token", gw.token().parse().unwrap());
         return r;
     }
     if gw.moved_once.swap(false, Ordering::SeqCst) {
@@ -189,7 +211,12 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
     let sent: Value = serde_json::from_slice(&body).unwrap();
     let blob = STANDARD.decode(sent["blob"].as_str().unwrap()).unwrap();
     // The box can't open a blob sealed to its old key: the gateway's 400, before any answer.
-    let Some(plaintext) = gw.test_box(&id).open_request(&blob).ok().filter(|_| !lock(&gw.never_opens).contains(&id)) else {
+    let Some(plaintext) = gw
+        .test_box(&id)
+        .open_request(&blob)
+        .ok()
+        .filter(|_| !lock(&gw.never_opens).contains(&id))
+    else {
         return gw_error(400, "e2e_open_failed");
     };
     let opened: Value = serde_json::from_slice(&plaintext).unwrap();
@@ -197,7 +224,8 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
     lock(&gw.opened).push(opened);
     let usage = json!({"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14});
     let events = if stream {
-        let mut events = TestBox::seal_stream(&plaintext, &["Hello from ", "the sealed box"]).unwrap();
+        let mut events =
+            TestBox::seal_stream(&plaintext, &["Hello from ", "the sealed box"]).unwrap();
         let done = events.pop().unwrap();
         events.push(json!({"usage": usage}));
         events.push(done);
@@ -239,8 +267,15 @@ struct FakeCpu;
 impl CpuVerifier for FakeCpu {
     fn verify<'a>(&'a self, attestation_hex: &'a str) -> BoxFut<'a, Result<Value, Refused>> {
         let quote: Value = serde_json::from_slice(&hex::decode(attestation_hex).unwrap()).unwrap();
-        let report = binding(&statement(quote["kd"].as_str().unwrap(), quote["nonce"].as_str().unwrap()));
-        let compose = if quote["bad"] == json!(true) { "dd".repeat(32) } else { "c0".repeat(32) };
+        let report = binding(&statement(
+            quote["kd"].as_str().unwrap(),
+            quote["nonce"].as_str().unwrap(),
+        ));
+        let compose = if quote["bad"] == json!(true) {
+            "dd".repeat(32)
+        } else {
+            "c0".repeat(32)
+        };
         let answer = json!({"is_valid": true, "details": {
             "quote_verified": true, "event_log_verified": true, "os_image_hash_verified": true,
             "tee_variant": "dstack-gcp-tdx",
@@ -257,7 +292,9 @@ struct FakeGpu;
 
 impl GpuVerifier for FakeGpu {
     fn verify<'a>(&'a self, _: &'a [Value], _: &'a str) -> BoxFut<'a, Result<Vec<Value>, Refused>> {
-        let claims = vec![json!({"measres": "success", "x-nvidia-gpu-attestation-report-nonce-match": true, "hwmodel": "GH100 A01 GSP BROM"})];
+        let claims = vec![
+            json!({"measres": "success", "x-nvidia-gpu-attestation-report-nonce-match": true, "hwmodel": "GH100 A01 GSP BROM"}),
+        ];
         Box::pin(async move { Ok(claims) })
     }
 }
@@ -273,22 +310,40 @@ struct Proxy {
 }
 
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 async fn proxy(gateway_url: &str, tweak: impl FnOnce(&mut Settings)) -> Proxy {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::isolated(dir.path().to_path_buf());
     paths.ensure().unwrap();
-    let mut s = Settings { gateway_url: gateway_url.into(), port: free_port(), release: release(), ..Settings::default() };
+    let mut s = Settings {
+        gateway_url: gateway_url.into(),
+        port: free_port(),
+        release: release(),
+        ..Settings::default()
+    };
     tweak(&mut s);
     config::save_settings(&paths, &s).unwrap();
     let svc = Service::open(paths).unwrap();
     svc.use_checkers(Arc::new(FakeCpu), Arc::new(FakeGpu));
-    svc.inner().secrets.update(|x| x.api_key = Some(KEY.into())).unwrap();
+    svc.inner()
+        .secrets
+        .update(|x| x.api_key = Some(KEY.into()))
+        .unwrap();
     let addr = svc.serve().await.unwrap();
     let token = svc.reveal_token(None).unwrap();
-    Proxy { svc, dir, url: format!("http://{addr}"), token, http: reqwest::Client::new() }
+    Proxy {
+        svc,
+        dir,
+        url: format!("http://{addr}"),
+        token,
+        http: reqwest::Client::new(),
+    }
 }
 
 impl Proxy {
@@ -319,7 +374,9 @@ impl Proxy {
             if entry.file_name().is_some_and(|n| n == "credentials.json") {
                 continue;
             }
-            all.push_str(&String::from_utf8_lossy(&std::fs::read(&entry).unwrap_or_default()));
+            all.push_str(&String::from_utf8_lossy(
+                &std::fs::read(&entry).unwrap_or_default(),
+            ));
         }
         all
     }
@@ -329,7 +386,11 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = vec![];
     for e in std::fs::read_dir(dir).unwrap().flatten() {
         let p = e.path();
-        if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+        if p.is_dir() {
+            out.extend(walk(&p))
+        } else {
+            out.push(p)
+        }
     }
     out
 }
@@ -367,7 +428,11 @@ async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
     // The box read the prompt; the gateway only ever carried sealed bytes.
     assert_eq!(lock(&gw.opened)[0]["messages"][0]["content"], PROMPT);
     assert_eq!(lock(&gw.opened)[0]["max_tokens"], 4096);
-    assert!(lock(&gw.carried).iter().all(|b| !b.contains(PROMPT) && !b.contains("blue folder")));
+    assert!(
+        lock(&gw.carried)
+            .iter()
+            .all(|b| !b.contains(PROMPT) && !b.contains("blue folder"))
+    );
     // Sent to the gateway's first choice with the token it issued for that list.
     let (sent_to, token) = lock(&gw.sends)[0].clone();
     assert_eq!(sent_to, "box-a1");
@@ -376,7 +441,10 @@ async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
     // Usage keeps counts, never content or keys.
     let recent = p.svc.snapshot().recent;
     assert_eq!(recent.len(), 1);
-    assert_eq!((recent[0].prompt_tokens, recent[0].completion_tokens), (9, 5));
+    assert_eq!(
+        (recent[0].prompt_tokens, recent[0].completion_tokens),
+        (9, 5)
+    );
     assert_eq!(recent[0].agent, "default");
     let written = p.written();
     for secret in [PROMPT, ANSWER, KEY, p.token.as_str()] {
@@ -420,7 +488,10 @@ async fn a_full_box_moves_to_the_gateways_next_choice_with_its_new_token() {
     assert_eq!(sends[1].0, "box-b2");
     // The 409's own token, not the one issued for the first list.
     assert_ne!(sends[1].1, sends[0].1);
-    assert_eq!(sends[1].1.as_deref(), lock(&gw.issued).last().map(String::as_str));
+    assert_eq!(
+        sends[1].1.as_deref(),
+        lock(&gw.issued).last().map(String::as_str)
+    );
 }
 
 #[tokio::test]
@@ -431,7 +502,10 @@ async fn a_refused_route_token_is_retried_once_on_a_fresh_route() {
     gw.refuse_token_once.store(true, Ordering::SeqCst);
     let r = p.chat(false).await;
     assert_eq!(r.status(), 200);
-    assert!(gw.routes.load(Ordering::SeqCst) > routes, "asked for a fresh route");
+    assert!(
+        gw.routes.load(Ordering::SeqCst) > routes,
+        "asked for a fresh route"
+    );
     let sends = lock(&gw.sends).clone();
     assert_eq!(sends.len(), 2);
     assert_ne!(sends[0].1, sends[1].1);
@@ -452,9 +526,16 @@ async fn a_rebuilt_box_is_proven_again_and_the_first_request_still_served() {
     let r = p.chat(false).await;
 
     assert_eq!(r.status(), 200);
-    assert_eq!(gw.attests.load(Ordering::SeqCst), attests + 2, "the stale proof, then one new one");
+    assert_eq!(
+        gw.attests.load(Ordering::SeqCst),
+        attests + 2,
+        "the stale proof, then one new one"
+    );
     let sends = lock(&gw.sends)[sends..].to_vec();
-    assert_eq!(sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["box-a1", "box-a1"]);
+    assert_eq!(
+        sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+        ["box-a1", "box-a1"]
+    );
 }
 
 #[tokio::test]
@@ -469,7 +550,11 @@ async fn a_box_moved_to_another_model_is_proven_again_and_the_request_still_serv
     let r = p.chat(false).await;
 
     assert_eq!(r.status(), 200);
-    assert_eq!(gw.attests.load(Ordering::SeqCst), attests + 2, "its moved proof dropped, proven again");
+    assert_eq!(
+        gw.attests.load(Ordering::SeqCst),
+        attests + 2,
+        "its moved proof dropped, proven again"
+    );
     assert_eq!(lock(&gw.sends).len() - sends, 2);
 }
 
@@ -484,8 +569,15 @@ async fn a_box_still_refusing_after_its_new_proof_is_returned_as_is_without_a_lo
     let r = p.chat(false).await;
 
     assert_eq!(r.status(), 400);
-    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "e2e_open_failed");
-    assert_eq!(lock(&gw.sends).len() - sends, 2, "one resend, never a second");
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "e2e_open_failed"
+    );
+    assert_eq!(
+        lock(&gw.sends).len() - sends,
+        2,
+        "one resend, never a second"
+    );
 }
 
 #[tokio::test]
@@ -499,12 +591,23 @@ async fn a_token_older_than_six_seconds_is_renewed_before_sending() {
     let started = std::time::Instant::now();
     let r = p.chat_in(false, "c-slow").await;
     assert_eq!(r.status(), 200);
-    assert!(started.elapsed() >= Duration::from_secs(6), "the slow proof ran");
+    assert!(
+        started.elapsed() >= Duration::from_secs(6),
+        "the slow proof ran"
+    );
     let sends = lock(&gw.sends).clone();
     assert_eq!(sends.len(), 1, "no refusal and no retry");
     assert_eq!(sends[0].0, "box-c3");
-    assert_eq!(lock(&gw.issued).len(), issued_before + 2, "one route, then one renewal");
-    assert_eq!(sends[0].1.as_deref(), lock(&gw.issued).last().map(String::as_str), "sent with the renewed token");
+    assert_eq!(
+        lock(&gw.issued).len(),
+        issued_before + 2,
+        "one route, then one renewal"
+    );
+    assert_eq!(
+        sends[0].1.as_deref(),
+        lock(&gw.issued).last().map(String::as_str),
+        "sent with the renewed token"
+    );
 }
 
 // ---------------------------------------------------------------- fail closed
@@ -518,10 +621,18 @@ async fn a_box_with_the_wrong_software_is_never_sent_anything() {
     assert_eq!(snap.protection, Protection::Failed);
     let problem = snap.problem.unwrap();
     assert_eq!(problem.code, "verification_failed");
-    assert!(problem.plain.contains("Nothing was sent"), "{}", problem.plain);
+    assert!(
+        problem.plain.contains("Nothing was sent"),
+        "{}",
+        problem.plain
+    );
     let v = p.svc.verification().unwrap();
     assert!(!v.ok);
-    assert_eq!(v.checks[2].ok, Some(false), "the software check is the one that failed");
+    assert_eq!(
+        v.checks[2].ok,
+        Some(false),
+        "the software check is the one that failed"
+    );
     let r = p.chat(false).await;
     assert_eq!(r.status(), 503);
     assert!(r.text().await.unwrap().contains("not_protected"));
@@ -554,17 +665,48 @@ async fn the_local_api_needs_a_local_token() {
     let (_gw, url) = gateway().await;
     let p = protected(&url, lenient).await;
     let body = Proxy::chat_body(false);
-    let none = p.http.post(format!("{}/v1/chat/completions", p.url)).json(&body).send().await.unwrap();
+    let none = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(none.status(), 401);
-    let wrong = p.http.post(format!("{}/v1/chat/completions", p.url)).bearer_auth("sk-tri-local-nope").json(&body).send().await.unwrap();
+    let wrong = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .bearer_auth("sk-tri-local-nope")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(wrong.status(), 401);
     // The real API key is not a local token.
-    let real = p.http.post(format!("{}/v1/chat/completions", p.url)).bearer_auth(KEY).json(&body).send().await.unwrap();
+    let real = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .bearer_auth(KEY)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(real.status(), 401);
-    let models = p.http.get(format!("{}/v1/models", p.url)).send().await.unwrap();
+    let models = p
+        .http
+        .get(format!("{}/v1/models", p.url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(models.status(), 401);
     // Anthropic clients send x-api-key.
-    let anthropic = p.http.get(format!("{}/v1/models", p.url)).header("x-api-key", &p.token).send().await.unwrap();
+    let anthropic = p
+        .http
+        .get(format!("{}/v1/models", p.url))
+        .header("x-api-key", &p.token)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(anthropic.status(), 200);
     let listed: Value = anthropic.json().await.unwrap();
     assert_eq!(listed["data"].as_array().unwrap().len(), 2);
@@ -574,18 +716,42 @@ async fn the_local_api_needs_a_local_token() {
 async fn browser_pages_and_strange_hosts_are_refused() {
     let (_gw, url) = gateway().await;
     let p = protected(&url, lenient).await;
-    let page = p.http.post(format!("{}/v1/chat/completions", p.url)).bearer_auth(&p.token)
-        .header("Origin", "https://evil.example").json(&Proxy::chat_body(false)).send().await.unwrap();
+    let page = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .bearer_auth(&p.token)
+        .header("Origin", "https://evil.example")
+        .json(&Proxy::chat_body(false))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(page.status(), 403);
     // DNS rebinding: a name that resolves here but isn't ours.
-    let rebound = p.http.get(format!("{}/health", p.url)).header("Host", "evil.example:8787").send().await.unwrap();
+    let rebound = p
+        .http
+        .get(format!("{}/health", p.url))
+        .header("Host", "evil.example:8787")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(rebound.status(), 421);
-    let health = p.http.get(format!("{}/health", p.url)).send().await.unwrap();
+    let health = p
+        .http
+        .get(format!("{}/health", p.url))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(health.status(), 200);
     let h: Value = health.json().await.unwrap();
     assert_eq!(h["protected"], true);
     // Only the listed endpoints exist; nothing else is forwarded.
-    let other = p.http.get(format!("{}/v1/e2e/route", p.url)).bearer_auth(&p.token).send().await.unwrap();
+    let other = p
+        .http
+        .get(format!("{}/v1/e2e/route", p.url))
+        .bearer_auth(&p.token)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(other.status(), 404);
 }
 
@@ -598,7 +764,13 @@ async fn an_allowed_client_host_is_accepted() {
     })
     .await;
     let port = p.svc.snapshot().local_api.port;
-    let r = p.http.get(format!("{}/health", p.url)).header("Host", format!("proxy.internal:{port}")).send().await.unwrap();
+    let r = p
+        .http
+        .get(format!("{}/health", p.url))
+        .header("Host", format!("proxy.internal:{port}"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200);
 }
 
@@ -632,7 +804,11 @@ async fn before_protection_every_inference_is_refused() {
 async fn a_refused_api_key_is_not_kept() {
     let (_gw, url) = gateway().await;
     let p = proxy(&url, lenient).await;
-    let refused = p.svc.sign_in("tri-wrong-key-0123456789abcdef").await.unwrap_err();
+    let refused = p
+        .svc
+        .sign_in("tri-wrong-key-0123456789abcdef")
+        .await
+        .unwrap_err();
     assert_eq!(refused.code, "key_refused");
     assert_eq!(p.svc.inner().secrets.get().api_key.as_deref(), Some(KEY));
     let snap = p.svc.snapshot();
