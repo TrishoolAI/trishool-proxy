@@ -312,6 +312,61 @@ fn lines(response: reqwest::Response) -> impl Stream<Item = Result<Value, String
     }
 }
 
+/// The receipt step added when the receipt's `served.trust` / `served.tee` disagree with how this
+/// proxy proved the box. A non-TEE box never passes as TEE, and the other way round.
+pub const TRUST_MISMATCH_STEP: &str = "receipt_trust_mismatch";
+
+/// Why the receipt's claimed trust disagrees with the proof, if it does. An operator-proven box
+/// must sign `trust` "operator_attested" and `tee` "none" (missing or unknown = mismatch); a
+/// TEE-proven box must not sign either (a receipt with no `served` block is left as it was).
+pub(crate) fn receipt_trust_mismatch(
+    proven: trishool_attest::Trust,
+    receipt: &Value,
+) -> Option<&'static str> {
+    let served = |k: &str| {
+        receipt
+            .pointer(&format!("/served/{k}"))
+            .and_then(Value::as_str)
+    };
+    let (tee, trust) = (served("tee"), served("trust"));
+    if proven.is_tee() {
+        (trust == Some("operator_attested") || tee == Some("none")).then_some(
+            "The receipt says an operator-attested box (no TEE) answered, but the app proved secure hardware.",
+        )
+    } else {
+        (trust != Some("operator_attested") || tee != Some("none")).then_some(
+            "The receipt doesn't say operator-attested with no TEE, but the app proved an operator-attested box.",
+        )
+    }
+}
+
+/// Adds a failed trust step when the receipt's trust disagrees with the proof (an earlier failure
+/// stays the first one).
+pub(crate) fn with_trust_check(
+    mut steps: Vec<trishool_receipts::StepResult>,
+    proven: trishool_attest::Trust,
+    receipt: &Value,
+) -> Vec<trishool_receipts::StepResult> {
+    if let Some(why) = receipt_trust_mismatch(proven, receipt) {
+        let status = if steps.iter().any(|s| s.status == "failed") {
+            "not_run"
+        } else {
+            "failed"
+        };
+        steps.push(trishool_receipts::StepResult {
+            step: TRUST_MISMATCH_STEP.into(),
+            title: "Same kind of box as the one proved".into(),
+            status: status.into(),
+            detail: if status == "failed" {
+                why.into()
+            } else {
+                "Not checked: an earlier check failed.".into()
+            },
+        });
+    }
+    steps
+}
+
 /// Checks the receipt and returns ("verified"|"failed"|"none", first failed step, steps JSON).
 async fn check_receipt(
     engine: &Engine,
@@ -347,6 +402,7 @@ async fn check_receipt(
         &proven.server_id,
         Some(&sent),
     );
+    let steps = with_trust_check(steps, proven.trust, receipt);
     let failed = steps
         .iter()
         .find(|s| s.status == "failed")
@@ -699,4 +755,69 @@ pub async fn bind(
             })?;
     let local = listener.local_addr().unwrap_or(addr);
     Ok((listener, local))
+}
+
+#[cfg(test)]
+mod trust_tests {
+    use super::*;
+    use trishool_attest::Trust;
+
+    fn v2(tee: Value, trust: Value) -> Value {
+        json!({"v": 2, "served": {"zdr": true, "sealed": true, "tee": tee, "trust": trust}})
+    }
+
+    #[test]
+    fn an_operator_proven_box_must_sign_operator_attested_and_no_tee() {
+        let op = Trust::OperatorAttested;
+        assert!(
+            receipt_trust_mismatch(op, &v2(json!("none"), json!("operator_attested"))).is_none()
+        );
+        for bad in [
+            v2(json!("tdx+h100-cc"), json!("hardware")),
+            v2(json!("none"), json!("hardware")),
+            v2(json!("tdx+h100-cc"), json!("operator_attested")),
+            v2(json!("none"), json!("something_new")),
+            v2(Value::Null, Value::Null),
+            json!({"v": 2}),
+            json!({"v": 1, "attestation_id": "a"}),
+        ] {
+            assert!(receipt_trust_mismatch(op, &bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_tee_proven_box_must_not_sign_operator_attested_or_no_tee() {
+        let tee = Trust::Tee;
+        assert!(
+            receipt_trust_mismatch(tee, &v2(json!("tdx+h100-cc"), json!("hardware"))).is_none()
+        );
+        // v1 receipts and older boxes carry no served block: unchanged for TEE boxes.
+        assert!(receipt_trust_mismatch(tee, &json!({"v": 1})).is_none());
+        for bad in [
+            v2(json!("none"), json!("operator_attested")),
+            v2(json!("tdx+h100-cc"), json!("operator_attested")),
+            v2(json!("none"), json!("hardware")),
+        ] {
+            assert!(receipt_trust_mismatch(tee, &bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_mismatch_fails_the_steps_with_its_own_step() {
+        let passed = vec![trishool_receipts::StepResult {
+            step: "format".into(),
+            title: "t".into(),
+            status: "passed".into(),
+            detail: "d".into(),
+        }];
+        let steps = with_trust_check(
+            passed,
+            Trust::OperatorAttested,
+            &v2(json!("tdx+h100-cc"), json!("hardware")),
+        );
+        assert!(!trishool_receipts::is_verified(&steps));
+        let last = steps.last().unwrap();
+        assert_eq!(last.step, TRUST_MISMATCH_STEP);
+        assert_eq!(last.status, "failed");
+    }
 }

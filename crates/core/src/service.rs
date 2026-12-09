@@ -1097,7 +1097,10 @@ fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
         if operator_attested { "box" } else { "hardware" }
     );
     // The receipt checker's step names, mapped to the four plain checks.
+    let trust_mismatch =
+        r.receipt_failed_step.as_deref() == Some(crate::server::TRUST_MISMATCH_STEP);
     let failed_at = r.receipt_failed_step.as_deref().map(|s| match s {
+        crate::server::TRUST_MISMATCH_STEP => 0,
         s if s.contains("sign") || s.contains("key") || s.contains("attest") => 0,
         s if s.contains("request") || s.contains("nonce") => 1,
         s if s.contains("response") || s.contains("answer") || s.contains("hash") => 2,
@@ -1116,7 +1119,11 @@ fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
             match failed_at {
                 Some(at) if i == at => CheckView {
                     title: (*t).into(),
-                    detail: failure_detail(i),
+                    detail: if trust_mismatch {
+                        "The receipt claims a different kind of box (secure hardware or operator-attested) than the one the app proved.".into()
+                    } else {
+                        failure_detail(i)
+                    },
                     ok: Some(false),
                 },
                 Some(at) if i > at => CheckView {
@@ -1152,6 +1159,22 @@ fn failure_detail(i: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_receipt_trust_mismatch_fails_the_signed_by_check_with_its_own_words() {
+        let r: UsageRecord = serde_json::from_value(serde_json::json!({
+            "id": "r1", "at_ms": 0, "agent": "a", "model": "m", "box_id": "b", "stream": false,
+            "prompt_tokens": 1, "completion_tokens": 1, "latency_ms": 1, "status": "ok",
+            "error_code": null, "receipt": "failed",
+            "receipt_failed_step": crate::server::TRUST_MISMATCH_STEP,
+            "trust": "operator_attested"
+        }))
+        .expect("record");
+        let c = receipt_checks(&r);
+        assert_eq!(c[0].ok, Some(false));
+        assert!(c[0].detail.contains("kind of box"), "{}", c[0].detail);
+        assert_eq!(c[1].ok, None);
+    }
 
     #[test]
     fn refusals_point_at_the_right_plain_check() {
