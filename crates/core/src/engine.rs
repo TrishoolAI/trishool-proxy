@@ -164,6 +164,14 @@ pub fn passed_over(code: &str) -> bool {
     )
 }
 
+/// A refusal for the box's kind under box trust (not a setting problem): safe to remember per box.
+pub fn ruled_out_by_kind(code: &str) -> bool {
+    matches!(
+        code,
+        "box_proof_refused:tee_only" | "box_proof_refused:non_tee_only"
+    )
+}
+
 /// "bx-" + the last 4 characters of a box id, as the website names boxes.
 pub fn short_box(server_id: &str) -> String {
     let tail: String = server_id
@@ -215,6 +223,10 @@ pub struct Engine {
     boxes: Mutex<HashMap<String, ProvenBox>>,
     proving: Mutex<HashMap<String, ProofFuture>>,
     routes: Mutex<HashMap<RouteKey, (Route, Instant)>>,
+    /// Boxes this proxy's box trust rules out (by the kind their proof showed), with the code:
+    /// skipped without another proof. A box's kind never changes (the platform refuses that), and
+    /// a box trust change makes a new engine.
+    ruled_out: Mutex<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -256,6 +268,7 @@ impl Engine {
             boxes: Mutex::new(HashMap::new()),
             proving: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
+            ruled_out: Mutex::new(HashMap::new()),
         })
     }
 
@@ -281,6 +294,16 @@ impl Engine {
     pub fn forget_all(&self) {
         lock(&self.boxes).clear();
         lock(&self.routes).clear();
+        lock(&self.ruled_out).clear();
+    }
+
+    /// The clean answer when every box on offer was of a kind this proxy's box trust rules out.
+    fn none_eligible(&self, last: ProxyError) -> ProxyError {
+        match self.cfg.box_trust {
+            BoxTrust::TeeOnly => ProxyError::new(503, "no_tee_box"),
+            BoxTrust::NonTeeOnly => ProxyError::new(503, "no_non_tee_box"),
+            _ => last,
+        }
     }
 
     /// The routing hint headers, read from the plaintext before sealing; adds the hint key to
@@ -399,6 +422,9 @@ impl Engine {
         model: &str,
         server_id: &str,
     ) -> Result<ProvenBox, ProxyError> {
+        if let Some(code) = lock(&self.ruled_out).get(server_id) {
+            return Err(ProxyError::new(502, code.clone()));
+        }
         if let Some(known) = lock(&self.boxes).get(server_id)
             && known.not_after_ms.saturating_sub(CARD_MARGIN_MS) > now_ms()
         {
@@ -414,8 +440,14 @@ impl Engine {
                     async move {
                         let result = me.prove(&model, &id).await;
                         lock(&me.proving).remove(&id);
-                        if let Ok(p) = &result {
-                            lock(&me.boxes).insert(id, p.clone());
+                        match &result {
+                            Ok(p) => {
+                                lock(&me.boxes).insert(id, p.clone());
+                            }
+                            Err(e) if ruled_out_by_kind(&e.code) => {
+                                lock(&me.ruled_out).insert(id, e.code.clone());
+                            }
+                            Err(_) => {}
                         }
                         result
                     }
@@ -611,19 +643,25 @@ impl Engine {
             .to_owned();
         let mut route = self.route(&model, hint, fresh).await?;
         let mut tried: Vec<String> = vec![];
+        let mut seen: Vec<String> = vec![];
+        let mut passed: Option<ProxyError> = None;
         let mut failure = ProxyError::new(503, "no_sealed_box");
+        // Only boxes this proxy may use count toward BOX_TRIES (N34): a box its box trust rules
+        // out is passed over without using up a try, so [TEE, TEE, plain] still reaches the plain
+        // box under non_tee_only.
         while !route.ids.is_empty() && tried.len() < BOX_TRIES {
             let id = route.ids.remove(0);
-            if tried.contains(&id) {
+            if seen.contains(&id) {
                 continue;
             }
-            tried.push(id.clone());
+            seen.push(id.clone());
             match self.send_to(&model, &id, &route, body, hint).await {
                 Ok(sent) => return Ok(sent),
-                // This proxy won't use this kind of box (TEE only, or no operator key pinned):
+                // This proxy won't use this kind of box (box trust, or no operator key pinned):
                 // nothing was sealed to it, so try the next box on the list.
-                Err(e) if passed_over(&e.code) => failure = e,
+                Err(e) if passed_over(&e.code) => passed = Some(e),
                 Err(e) => {
+                    tried.push(id.clone());
                     if e.code != "sealed_box_unavailable" {
                         self.forget_route(&model, hint);
                         return Err(e);
@@ -636,7 +674,7 @@ impl Engine {
                             ids: e
                                 .route
                                 .iter()
-                                .filter(|b| !tried.contains(b))
+                                .filter(|b| !seen.contains(b))
                                 .cloned()
                                 .collect(),
                             token: e.token.clone(),
@@ -648,7 +686,18 @@ impl Engine {
                 }
             }
         }
-        Err(failure)
+        match passed {
+            // Every box on offer was passed over: the setting's own clean 503 when the kind ruled
+            // them out, else the refusal itself (box trust unknown, no operator key pinned).
+            Some(p) if tried.is_empty() => {
+                if ruled_out_by_kind(&p.code) {
+                    Err(self.none_eligible(p))
+                } else {
+                    Err(p)
+                }
+            }
+            _ => Err(failure),
+        }
     }
 
     async fn send_to(

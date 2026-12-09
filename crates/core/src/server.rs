@@ -85,6 +85,12 @@ pub fn plain(code: &str) -> String {
         "no_capacity" => "Every box for this model is busy. Try again in a moment.",
         "attest_timeout" => "The box took too long to prove itself.",
         "no_sealed_box" => "No sealed box would take the request.",
+        "no_tee_box" => {
+            "No TEE box is free for this model, and TEE only is on, so nothing was sent."
+        }
+        "no_non_tee_box" => {
+            "No non-TEE (operator-attested) box is free for this model, and non-TEE only is on, so nothing was sent."
+        }
         "upstream_unreachable" => "The Trishool gateway can't be reached.",
         "sealed_send_timeout" => "The request took longer than 100 seconds.",
         "box_proof_refused" => "A box failed its proof, so nothing was sent to it.",
