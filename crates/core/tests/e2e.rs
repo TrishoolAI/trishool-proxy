@@ -82,6 +82,8 @@ struct Gw {
     cards: AtomicUsize,
     /// Sign operator cards with this seed instead of the vectors' operator seed.
     card_seed: Mutex<Option<[u8; 32]>>,
+    /// Answer the operator card route with this status instead of the card.
+    card_status: Mutex<Option<u16>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -293,6 +295,9 @@ fn operator_key() -> String {
 /// `GET /v1/public/operator-cards/{id}`: public, signed by the operator key, valid 1 h.
 async fn gw_operator_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> Response {
     gw.cards.fetch_add(1, Ordering::SeqCst);
+    if let Some(status) = *lock(&gw.card_status) {
+        return gw_error(status, "card_route_failed");
+    }
     if !lock(&gw.operator_boxes).contains(&id) {
         return gw_error(404, "card_not_found");
     }
@@ -1018,4 +1023,91 @@ async fn a_tee_box_has_no_operator_card_and_never_asks_for_one() {
     let (gw, url) = gateway().await;
     let _p = protected(&url, pinned).await;
     assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn tee_only_passes_over_an_operator_box_on_the_route_list_to_a_tee_box() {
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("opr-c3".into());
+    *lock(&gw.offer) = vec!["opr-c3".into(), "box-a1".into()];
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    let v = p.svc.verification().unwrap();
+    assert!(v.tee);
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    // Nothing was ever sealed to, or a card fetched for, the operator-attested box.
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "box-a1"));
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+    assert!(p.svc.snapshot().boxes.iter().all(|b| b.tee));
+}
+
+#[tokio::test]
+async fn tee_only_passes_over_an_operator_box_on_the_gateways_409_list() {
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("opr-c3".into());
+    *lock(&gw.offer) = vec!["box-a1".into(), "opr-c3".into(), "box-b2".into()];
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    lock(&gw.full).insert("box-a1".into());
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    let sends: Vec<String> = lock(&gw.sends).iter().map(|(b, _)| b.clone()).collect();
+    assert_eq!(sends, vec!["box-a1".to_string(), "box-b2".to_string()]);
+    assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn tee_only_with_only_operator_boxes_offered_refuses_with_tee_only() {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    let p = proxy(&url, |s| {
+        pinned(s);
+        s.tee_only = true;
+    })
+    .await;
+    assert_eq!(p.svc.start().await.protection, Protection::Failed);
+    let v = p.svc.verification().unwrap();
+    assert!(
+        v.checks[0].detail.contains("TEE only"),
+        "{}",
+        v.checks[0].detail
+    );
+    assert!(lock(&gw.sends).is_empty());
+}
+
+async fn card_failure_detail(tweak: impl FnOnce(&Gw, &mut Settings)) -> String {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    let mut extra = Settings::default();
+    tweak(&gw, &mut extra);
+    let p = proxy(&url, |s| {
+        pinned(s);
+        if !extra.platform_url.is_empty() {
+            s.platform_url = extra.platform_url.clone();
+        }
+    })
+    .await;
+    assert_eq!(p.svc.start().await.protection, Protection::Failed);
+    assert!(lock(&gw.sends).is_empty());
+    p.svc.verification().unwrap().checks[0].detail.clone()
+}
+
+#[tokio::test]
+async fn an_operator_card_that_cant_be_fetched_is_refused_with_its_own_reason() {
+    let down = card_failure_detail(|gw, _| *lock(&gw.card_status) = Some(503)).await;
+    assert!(down.contains("can't be reached"), "{down}");
+    let gone = card_failure_detail(|gw, _| *lock(&gw.card_status) = Some(404)).await;
+    assert!(gone.contains("no operator card"), "{gone}");
+    let unreachable = card_failure_detail(|_, s| {
+        s.platform_url = format!("http://127.0.0.1:{}", free_port());
+    })
+    .await;
+    assert!(unreachable.contains("can't be reached"), "{unreachable}");
 }

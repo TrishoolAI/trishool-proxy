@@ -152,6 +152,15 @@ pub fn trust_label(trust: Trust) -> &'static str {
     }
 }
 
+/// A refusal that is this proxy's own policy, not the box's fault (TEE only is on, or no operator
+/// key is pinned): the box is passed over for the next one on the list, never sealed to.
+pub fn passed_over(code: &str) -> bool {
+    matches!(
+        code,
+        "box_proof_refused:tee_only" | "box_proof_refused:operator_key_unset"
+    )
+}
+
 /// "bx-" + the last 4 characters of a box id, as the website names boxes.
 pub fn short_box(server_id: &str) -> String {
     let tail: String = server_id
@@ -530,10 +539,11 @@ impl Engine {
             404 => return Err(refused("operator_card_not_found")),
             _ => return Err(refused("operator_card_unavailable")),
         }
-        answer
-            .json::<Value>()
+        let body = answer
+            .bytes()
             .await
-            .map_err(|_| refused("operator_card_invalid"))
+            .map_err(|_| refused("operator_card_unavailable"))?;
+        serde_json::from_slice::<Value>(&body).map_err(|_| refused("operator_card_invalid"))
     }
 
     /// Route, prove, seal and send one request, within the 100 s cap and one retry.
@@ -597,6 +607,9 @@ impl Engine {
             tried.push(id.clone());
             match self.send_to(&model, &id, &route, body, hint).await {
                 Ok(sent) => return Ok(sent),
+                // This proxy won't use this kind of box (TEE only, or no operator key pinned):
+                // nothing was sealed to it, so try the next box on the list.
+                Err(e) if passed_over(&e.code) => failure = e,
                 Err(e) => {
                     if e.code != "sealed_box_unavailable" {
                         self.forget_route(&model, hint);

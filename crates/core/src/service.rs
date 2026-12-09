@@ -136,11 +136,17 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
             0,
             "This box is vouched for by Trishool's operator, but no valid operator key is set on this computer.",
         ),
+        "operator_card_unavailable" => (
+            0,
+            "Trishool's operator card for this box can't be reached right now, so the box wasn't used.",
+        ),
+        "operator_card_not_found" => (
+            0,
+            "Trishool has no operator card for this box (it is not approved, or no longer), so it wasn't used.",
+        ),
         "operator_card_invalid"
         | "operator_card_expired"
         | "operator_card_wrong_box"
-        | "operator_card_not_found"
-        | "operator_card_unavailable"
         | "box_key_mismatch"
         | "operator_attested_box" => (0, "Trishool's operator card for this box didn't check out."),
         "bad_box_signature" => (
@@ -751,7 +757,7 @@ impl Service {
             .route(&model.id, &[], true)
             .await
             .map_err(|e| (from_proxy(&e), None))?;
-        let Some(first) = route.ids.first() else {
+        if route.ids.is_empty() {
             return Err((
                 problem(
                     "no_sealed_box",
@@ -760,17 +766,25 @@ impl Service {
                 ),
                 None,
             ));
-        };
-        match engine.box_for(&model.id, first).await {
-            Ok(proven) => {
-                let v = verification_from(&proven);
-                if let Ok(mut e) = i.engine.write() {
-                    *e = Some(engine);
-                }
-                Ok(v)
-            }
-            Err(e) => Err((from_proxy(&e), Some(failed_verification(&e.code)))),
         }
+        // The first box, unless this proxy passes it over (TEE only, no operator key): then the
+        // next, up to the usual three. Any other refusal stops here.
+        let mut last = None;
+        for id in route.ids.iter().take(crate::engine::BOX_TRIES) {
+            match engine.box_for(&model.id, id).await {
+                Ok(proven) => {
+                    let v = verification_from(&proven);
+                    if let Ok(mut e) = i.engine.write() {
+                        *e = Some(engine);
+                    }
+                    return Ok(v);
+                }
+                Err(e) if crate::engine::passed_over(&e.code) => last = Some(e),
+                Err(e) => return Err((from_proxy(&e), Some(failed_verification(&e.code)))),
+            }
+        }
+        let e = last.unwrap_or_else(|| ProxyError::new(503, "no_sealed_box"));
+        Err((from_proxy(&e), Some(failed_verification(&e.code))))
     }
 
     // ---- account ----
