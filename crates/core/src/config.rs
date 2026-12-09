@@ -15,14 +15,15 @@
 //! | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
 //! | `TRISHOOL_OPERATOR_KEY` | the platform's operator key, pinned (operator-attested boxes need it) |
 //! | `TRISHOOL_PLATFORM_URL` | where operator cards are served (default: the gateway URL) |
-//! | `TRISHOOL_TEE_ONLY=1` | refuse operator-attested (non-TEE) boxes |
+//! | `TRISHOOL_BOX_TRUST` | `all` (default), `tee_only` or `non_tee_only`; anything else refuses every box |
+//! | `TRISHOOL_TEE_ONLY=1` | older alias for `TRISHOOL_BOX_TRUST=tee_only`; disagreeing with it refuses every box |
 //! | `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID`, `_KEY_PROVIDER_ID`, `_TCB_STATUSES`, `_TEE_VARIANTS` | approved release (same names as the platform's Python proxy) |
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
-use crate::types::Settings;
+use crate::types::{BoxTrust, Settings};
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -109,6 +110,7 @@ pub fn load_settings(paths: &Paths) -> anyhow::Result<Settings> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
         Err(e) => return Err(e).with_context(|| format!("couldn't read {}", file.display())),
     };
+    fold_legacy_tee_only(&mut settings);
     apply_env(&mut settings);
     Ok(settings)
 }
@@ -140,6 +142,47 @@ fn tee_only_flag(v: &str) -> bool {
         tracing::warn!("TRISHOOL_TEE_ONLY has an unknown value; TEE only stays on");
     }
     !off
+}
+
+/// The effective box trust from the settings file's value and the two environment variables.
+///
+/// - `TRISHOOL_BOX_TRUST` wins over the file; a value other than the three names is unknown.
+/// - `TRISHOOL_TEE_ONLY` alone is the older alias: on (anything but a clear no) = `tee_only`;
+///   off = not `tee_only` (a file `tee_only` becomes `all`; other file values stay).
+/// - Both set: on agrees only with `tee_only`, off with anything but `tee_only`. A disagreement
+///   is unknown (fail closed), never one or the other.
+fn box_trust_from(file: &str, box_env: Option<&str>, tee_env: Option<&str>) -> BoxTrust {
+    let tee = tee_env.map(tee_only_flag);
+    match (box_env.map(BoxTrust::parse), tee) {
+        (Some(BoxTrust::Unknown), _) => BoxTrust::Unknown,
+        (Some(b), None) => b,
+        (Some(b), Some(on)) if on == (b == BoxTrust::TeeOnly) => b,
+        (Some(_), Some(_)) => {
+            tracing::warn!(
+                "TRISHOOL_BOX_TRUST and TRISHOOL_TEE_ONLY disagree; every box is refused"
+            );
+            BoxTrust::Unknown
+        }
+        (None, Some(true)) => BoxTrust::TeeOnly,
+        (None, Some(false)) => match BoxTrust::parse(file) {
+            BoxTrust::TeeOnly => BoxTrust::All,
+            other => other,
+        },
+        (None, None) => BoxTrust::parse(file),
+    }
+}
+
+/// A settings file from before box trust may hold `tee_only = true`: it reads as `tee_only`
+/// (fail closed: if the file also holds a different `box_trust`, unknown).
+fn fold_legacy_tee_only(s: &mut Settings) {
+    if s.tee_only.take() == Some(true) {
+        s.box_trust = match BoxTrust::parse(&s.box_trust) {
+            BoxTrust::All | BoxTrust::TeeOnly => BoxTrust::TeeOnly,
+            _ => BoxTrust::Unknown,
+        }
+        .name()
+        .into();
+    }
 }
 
 /// Environment variables win over the settings file.
@@ -174,8 +217,15 @@ pub fn apply_env(s: &mut Settings) {
     if let Some(v) = env("TRISHOOL_PLATFORM_URL") {
         s.platform_url = v.trim().trim_end_matches('/').to_owned();
     }
-    if let Some(v) = env("TRISHOOL_TEE_ONLY") {
-        s.tee_only = tee_only_flag(&v);
+    let box_env = env("TRISHOOL_BOX_TRUST");
+    let tee_env = env("TRISHOOL_TEE_ONLY");
+    if box_env.is_some() || tee_env.is_some() {
+        s.box_trust = box_trust_from(&s.box_trust, box_env.as_deref(), tee_env.as_deref())
+            .name()
+            .into();
+    }
+    if BoxTrust::parse(&s.box_trust) == BoxTrust::Unknown {
+        tracing::warn!("box trust is not all, tee_only or non_tee_only; every box is refused");
     }
     let r = &mut s.release;
     if let Some(v) = env("TRISHOOL_ADMISSION_OS_IMAGE_HASH") {
@@ -224,6 +274,111 @@ mod tests {
         let loaded = load_settings(&paths).unwrap();
         assert_eq!(loaded.port, 9999);
         assert_eq!(loaded.release.compose_hashes, vec!["ab".to_string()]);
+    }
+
+    #[test]
+    fn box_trust_names_are_exact_and_anything_else_is_unknown() {
+        assert_eq!(BoxTrust::parse("all"), BoxTrust::All);
+        assert_eq!(BoxTrust::parse("tee_only"), BoxTrust::TeeOnly);
+        assert_eq!(BoxTrust::parse("non_tee_only"), BoxTrust::NonTeeOnly);
+        assert_eq!(BoxTrust::parse(" tee_only "), BoxTrust::TeeOnly);
+        for bad in [
+            "",
+            "ALL",
+            "Tee_Only",
+            "tee",
+            "non-tee-only",
+            "nontee",
+            "none",
+            "1",
+            "0",
+            "true",
+            "unknown",
+            "any",
+        ] {
+            assert_eq!(BoxTrust::parse(bad), BoxTrust::Unknown, "{bad:?}");
+        }
+        for t in [BoxTrust::All, BoxTrust::TeeOnly, BoxTrust::NonTeeOnly] {
+            assert_eq!(BoxTrust::parse(t.name()), t);
+        }
+        // Unknown never reads back as a real setting.
+        assert_eq!(BoxTrust::parse(BoxTrust::Unknown.name()), BoxTrust::Unknown);
+        assert_eq!(Settings::default().box_trust, "all");
+    }
+
+    #[test]
+    fn box_trust_env_table() {
+        use BoxTrust::*;
+        // (settings file, TRISHOOL_BOX_TRUST, TRISHOOL_TEE_ONLY) -> effective
+        let table: &[(&str, Option<&str>, Option<&str>, BoxTrust)] = &[
+            // Nothing set: the file's value.
+            ("all", None, None, All),
+            ("tee_only", None, None, TeeOnly),
+            ("non_tee_only", None, None, NonTeeOnly),
+            ("garbage", None, None, Unknown),
+            // TRISHOOL_BOX_TRUST wins over the file.
+            ("tee_only", Some("all"), None, All),
+            ("all", Some("tee_only"), None, TeeOnly),
+            ("all", Some("non_tee_only"), None, NonTeeOnly),
+            ("all", Some(" non_tee_only "), None, NonTeeOnly),
+            // Unknown values fail closed, never "all".
+            ("all", Some("none"), None, Unknown),
+            ("all", Some("tee"), None, Unknown),
+            ("all", Some("TEE_ONLY"), None, Unknown),
+            ("all", Some("non-tee-only"), None, Unknown),
+            ("all", Some("1"), None, Unknown),
+            ("tee_only", Some("bogus"), None, Unknown),
+            // TRISHOOL_TEE_ONLY alone: the alias. Off only for a clear no; a typo stays on.
+            ("all", None, Some("1"), TeeOnly),
+            ("all", None, Some("yes"), TeeOnly),
+            ("all", None, Some("ture"), TeeOnly),
+            ("non_tee_only", None, Some("1"), TeeOnly),
+            ("all", None, Some("0"), All),
+            ("tee_only", None, Some("off"), All),
+            ("non_tee_only", None, Some("0"), NonTeeOnly),
+            ("garbage", None, Some("0"), Unknown),
+            // Both set and agreeing.
+            ("all", Some("tee_only"), Some("1"), TeeOnly),
+            ("all", Some("all"), Some("0"), All),
+            ("all", Some("non_tee_only"), Some("false"), NonTeeOnly),
+            // Both set and disagreeing: fail closed.
+            ("all", Some("all"), Some("1"), Unknown),
+            ("all", Some("non_tee_only"), Some("1"), Unknown),
+            ("all", Some("non_tee_only"), Some("ture"), Unknown),
+            ("tee_only", Some("tee_only"), Some("0"), Unknown),
+            ("all", Some("bogus"), Some("1"), Unknown),
+            ("all", Some("bogus"), Some("0"), Unknown),
+        ];
+        for (file, box_env, tee_env, want) in table {
+            assert_eq!(
+                box_trust_from(file, *box_env, *tee_env),
+                *want,
+                "file={file:?} TRISHOOL_BOX_TRUST={box_env:?} TRISHOOL_TEE_ONLY={tee_env:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_old_settings_file_with_tee_only_on_reads_as_tee_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::single(dir.path().to_path_buf());
+        paths.ensure().unwrap();
+        let mut s: Settings = toml::from_str("tee_only = true\n").unwrap();
+        fold_legacy_tee_only(&mut s);
+        assert_eq!(s.box_trust, "tee_only");
+        let mut s: Settings = toml::from_str("tee_only = false\n").unwrap();
+        fold_legacy_tee_only(&mut s);
+        assert_eq!(s.box_trust, "all");
+        // Old and new disagree: fail closed.
+        let mut s: Settings =
+            toml::from_str("tee_only = true\nbox_trust = \"non_tee_only\"\n").unwrap();
+        fold_legacy_tee_only(&mut s);
+        assert_eq!(BoxTrust::parse(&s.box_trust), BoxTrust::Unknown);
+        // Saving writes only the new field.
+        save_settings(&paths, &s).unwrap();
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        assert!(text.contains("box_trust"), "{text}");
+        assert!(!text.contains("tee_only ="), "{text}");
     }
 
     #[test]

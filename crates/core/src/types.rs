@@ -144,6 +144,42 @@ pub struct AgentPlan {
     pub revision: String,
 }
 
+/// Which kinds of box this proxy will seal to. Parsed from the `box_trust` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxTrust {
+    /// Any box the gateway offers that proves itself (TEE or operator-attested).
+    All,
+    /// TEE boxes only: operator-attested boxes are refused before sealing (`tee_only`).
+    TeeOnly,
+    /// Operator-attested (non-TEE) boxes only: TEE boxes are refused before sealing
+    /// (`non_tee_only`).
+    NonTeeOnly,
+    /// Not one of the three names. Fails closed: every box is refused (`box_trust_unknown`),
+    /// never read as `All`.
+    Unknown,
+}
+
+impl BoxTrust {
+    /// Exact names only (surrounding spaces ignored); anything else is `Unknown`.
+    pub fn parse(v: &str) -> Self {
+        match v.trim() {
+            "all" => Self::All,
+            "tee_only" => Self::TeeOnly,
+            "non_tee_only" => Self::NonTeeOnly,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::TeeOnly => "tee_only",
+            Self::NonTeeOnly => "non_tee_only",
+            Self::Unknown => "box_trust_unknown",
+        }
+    }
+}
+
 /// User settings (no secrets: those live in the keychain or the owner-only secrets file).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -173,10 +209,16 @@ pub struct Settings {
     pub operator_key: String,
     /// Where the operator cards are served. Empty = the gateway URL.
     pub platform_url: String,
-    /// TEE only: refuse operator-attested boxes, even if the gateway offers one. Hidden and off
-    /// by default (not shown in the app); Trishool staff set TEE only per account or key, so the
-    /// gateway doesn't offer them. This is the proxy's own belt-and-braces copy.
-    pub tee_only: bool,
+    /// Box trust: which kinds of box this proxy will seal to, even if the gateway offers another.
+    /// `all` (default), `tee_only` or `non_tee_only`; anything else is unknown and refuses every
+    /// box (see [`BoxTrust`]). Hidden (not shown in the app); Trishool staff set it per account or
+    /// key, so the gateway doesn't offer the other kind. This is the proxy's own belt-and-braces
+    /// copy. Set with `TRISHOOL_BOX_TRUST` (or the older `TRISHOOL_TEE_ONLY`).
+    pub box_trust: String,
+    /// The old on/off setting, read from settings files written before box trust. Folded into
+    /// `box_trust` on load and never written back.
+    #[serde(skip_serializing)]
+    pub tee_only: Option<bool>,
     /// "system" | "light" | "dark"
     pub appearance: String,
     pub notifications: bool,
@@ -207,7 +249,8 @@ impl Default for Settings {
             },
             operator_key: String::new(),
             platform_url: String::new(),
-            tee_only: false,
+            box_trust: BoxTrust::All.name().into(),
+            tee_only: None,
             appearance: "system".into(),
             notifications: true,
         }

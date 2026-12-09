@@ -132,6 +132,14 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
             0,
             "This box has no secure hardware (it is operator-attested), and TEE only is on.",
         ),
+        "non_tee_only" => (
+            0,
+            "This box runs on secure hardware (TEE), and non-TEE only is on, so only operator-attested boxes are used.",
+        ),
+        "box_trust_unknown" => (
+            0,
+            "The box trust setting on this computer isn't readable (TRISHOOL_BOX_TRUST must be all, tee_only or non_tee_only, and agree with TRISHOOL_TEE_ONLY), so every box is refused.",
+        ),
         "operator_key_unset" | "operator_key_invalid" => (
             0,
             "This box is vouched for by Trishool's operator, but no valid operator key is set on this computer.",
@@ -738,7 +746,7 @@ impl Service {
                 },
                 operator_key: Some(settings.operator_key.trim().to_owned())
                     .filter(|k| !k.is_empty()),
-                tee_only: settings.tee_only,
+                box_trust: crate::types::BoxTrust::parse(&settings.box_trust),
             },
             i.client.clone(),
         );
@@ -910,7 +918,7 @@ impl Service {
             || before.verifier_url != next.verifier_url
             || before.operator_key != next.operator_key
             || before.platform_url != next.platform_url
-            || before.tee_only != next.tee_only;
+            || before.box_trust != next.box_trust;
         if proof_changed && self.inner.protection() != Protection::Off {
             self.start().await;
         }
@@ -1036,6 +1044,14 @@ fn from_proxy(e: &ProxyError) -> Problem {
             "gateway_unreachable",
             "Can't reach the Trishool gateway. Requests are held, never sent unprotected.",
             "Check your connection; the app retries on its own.",
+        );
+    }
+    if code == "box_proof_refused:box_trust_unknown" {
+        let (_, why) = refusal_check(code);
+        return problem(
+            "box_trust_unknown",
+            format!("{why} Nothing was sent."),
+            "Set TRISHOOL_BOX_TRUST to all, tee_only or non_tee_only (remove TRISHOOL_TEE_ONLY or make it agree), then restart the app.",
         );
     }
     if code.starts_with("box_proof_refused")
@@ -1192,6 +1208,8 @@ mod tests {
     fn operator_attested_refusals_point_at_a_plain_check() {
         for code in [
             "tee_only",
+            "non_tee_only",
+            "box_trust_unknown",
             "operator_key_unset",
             "operator_card_invalid",
             "operator_card_expired",
@@ -1207,6 +1225,27 @@ mod tests {
         let s = operator_attested_checks();
         assert_eq!(s[0].ok, None);
         assert_eq!(s[3].ok, None);
+    }
+
+    #[test]
+    fn each_box_trust_refusal_has_its_own_plain_copy() {
+        let (_, tee) = refusal_check("box_proof_refused:tee_only");
+        let (_, non_tee) = refusal_check("box_proof_refused:non_tee_only");
+        let (_, unknown) = refusal_check("box_proof_refused:box_trust_unknown");
+        assert!(tee.contains("TEE only"), "{tee}");
+        assert!(non_tee.contains("non-TEE only"), "{non_tee}");
+        assert!(unknown.contains("box trust"), "{unknown}");
+        let generic = refusal_check("box_proof_refused:something_new").1;
+        for why in [tee, non_tee, unknown] {
+            assert_ne!(why, generic);
+        }
+        let p = from_proxy(&ProxyError::new(502, "box_proof_refused:box_trust_unknown"));
+        assert_eq!(p.code, "box_trust_unknown");
+        assert!(p.plain.contains("Nothing was sent"), "{}", p.plain);
+        assert!(p.action.contains("TRISHOOL_BOX_TRUST"), "{}", p.action);
+        let p = from_proxy(&ProxyError::new(502, "box_proof_refused:non_tee_only"));
+        assert_eq!(p.code, "verification_failed");
+        assert!(p.plain.contains("non-TEE only"), "{}", p.plain);
     }
 
     #[test]
