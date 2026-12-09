@@ -775,10 +775,11 @@ impl Service {
                 None,
             ));
         }
-        // The first box, unless this proxy passes it over (TEE only, no operator key): then the
-        // next, up to the usual three. Any other refusal stops here.
+        // The first box this proxy may use: boxes it passes over (box trust rules out their kind,
+        // no operator key pinned) don't count (N34), so the whole list is walked. Any other
+        // refusal stops here.
         let mut last = None;
-        for id in route.ids.iter().take(crate::engine::BOX_TRIES) {
+        for id in &route.ids {
             match engine.box_for(&model.id, id).await {
                 Ok(proven) => {
                     let v = verification_from(&proven);

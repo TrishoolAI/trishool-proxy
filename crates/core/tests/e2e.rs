@@ -67,6 +67,7 @@ struct Gw {
     opened: Mutex<Vec<Value>>,
     routes: AtomicUsize,
     attests: AtomicUsize,
+    attested: Mutex<Vec<String>>,
     /// Times each box was rebuilt: a rebuilt box has a new key under the same server id.
     rebuilds: Mutex<std::collections::HashMap<String, u32>>,
     /// Boxes that can't open anything (a box broken for good, not just rebuilt).
@@ -155,6 +156,7 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
     tokio::time::sleep(delay).await;
     let asked: Value = serde_json::from_slice(&body).unwrap();
     let id = asked["server_id"].as_str().unwrap().to_owned();
+    lock(&gw.attested).push(id.clone());
     let nonce = asked["nonce"].as_str().unwrap();
     let not_after = trishool_proxy_core::usage::now_ms() / 1000 + 3600;
     let card = json!({"e2e_key": gw.test_box(&id).e2e_key(), "not_after": not_after, "subject": {"model_release_id": "rel-1"}}).to_string();
@@ -1304,4 +1306,128 @@ async fn an_operator_card_that_cant_be_fetched_is_refused_with_its_own_reason() 
     })
     .await;
     assert!(unreachable.contains("can't be reached"), "{unreachable}");
+}
+
+// N34 (night13 run): boxes this proxy's box trust rules out are passed over without using up
+// the box tries, so a list of [TEE, TEE, plain] still reaches the plain box; a list with no
+// eligible box ends in a clean 503 naming the setting; a box passed over once is not proved again.
+
+fn offer(gw: &Gw, ids: &[&str], operator: &[&str]) {
+    for id in operator {
+        lock(&gw.operator_boxes).insert((*id).into());
+    }
+    *lock(&gw.offer) = ids.iter().map(|s| (*s).to_string()).collect();
+}
+
+#[tokio::test]
+async fn n34_non_tee_only_reaches_a_plain_box_after_two_tee_boxes() {
+    let (gw, url) = gateway().await;
+    offer(&gw, &["box-a1", "box-b2", "opr-c3"], &["opr-c3"]);
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "non_tee_only".into();
+    })
+    .await;
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "opr-c3"));
+}
+
+#[tokio::test]
+async fn n34_non_tee_only_reaches_a_plain_box_after_more_tee_boxes_than_box_tries() {
+    let (gw, url) = gateway().await;
+    offer(
+        &gw,
+        &["box-a1", "box-b2", "box-e5", "box-f6", "opr-c3"],
+        &["opr-c3"],
+    );
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "non_tee_only".into();
+    })
+    .await;
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "opr-c3"));
+}
+
+#[tokio::test]
+async fn n34_tee_only_reaches_a_tee_box_after_more_plain_boxes_than_box_tries() {
+    let (gw, url) = gateway().await;
+    offer(
+        &gw,
+        &["opr-c3", "opr-d4", "opr-e5", "opr-f6", "box-a1"],
+        &["opr-c3", "opr-d4", "opr-e5", "opr-f6"],
+    );
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "tee_only".into();
+    })
+    .await;
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "box-a1"));
+}
+
+#[tokio::test]
+async fn n34_non_tee_only_with_no_plain_box_left_is_a_clean_503_no_non_tee_box() {
+    let (gw, url) = gateway().await;
+    offer(&gw, &["opr-c3"], &["opr-c3"]);
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "non_tee_only".into();
+    })
+    .await;
+    // The plain box fills up and leaves the offer: only TEE boxes are left.
+    lock(&gw.full).insert("opr-c3".into());
+    *lock(&gw.offer) = vec![
+        "box-a1".into(),
+        "box-b2".into(),
+        "box-e5".into(),
+        "box-f6".into(),
+    ];
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 503);
+    let body = r.text().await.unwrap();
+    assert!(body.contains("no_non_tee_box"), "{body}");
+    assert!(body.contains("non-TEE only is on"), "{body}");
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "opr-c3"));
+}
+
+#[tokio::test]
+async fn n34_tee_only_with_no_tee_box_left_is_a_clean_503_no_tee_box() {
+    let (gw, url) = gateway().await;
+    offer(&gw, &["box-a1"], &["opr-c3", "opr-d4"]);
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "tee_only".into();
+    })
+    .await;
+    lock(&gw.full).insert("box-a1".into());
+    *lock(&gw.offer) = vec!["opr-c3".into(), "opr-d4".into()];
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 503);
+    let body = r.text().await.unwrap();
+    assert!(body.contains("no_tee_box"), "{body}");
+    assert!(body.contains("TEE only is on"), "{body}");
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "box-a1"));
+}
+
+#[tokio::test]
+async fn n34_a_box_passed_over_once_is_not_proved_again() {
+    let (gw, url) = gateway().await;
+    offer(&gw, &["box-a1", "box-b2", "opr-c3"], &["opr-c3"]);
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "non_tee_only".into();
+    })
+    .await;
+    for _ in 0..3 {
+        assert_eq!(p.chat(false).await.status(), 200);
+    }
+    let tee_proofs = lock(&gw.attested)
+        .iter()
+        .filter(|id| id.starts_with("box-"))
+        .count();
+    assert_eq!(tee_proofs, 2, "each TEE box proved once, then skipped");
 }
