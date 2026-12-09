@@ -131,6 +131,17 @@ fn list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `TRISHOOL_TEE_ONLY`: off only for a clear no (`0`, `false`, `no`, `off`); anything else, a
+/// typo included, keeps TEE only on (fail closed).
+fn tee_only_flag(v: &str) -> bool {
+    let v = v.trim().to_ascii_lowercase();
+    let off = matches!(v.as_str(), "0" | "false" | "no" | "off");
+    if !off && !matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+        tracing::warn!("TRISHOOL_TEE_ONLY has an unknown value; TEE only stays on");
+    }
+    !off
+}
+
 /// Environment variables win over the settings file.
 pub fn apply_env(s: &mut Settings) {
     if let Some(v) = env("TRISHOOL_GATEWAY").or_else(|| env("TRISHOOL_E2E_GATEWAY")) {
@@ -164,7 +175,7 @@ pub fn apply_env(s: &mut Settings) {
         s.platform_url = v.trim().trim_end_matches('/').to_owned();
     }
     if let Some(v) = env("TRISHOOL_TEE_ONLY") {
-        s.tee_only = matches!(v.trim(), "1" | "true" | "yes");
+        s.tee_only = tee_only_flag(&v);
     }
     let r = &mut s.release;
     if let Some(v) = env("TRISHOOL_ADMISSION_OS_IMAGE_HASH") {
@@ -213,5 +224,15 @@ mod tests {
         let loaded = load_settings(&paths).unwrap();
         assert_eq!(loaded.port, 9999);
         assert_eq!(loaded.release.compose_hashes, vec!["ab".to_string()]);
+    }
+
+    #[test]
+    fn tee_only_env_turns_off_only_for_a_clear_no() {
+        for on in ["1", "true", "TRUE", "yes", "on", " On ", "ture", "2"] {
+            assert!(tee_only_flag(on), "{on}");
+        }
+        for off in ["0", "false", "False", "no", "off", " OFF "] {
+            assert!(!tee_only_flag(off), "{off}");
+        }
     }
 }
