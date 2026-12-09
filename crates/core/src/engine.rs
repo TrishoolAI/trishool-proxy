@@ -7,7 +7,7 @@
 //! |---|---|
 //! | Route reuse | 3 s per (model, hint, conversation) |
 //! | Proof reuse | until the card's `not_after` − 60 s; one proof per box in flight, shared |
-//! | Re-prove only when | the box answers `e2e_open_failed` (its key changed) |
+//! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend once on a fresh route |
 //! | Next box | on `sealed_box_unavailable`: next on the list or the 409's `X-Trishool-Route`; ≤ 3 boxes |
 //! | Retry | once, on a fresh route, for 409/502/503/504 and `route_token_refused`; 1 s first on `no_capacity` |
 //! | Route token | sent as `X-Trishool-Route-Token`; renewed first if older than 6 s (it lives 10 s) |
@@ -36,6 +36,12 @@ const BACK_OFF: Duration = Duration::from_secs(1);
 /// first, so a slow proof doesn't cost a refusal and a retry.
 pub const TOKEN_FRESH: Duration = Duration::from_secs(6);
 pub const ROUTE_TOKEN_HEADER: &str = "X-Trishool-Route-Token";
+/// The box changed under the same server id: rebuilt (a new key, it can't open the blob) or moved
+/// to another model by a pool update. Its proof is dropped and the request resent ONCE on a
+/// fresh route, unseen by the caller (N17, 8 Dec). Safe: the box refuses before the engine sees
+/// the body, the gateway answers 400 before any answer starts and bills nothing, and a failed
+/// open records no replay hash. Busy, gone or a hub failure is not a change.
+pub const BOX_CHANGED: [&str; 2] = ["e2e_open_failed", "e2e_model_mismatch"];
 
 /// The boxes the gateway offered, best first, and its signed token for exactly that list.
 /// Kept inside the engine: never logged, never shown, never stored.
@@ -363,14 +369,21 @@ impl Engine {
     }
 
     async fn send_retrying(self: &Arc<Self>, body: &Map<String, Value>, hint: &[(String, String)]) -> Result<Sent, ProxyError> {
-        match self.send_routed(body, hint, false).await {
-            Err(e) if matches!(e.status, 409 | 502 | 503 | 504) || e.code == "route_token_refused" => {
-                if e.code == "no_capacity" {
-                    tokio::time::sleep(BACK_OFF).await;
+        // Two separate allowances, each used at most once: the resend after a box changed and the
+        // retry round, so at most three routed sends per request.
+        let (mut resent, mut retried, mut fresh) = (false, false, false);
+        loop {
+            match self.send_routed(body, hint, fresh).await {
+                Err(e) if !resent && BOX_CHANGED.contains(&e.code.as_str()) => resent = true,
+                Err(e) if !retried && (matches!(e.status, 409 | 502 | 503 | 504) || e.code == "route_token_refused") => {
+                    retried = true;
+                    if e.code == "no_capacity" {
+                        tokio::time::sleep(BACK_OFF).await;
+                    }
                 }
-                self.send_routed(body, hint, true).await
+                other => return other,
             }
-            other => other,
+            fresh = true;
         }
     }
 
@@ -451,8 +464,8 @@ impl Engine {
             let token = response.headers().get(ROUTE_TOKEN_HEADER).and_then(|v| v.to_str().ok()).map(str::to_owned);
             let body = response.bytes().await.unwrap_or_default();
             let code = code_of(status, &body);
-            if code == "e2e_open_failed" {
-                // The box's key changed: prove it again next time. Busy or gone is not a key change.
+            if BOX_CHANGED.contains(&code.as_str()) {
+                // The box changed: prove it again. Busy or gone is not a change.
                 self.forget_box(server_id);
             }
             if code == "route_token_refused" {
