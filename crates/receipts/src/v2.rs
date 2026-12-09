@@ -826,6 +826,18 @@ pub fn check_for_customer(
     proven_server: &str,
     sent: &Sent,
 ) -> Vec<StepResult> {
+    check_for_customer_with_compose(receipt, attested, subject, proven_server, sent, &[])
+}
+
+/// [`check_for_customer`] with the customer's allowed compose hashes (lowercase hex, no `0x`).
+pub fn check_for_customer_with_compose(
+    receipt: &Value,
+    attested: Option<&Attested>,
+    subject: &Value,
+    proven_server: &str,
+    sent: &Sent,
+    allowed_compose: &[String],
+) -> Vec<StepResult> {
     let release = (receipt.is_object()
         && subject.get("model_release_id") == receipt.get("model_release_id"))
     .then(|| {
@@ -846,7 +858,14 @@ pub fn check_for_customer(
         answer: sent.answer.clone(),
         request_blob: sent.request_blob_b64.clone(),
     };
-    let results = check(receipt, attested, release.as_ref(), None, &mine, &[]);
+    let results = check(
+        receipt,
+        attested,
+        release.as_ref(),
+        None,
+        &mine,
+        allowed_compose,
+    );
     let Some(r) = receipt.as_object().filter(|_| is_well_formed(receipt)) else {
         return results;
     };

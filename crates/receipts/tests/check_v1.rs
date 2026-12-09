@@ -345,6 +345,11 @@ fn from_public_reads_what_the_platform_proxy_reads() {
         "session_key": session(), "nonce": NONCE, "model_release_id": null, "verdict": "pass",
         "checked_at": ADMITTED, "revoked_at": null, "tee": {"tcb_status": "UpToDate"},
     });
-    assert_eq!(Attested::from_public(&body).unwrap(), attested());
+    // N12: the quote facts are read too (before, only the six basic fields were).
+    let want = Attested {
+        tcb_status: Some("UpToDate".into()),
+        ..attested()
+    };
+    assert_eq!(Attested::from_public(&body).unwrap(), want);
     assert!(Attested::from_public(&json!({"nonce": "x"})).is_err());
 }

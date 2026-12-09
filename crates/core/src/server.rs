@@ -395,12 +395,13 @@ async fn check_receipt(
         response_key: Some(sealed.response_public_bytes()),
         answer: Some(answer),
     };
-    let steps = trishool_receipts::check_for_customer(
+    let steps = trishool_receipts::check_for_customer_with_compose(
         receipt,
         attested.as_ref(),
         &proven.subject,
         &proven.server_id,
         Some(&sent),
+        &engine.allowed_compose(),
     );
     let steps = with_trust_check(steps, proven.trust, receipt);
     let failed = steps

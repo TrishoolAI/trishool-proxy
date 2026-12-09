@@ -682,3 +682,122 @@ fn tool_calls_hash_as_python_joins_them() {
         None
     );
 }
+
+// N12: the proxy's own receipt check reads the quote, compose and GPU facts from the public
+// attestation record and compares compose with the customer's own allowed list.
+
+fn public_record(extra: Value) -> Value {
+    let mut body = json!({
+        "attestation_id": "att-1", "session_key": attested().session_key, "nonce": attested().nonce,
+        "model_release_id": attested().model_release_id, "verdict": "pass",
+        "checked_at": attested().checked_at, "revoked_at": null,
+        "verifier": "dstack-verifier 0.6.6 + NVIDIA NRAS v3",
+        "tee": {"variant": "google-tdx", "tcb_status": "UpToDate", "debug": false, "advisory_ids": []},
+        "app": {"compose_hash": "F7".repeat(32)},
+        "gpu": {"model": "H100", "count": 8, "nras_passed": true, "proof": "nras", "reports": []},
+    });
+    if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            b.insert(k.clone(), v.clone());
+        }
+    }
+    body
+}
+
+#[test]
+fn n12_from_public_reads_quote_compose_and_gpu_facts() {
+    let a = Attested::from_public(&public_record(json!({}))).unwrap();
+    assert_eq!(a.tcb_status.as_deref(), Some("UpToDate"));
+    assert_eq!(a.debug_td, Some(false));
+    assert_eq!(a.compose_hash.as_deref(), Some("F7".repeat(32).as_str()));
+    assert_eq!(a.nras_passed, Some(true));
+    assert_eq!(a.gpu_model.as_deref(), Some("H100"));
+    assert_eq!(a.gpu_count, Some(8));
+    assert_eq!(a.gpu_proof.as_deref(), Some("nras"));
+    assert_eq!(a.attestation_id.as_deref(), Some("att-1"));
+    assert!(a.verifier.is_some());
+}
+
+#[test]
+fn n12_a_fact_of_the_wrong_type_is_an_error_never_a_pass() {
+    for extra in [
+        json!({"tee": {"debug": "no"}}),
+        json!({"tee": "x"}),
+        json!({"gpu": {"nras_passed": "yes"}}),
+        json!({"gpu": {"count": -1}}),
+        json!({"app": {"compose_hash": 7}}),
+    ] {
+        assert!(
+            Attested::from_public(&public_record(extra.clone())).is_err(),
+            "{extra}"
+        );
+    }
+}
+
+#[test]
+fn n12_absent_facts_stay_unknown_for_an_old_record() {
+    let a = Attested::from_public(&public_record(
+        json!({"tee": null, "app": null, "gpu": null}),
+    ))
+    .unwrap();
+    assert_eq!(
+        (a.tcb_status, a.debug_td, a.compose_hash),
+        (None, None, None)
+    );
+    assert_eq!((a.nras_passed, a.gpu_count), (None, None));
+}
+
+fn customer(record: Value, allowed: &[String]) -> Vec<StepResult> {
+    let a = Attested::from_public(&record).unwrap();
+    trishool_receipts::check_for_customer_with_compose(
+        &sealed_for_proxy(),
+        Some(&a),
+        &card(),
+        "s-1",
+        Some(&sent()),
+        allowed,
+    )
+}
+
+#[test]
+fn n12_the_proxy_check_now_passes_quote_compose_and_gpu() {
+    let results = customer(
+        public_record(json!({})),
+        &[format!("0x{}", "f7".repeat(32))],
+    );
+    assert!(is_verified(&results), "{results:?}");
+    for step in ["quote", "compose", "gpu"] {
+        assert_eq!(status(&results, step), "passed", "{step}: {results:?}");
+    }
+}
+
+#[test]
+fn n12_a_compose_off_the_customers_list_fails() {
+    let results = customer(public_record(json!({})), &["ab".repeat(32)]);
+    assert_eq!(status(&results, "compose"), "failed");
+    assert!(!is_verified(&results));
+}
+
+#[test]
+fn n12_a_debug_box_or_failed_gpu_fails() {
+    let allowed = ["f7".repeat(32)];
+    let debug = customer(
+        public_record(json!({"tee": {"tcb_status": "UpToDate", "debug": true}})),
+        &allowed,
+    );
+    assert_eq!(status(&debug, "quote"), "failed");
+    let gpu = customer(
+        public_record(
+            json!({"gpu": {"model": "H100", "count": 8, "nras_passed": false, "proof": "nras"}}),
+        ),
+        &allowed,
+    );
+    assert_eq!(status(&gpu, "gpu"), "failed");
+}
+
+#[test]
+fn n12_no_allowed_list_still_skips_compose_and_says_why() {
+    let results = customer(public_record(json!({})), &[]);
+    assert_eq!(status(&results, "compose"), "skipped");
+    assert_eq!(status(&results, "quote"), "passed");
+}
