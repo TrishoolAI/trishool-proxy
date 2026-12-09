@@ -64,6 +64,15 @@ struct Gw {
     opened: Mutex<Vec<Value>>,
     routes: AtomicUsize,
     attests: AtomicUsize,
+    /// Times each box was rebuilt: a rebuilt box has a new key under the same server id.
+    rebuilds: Mutex<std::collections::HashMap<String, u32>>,
+    /// Boxes that can't open anything (a box broken for good, not just rebuilt).
+    never_opens: Mutex<HashSet<String>>,
+    /// The next send answers 400 e2e_model_mismatch (a pool update moved the box).
+    moved_once: AtomicBool,
+    /// The next proved box is rebuilt right after its proof: the proof the proxy holds is stale.
+    /// (Answers here carry no receipt, so the proxy re-proves after each one anyway.)
+    rebuild_after_proof_once: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -76,10 +85,17 @@ impl Gw {
         if let Some((_, b)) = boxes.iter().find(|(i, _)| i == id) {
             return b.clone();
         }
-        let seed: [u8; 64] = Sha512::digest(id.as_bytes()).into();
+        let rebuilt = lock(&self.rebuilds).get(id).copied().unwrap_or(0);
+        let seed: [u8; 64] = Sha512::digest(format!("{id}/{rebuilt}").as_bytes()).into();
         let b = Arc::new(TestBox::from_seed(seed));
         boxes.push((id.to_owned(), b.clone()));
         b
+    }
+
+    /// The box VM is recreated (or moved to another model): same server id, a new key.
+    fn rebuild(&self, id: &str) {
+        *lock(&self.rebuilds).entry(id.to_owned()).or_default() += 1;
+        lock(&self.boxes).retain(|(i, _)| i != id);
     }
 
     fn token(&self) -> String {
@@ -126,6 +142,9 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
     let nonce = asked["nonce"].as_str().unwrap();
     let not_after = trishool_proxy_core::usage::now_ms() / 1000 + 3600;
     let card = json!({"e2e_key": gw.test_box(&id).e2e_key(), "not_after": not_after, "subject": {"model_release_id": "rel-1"}}).to_string();
+    if gw.rebuild_after_proof_once.swap(false, Ordering::SeqCst) {
+        gw.rebuild(&id);
+    }
     let digest = format!("sha256:{}", hex::encode(Sha256::digest(card.as_bytes())));
     // The "quote" carries what the fake checker needs to answer like dstack-verifier would.
     let quote = json!({"nonce": nonce, "kd": digest, "bad": lock(&gw.bad).contains(&id)});
@@ -164,9 +183,15 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
         r.headers_mut().insert("X-Trishool-Route-Token", gw.token().parse().unwrap());
         return r;
     }
+    if gw.moved_once.swap(false, Ordering::SeqCst) {
+        return gw_error(400, "e2e_model_mismatch");
+    }
     let sent: Value = serde_json::from_slice(&body).unwrap();
     let blob = STANDARD.decode(sent["blob"].as_str().unwrap()).unwrap();
-    let plaintext = gw.test_box(&id).open_request(&blob).unwrap();
+    // The box can't open a blob sealed to its old key: the gateway's 400, before any answer.
+    let Some(plaintext) = gw.test_box(&id).open_request(&blob).ok().filter(|_| !lock(&gw.never_opens).contains(&id)) else {
+        return gw_error(400, "e2e_open_failed");
+    };
     let opened: Value = serde_json::from_slice(&plaintext).unwrap();
     let stream = opened["stream"] == json!(true);
     lock(&gw.opened).push(opened);
@@ -410,6 +435,57 @@ async fn a_refused_route_token_is_retried_once_on_a_fresh_route() {
     let sends = lock(&gw.sends).clone();
     assert_eq!(sends.len(), 2);
     assert_ne!(sends[0].1, sends[1].1);
+}
+
+// N17 (8 Dec): a box rebuilt, or moved to another model by a pool update, keeps its server id
+// but not its key; the proxy's kept proof is stale. The box refuses before the engine sees the
+// body (not billed), so the proxy proves it again and resends once, unseen by the caller.
+#[tokio::test]
+async fn a_rebuilt_box_is_proven_again_and_the_first_request_still_served() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    assert_eq!(p.chat(false).await.status(), 200);
+    let attests = gw.attests.load(Ordering::SeqCst);
+    let sends = lock(&gw.sends).len();
+    gw.rebuild_after_proof_once.store(true, Ordering::SeqCst);
+
+    let r = p.chat(false).await;
+
+    assert_eq!(r.status(), 200);
+    assert_eq!(gw.attests.load(Ordering::SeqCst), attests + 2, "the stale proof, then one new one");
+    let sends = lock(&gw.sends)[sends..].to_vec();
+    assert_eq!(sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["box-a1", "box-a1"]);
+}
+
+#[tokio::test]
+async fn a_box_moved_to_another_model_is_proven_again_and_the_request_still_served() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    assert_eq!(p.chat(false).await.status(), 200);
+    let attests = gw.attests.load(Ordering::SeqCst);
+    let sends = lock(&gw.sends).len();
+    gw.moved_once.store(true, Ordering::SeqCst);
+
+    let r = p.chat(false).await;
+
+    assert_eq!(r.status(), 200);
+    assert_eq!(gw.attests.load(Ordering::SeqCst), attests + 2, "its moved proof dropped, proven again");
+    assert_eq!(lock(&gw.sends).len() - sends, 2);
+}
+
+#[tokio::test]
+async fn a_box_still_refusing_after_its_new_proof_is_returned_as_is_without_a_loop() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    assert_eq!(p.chat(false).await.status(), 200);
+    let sends = lock(&gw.sends).len();
+    lock(&gw.never_opens).insert("box-a1".into());
+
+    let r = p.chat(false).await;
+
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "e2e_open_failed");
+    assert_eq!(lock(&gw.sends).len() - sends, 2, "one resend, never a second");
 }
 
 #[tokio::test]
