@@ -801,3 +801,102 @@ fn n12_no_allowed_list_still_skips_compose_and_says_why() {
     assert_eq!(status(&results, "compose"), "skipped");
     assert_eq!(status(&results, "quote"), "passed");
 }
+
+// N36: an operator-attested (non-TEE) box. Its proof has no quote, compose or GPU signature, so
+// those rows are skipped and say who vouches, as the platform's check does; everything else is
+// still checked. A receipt whose trust differs from how the box was proved fails at `quote`.
+
+fn operator_box() -> Attested {
+    Attested {
+        verifier: Some(v2::OPERATOR_ATTESTED.into()),
+        gpu_model: Some("H100".into()),
+        gpu_count: Some(1),
+        ..attested()
+    }
+}
+
+fn sealed_served(served: Value) -> Value {
+    let mut receipt = honest_with(true, json!({ "served": served }));
+    receipt["req_sha256"] = json!(sha(PLAINTEXT));
+    receipt["e2ee"]["response_key_sha256"] = json!(sha(&[b'k'; 1184]));
+    sign(receipt.as_object().unwrap().clone(), &key())
+}
+
+fn operator_served() -> Value {
+    json!({"zdr": true, "tee": "none", "trust": "operator_attested", "sealed": true})
+}
+
+#[test]
+fn an_operator_attested_receipt_verifies_and_skips_only_the_tee_rows() {
+    let results = trishool_receipts::check_for_customer(
+        &sealed_served(operator_served()),
+        Some(&operator_box()),
+        &card(),
+        "s-1",
+        Some(&sent()),
+    );
+
+    assert!(is_verified(&results), "{results:?}");
+    for step in ["quote", "compose", "gpu"] {
+        assert_eq!(status(&results, step), "skipped", "{step}");
+        assert!(
+            detail(&results, step).contains("operator-attested"),
+            "{step}"
+        );
+    }
+    for step in ["signature", "attestation", "release", "hashes", "e2ee"] {
+        assert_eq!(status(&results, step), "passed", "{step}");
+    }
+    assert_ne!(status(&results, "toploc"), "failed");
+}
+
+#[test]
+fn a_forged_operator_attested_claim_on_a_tee_box_fails_at_quote() {
+    let results = trishool_receipts::check_for_customer(
+        &sealed_served(operator_served()),
+        Some(&proven()),
+        &card(),
+        "s-1",
+        Some(&sent()),
+    );
+
+    assert_eq!(status(&results, "quote"), "failed");
+    assert!(!is_verified(&results));
+}
+
+#[test]
+fn an_operator_box_whose_receipt_claims_tee_fails_at_quote() {
+    let claims = [
+        json!({"zdr": true, "tee": "tdx+h100-cc", "trust": "hardware", "sealed": true}),
+        json!({"zdr": true, "tee": "tdx+h100-cc", "trust": "operator_attested", "sealed": true}),
+        json!({"zdr": true, "tee": "none", "trust": "hardware", "sealed": true}),
+    ];
+    for served in claims {
+        let results = trishool_receipts::check_for_customer(
+            &sealed_served(served.clone()),
+            Some(&operator_box()),
+            &card(),
+            "s-1",
+            Some(&sent()),
+        );
+
+        assert_eq!(status(&results, "quote"), "failed", "{served}");
+    }
+}
+
+#[test]
+fn an_operator_box_that_somehow_has_gpu_evidence_is_still_checked() {
+    let failing = Attested {
+        nras_passed: Some(false),
+        ..operator_box()
+    };
+    let results = trishool_receipts::check_for_customer(
+        &sealed_served(operator_served()),
+        Some(&failing),
+        &card(),
+        "s-1",
+        Some(&sent()),
+    );
+
+    assert_eq!(status(&results, "gpu"), "failed");
+}
