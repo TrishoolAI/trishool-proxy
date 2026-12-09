@@ -738,6 +738,11 @@ impl Engine {
         })
     }
 
+    /// The compose hashes this proxy's approved release allows, for the receipt's compose step.
+    pub fn allowed_compose(&self) -> Vec<String> {
+        self.cfg.release.compose_hashes.clone()
+    }
+
     /// The box's kept proof from the public route, for the receipt check.
     pub async fn attested(&self, attestation_id: &str) -> Option<trishool_receipts::Attested> {
         if !attestation_id

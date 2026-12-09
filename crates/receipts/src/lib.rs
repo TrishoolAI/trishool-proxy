@@ -72,7 +72,7 @@ pub struct Attested {
     pub checked_at: String,
     pub revoked_at: Option<String>,
     // What the checkers vouched for (v2's quote, compose and GPU steps). None = unknown, and the
-    // step is skipped. The platform's own E2E proxy leaves these None.
+    // step is skipped. Read from the public record's `tee`, `app` and `gpu` blocks (N12).
     #[serde(default)]
     pub tcb_status: Option<String>,
     #[serde(default)]
@@ -98,9 +98,12 @@ pub struct Attested {
 }
 
 impl Attested {
-    /// The fields the platform's E2E proxy reads from the public `GET /v1/attestations/{id}` body:
-    /// session_key, nonce, model_release_id, verdict, checked_at, revoked_at. Everything else is
-    /// left unknown, exactly as the platform's proxy does. Err names the missing or wrong field.
+    /// Reads the public `GET /v1/attestations/{id}` body: session_key, nonce, model_release_id,
+    /// verdict, checked_at, revoked_at, plus what the checkers vouched for (N12): `verifier`,
+    /// `tee.tcb_status`, `tee.debug`, `app.compose_hash` and `gpu.{nras_passed, model, count,
+    /// proof}`, so the quote, compose and GPU steps are really checked instead of skipped. A fact
+    /// that is absent or null stays unknown (that step is skipped and says why). Err names the
+    /// missing or wrong field; a fact of the wrong type is an error, never a pass.
     pub fn from_public(body: &Value) -> Result<Attested, String> {
         let text = |name: &str| -> Result<String, String> {
             body.get(name)
@@ -116,6 +119,41 @@ impl Attested {
                 _ => Err(format!("{name} is missing or not text")),
             }
         };
+        // A nested fact: absent or null = unknown; otherwise it must have the right type.
+        let nested = |block: &str, name: &str| -> Result<Option<&Value>, String> {
+            match body.get(block) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Object(map)) => Ok(map.get(name).filter(|v| !v.is_null())),
+                Some(_) => Err(format!("{block} is not an object")),
+            }
+        };
+        let nested_text = |block: &str, name: &str| -> Result<Option<String>, String> {
+            match nested(block, name)? {
+                None => Ok(None),
+                Some(Value::String(s)) if s.is_empty() => Ok(None),
+                Some(Value::String(s)) => Ok(Some(s.clone())),
+                Some(_) => Err(format!("{block}.{name} is not text")),
+            }
+        };
+        let nested_bool = |block: &str, name: &str| -> Result<Option<bool>, String> {
+            match nested(block, name)? {
+                None => Ok(None),
+                Some(Value::Bool(b)) => Ok(Some(*b)),
+                Some(_) => Err(format!("{block}.{name} is not true or false")),
+            }
+        };
+        let gpu_count = match nested("gpu", "count")? {
+            None => None,
+            Some(v) => Some(
+                v.as_i64()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| "gpu.count is not a whole number".to_string())?,
+            ),
+        };
+        let verifier = match body.get("verifier") {
+            None => None,
+            Some(_) => maybe("verifier")?,
+        };
         Ok(Attested {
             session_key: text("session_key")?,
             nonce: text("nonce")?,
@@ -123,6 +161,18 @@ impl Attested {
             verdict: text("verdict")?,
             checked_at: text("checked_at")?,
             revoked_at: maybe("revoked_at")?,
+            tcb_status: nested_text("tee", "tcb_status")?,
+            debug_td: nested_bool("tee", "debug")?,
+            compose_hash: nested_text("app", "compose_hash")?,
+            nras_passed: nested_bool("gpu", "nras_passed")?,
+            gpu_model: nested_text("gpu", "model")?,
+            gpu_count,
+            verifier,
+            gpu_proof: nested_text("gpu", "proof")?,
+            attestation_id: match body.get("attestation_id") {
+                None => None,
+                Some(_) => maybe("attestation_id")?,
+            },
             ..Attested::default()
         })
     }
@@ -158,14 +208,37 @@ pub fn check_for_customer(
     server_id: &str,
     sent: Option<&Sent>,
 ) -> Vec<StepResult> {
+    check_for_customer_with_compose(receipt, attested, subject, server_id, sent, &[])
+}
+
+/// [`check_for_customer`] with the customer's own allowed compose hashes (the proxy's approved
+/// release), so v2's compose step compares against them instead of being skipped (N12).
+/// Hex is compared without case or `0x`. v1 receipts have no compose step and ignore it.
+pub fn check_for_customer_with_compose(
+    receipt: &Value,
+    attested: Option<&Attested>,
+    subject: &Value,
+    server_id: &str,
+    sent: Option<&Sent>,
+    allowed_compose: &[String],
+) -> Vec<StepResult> {
     if is_v2(receipt) {
         let empty = Sent::default();
-        v2::check_for_customer(
+        let allowed: Vec<String> = allowed_compose
+            .iter()
+            .map(|h| {
+                let h = h.trim().to_lowercase();
+                h.strip_prefix("0x").map(str::to_owned).unwrap_or(h)
+            })
+            .filter(|h| !h.is_empty())
+            .collect();
+        v2::check_for_customer_with_compose(
             receipt,
             attested,
             subject,
             server_id,
             sent.unwrap_or(&empty),
+            &allowed,
         )
     } else {
         v1::check_for_customer(receipt, attested, subject, server_id)
