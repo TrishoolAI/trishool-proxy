@@ -24,7 +24,7 @@ use trishool_attest::{ApprovedRelease, CpuVerifier, GpuVerifier, Trust};
 
 use crate::hint;
 use crate::seal::{self, SealedRequest};
-use crate::types::BoxProof;
+use crate::types::{BoxProof, BoxTrust};
 use crate::usage::now_ms;
 
 pub const CARD_MARGIN_MS: u64 = 60_000;
@@ -152,12 +152,15 @@ pub fn trust_label(trust: Trust) -> &'static str {
     }
 }
 
-/// A refusal that is this proxy's own policy, not the box's fault (TEE only is on, or no operator
-/// key is pinned): the box is passed over for the next one on the list, never sealed to.
+/// A refusal that is this proxy's own policy, not the box's fault (box trust rules the box's kind
+/// out or is unknown, or no operator key is pinned): the box is passed over for the next one on the list, never sealed to.
 pub fn passed_over(code: &str) -> bool {
     matches!(
         code,
-        "box_proof_refused:tee_only" | "box_proof_refused:operator_key_unset"
+        "box_proof_refused:tee_only"
+            | "box_proof_refused:non_tee_only"
+            | "box_proof_refused:box_trust_unknown"
+            | "box_proof_refused:operator_key_unset"
     )
 }
 
@@ -189,8 +192,10 @@ pub struct EngineConfig {
     /// The platform's operator key, pinned in settings. None: operator-attested boxes are refused
     /// (`operator_key_unset`); it is never learned from the network.
     pub operator_key: Option<String>,
-    /// TEE only: refuse operator-attested boxes before anything is sealed to them (`tee_only`).
-    pub tee_only: bool,
+    /// Box trust, checked before anything is sealed: `TeeOnly` refuses operator-attested boxes
+    /// (`tee_only`), `NonTeeOnly` refuses TEE boxes (`non_tee_only`), `Unknown` refuses every box
+    /// before it is even asked for a proof (`box_trust_unknown`).
+    pub box_trust: BoxTrust,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -427,6 +432,10 @@ impl Engine {
     }
 
     async fn prove(&self, model: &str, server_id: &str) -> Result<ProvenBox, ProxyError> {
+        if self.cfg.box_trust == BoxTrust::Unknown {
+            // Fail closed: an unreadable box trust setting never reads as "all".
+            return Err(ProxyError::new(502, "box_proof_refused:box_trust_unknown"));
+        }
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|_| ProxyError::new(500, "no_randomness"))?;
         let nonce = hex::encode(raw);
@@ -461,7 +470,7 @@ impl Engine {
         let refused = |code: &str| ProxyError::new(502, format!("box_proof_refused:{code}"));
         let verdict = if trishool_attest::is_operator_attested(&result) {
             // No TEE: never the hardware path. TEE only stops here, before any card is fetched.
-            if self.cfg.tee_only {
+            if self.cfg.box_trust == BoxTrust::TeeOnly {
                 return Err(refused("tee_only"));
             }
             if self.cfg.operator_key.is_none() {
@@ -482,6 +491,10 @@ impl Engine {
             )
             .map_err(|r| refused(&r.code))?
         } else {
+            // A TEE box. Non-TEE only stops here, before its proof is checked or anything sealed.
+            if self.cfg.box_trust == BoxTrust::NonTeeOnly {
+                return Err(refused("non_tee_only"));
+            }
             trishool_attest::check(
                 &result,
                 &nonce,

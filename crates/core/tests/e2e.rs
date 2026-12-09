@@ -948,7 +948,7 @@ async fn tee_only_refuses_a_operator_attested_box_before_anything_is_sealed() {
     operator_box(&gw);
     let p = proxy(&url, |s| {
         pinned(s);
-        s.tee_only = true;
+        s.box_trust = "tee_only".into();
     })
     .await;
     let snap = p.svc.start().await;
@@ -970,7 +970,7 @@ async fn tee_only_still_accepts_a_tee_box() {
     let (_gw, url) = gateway().await;
     let p = protected(&url, |s| {
         pinned(s);
-        s.tee_only = true;
+        s.box_trust = "tee_only".into();
     })
     .await;
     let v = p.svc.verification().unwrap();
@@ -1032,7 +1032,7 @@ async fn tee_only_passes_over_an_operator_box_on_the_route_list_to_a_tee_box() {
     *lock(&gw.offer) = vec!["opr-c3".into(), "box-a1".into()];
     let p = protected(&url, |s| {
         pinned(s);
-        s.tee_only = true;
+        s.box_trust = "tee_only".into();
     })
     .await;
     let v = p.svc.verification().unwrap();
@@ -1052,7 +1052,7 @@ async fn tee_only_passes_over_an_operator_box_on_the_gateways_409_list() {
     *lock(&gw.offer) = vec!["box-a1".into(), "opr-c3".into(), "box-b2".into()];
     let p = protected(&url, |s| {
         pinned(s);
-        s.tee_only = true;
+        s.box_trust = "tee_only".into();
     })
     .await;
     lock(&gw.full).insert("box-a1".into());
@@ -1069,7 +1069,7 @@ async fn tee_only_with_only_operator_boxes_offered_refuses_with_tee_only() {
     operator_box(&gw);
     let p = proxy(&url, |s| {
         pinned(s);
-        s.tee_only = true;
+        s.box_trust = "tee_only".into();
     })
     .await;
     assert_eq!(p.svc.start().await.protection, Protection::Failed);
@@ -1079,6 +1079,200 @@ async fn tee_only_with_only_operator_boxes_offered_refuses_with_tee_only() {
         "{}",
         v.checks[0].detail
     );
+    assert!(lock(&gw.sends).is_empty());
+}
+
+// ---------------------------------------------------------------- box trust
+
+/// A route list with one TEE box and one operator-attested box, in that order.
+fn mixed_offer(gw: &Gw, first: &str) {
+    lock(&gw.operator_boxes).insert("opr-c3".into());
+    *lock(&gw.offer) = if first == "tee" {
+        vec!["box-a1".into(), "opr-c3".into()]
+    } else {
+        vec!["opr-c3".into(), "box-a1".into()]
+    };
+}
+
+#[tokio::test]
+async fn all_accepts_a_tee_box() {
+    let (_gw, url) = gateway().await;
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "all".into();
+    })
+    .await;
+    assert!(p.svc.verification().unwrap().tee);
+    assert_eq!(p.chat(false).await.status(), 200);
+}
+
+#[tokio::test]
+async fn all_accepts_an_operator_attested_box() {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "all".into();
+    })
+    .await;
+    assert!(!p.svc.verification().unwrap().tee);
+    assert_eq!(p.chat(false).await.status(), 200);
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "opr-c3"));
+}
+
+#[tokio::test]
+async fn non_tee_only_refuses_a_tee_box_before_anything_is_sealed() {
+    let (gw, url) = gateway().await;
+    let p = proxy(&url, |s| {
+        pinned(s);
+        s.box_trust = "non_tee_only".into();
+    })
+    .await;
+    let snap = p.svc.start().await;
+    assert_eq!(snap.protection, Protection::Failed);
+    let problem = snap.problem.unwrap();
+    assert!(problem.plain.contains("non-TEE only"), "{}", problem.plain);
+    let v = p.svc.verification().unwrap();
+    assert_eq!(v.checks[0].ok, Some(false));
+    assert!(
+        v.checks[0].detail.contains("non-TEE only"),
+        "{}",
+        v.checks[0].detail
+    );
+    assert!(lock(&gw.sends).is_empty());
+    assert!(p.svc.snapshot().boxes.is_empty());
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 503);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn non_tee_only_accepts_an_operator_attested_box() {
+    let (gw, url) = gateway().await;
+    operator_box(&gw);
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "non_tee_only".into();
+    })
+    .await;
+    let v = p.svc.verification().unwrap();
+    assert!(!v.tee);
+    assert_eq!(v.trust, "operator-attested (proved by operator)");
+    assert_eq!(p.chat(false).await.status(), 200);
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "opr-c3"));
+}
+
+#[tokio::test]
+async fn non_tee_only_passes_over_a_tee_box_on_the_route_list_to_an_operator_box() {
+    let (gw, url) = gateway().await;
+    mixed_offer(&gw, "tee");
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "non_tee_only".into();
+    })
+    .await;
+    assert!(!p.svc.verification().unwrap().tee);
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    // Nothing was ever sealed to the TEE box.
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "opr-c3"));
+    assert!(p.svc.snapshot().boxes.iter().all(|b| !b.tee));
+}
+
+#[tokio::test]
+async fn non_tee_only_passes_over_a_tee_box_on_the_gateways_409_list() {
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("opr-c3".into());
+    lock(&gw.operator_boxes).insert("opr-d4".into());
+    *lock(&gw.offer) = vec!["opr-c3".into(), "box-a1".into(), "opr-d4".into()];
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "non_tee_only".into();
+    })
+    .await;
+    lock(&gw.full).insert("opr-c3".into());
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    let sends: Vec<String> = lock(&gw.sends).iter().map(|(b, _)| b.clone()).collect();
+    assert_eq!(sends, vec!["opr-c3".to_string(), "opr-d4".to_string()]);
+}
+
+#[tokio::test]
+async fn tee_only_and_non_tee_only_pick_opposite_boxes_from_the_same_list() {
+    for (mode, want_tee) in [("tee_only", true), ("non_tee_only", false)] {
+        for first in ["tee", "operator"] {
+            let (gw, url) = gateway().await;
+            mixed_offer(&gw, first);
+            let p = protected(&url, |s| {
+                pinned(s);
+                s.box_trust = mode.into();
+            })
+            .await;
+            assert_eq!(
+                p.svc.verification().unwrap().tee,
+                want_tee,
+                "{mode} {first}"
+            );
+            assert_eq!(p.chat(false).await.status(), 200, "{mode} {first}");
+            let want = if want_tee { "box-a1" } else { "opr-c3" };
+            assert!(
+                lock(&gw.sends).iter().all(|(b, _)| b == want),
+                "{mode} {first}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_box_trust_refuses_every_box_and_says_so() {
+    for kind in ["tee", "operator"] {
+        for value in ["bogus", "TEE_ONLY", "unknown"] {
+            let (gw, url) = gateway().await;
+            if kind == "operator" {
+                operator_box(&gw);
+            }
+            let p = proxy(&url, |s| {
+                pinned(s);
+                s.box_trust = value.into();
+            })
+            .await;
+            let snap = p.svc.start().await;
+            assert_eq!(snap.protection, Protection::Failed, "{kind} {value}");
+            let problem = snap.problem.unwrap();
+            assert_eq!(problem.code, "box_trust_unknown", "{kind} {value}");
+            assert!(
+                problem.plain.contains("TRISHOOL_BOX_TRUST"),
+                "{}",
+                problem.plain
+            );
+            assert!(
+                problem.action.contains("non_tee_only"),
+                "{}",
+                problem.action
+            );
+            let v = p.svc.verification().unwrap();
+            assert_eq!(v.checks[0].ok, Some(false));
+            // Refused before the box was even asked for a proof: nothing sealed, nothing sent.
+            assert_eq!(gw.attests.load(Ordering::SeqCst), 0, "{kind} {value}");
+            assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
+            assert!(lock(&gw.sends).is_empty());
+            let r = p.chat(false).await;
+            assert_eq!(r.status(), 503);
+            assert!(lock(&gw.sends).is_empty());
+            assert!(!lock(&gw.carried).iter().any(|c| c.contains(PROMPT)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn changing_box_trust_reproves_with_the_new_rule() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, pinned).await;
+    assert!(p.svc.verification().unwrap().tee);
+    let mut next = p.svc.inner().settings();
+    next.box_trust = "non_tee_only".into();
+    let snap = p.svc.save_settings(next).await.unwrap();
+    assert_eq!(snap.protection, Protection::Failed);
     assert!(lock(&gw.sends).is_empty());
 }
 

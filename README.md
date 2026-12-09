@@ -83,7 +83,8 @@ docker exec trishool-proxy trishool-proxy token show --reveal
 | `TRISHOOL_ADMISSION_*` | The approved release: `OS_IMAGE_HASH`, `COMPOSE_HASHES`, `APP_ID`, `KEY_PROVIDER_ID`, `TCB_STATUSES`, `TEE_VARIANTS` |
 | `TRISHOOL_OPERATOR_KEY` | Trishool's operator key (from `GET /v1/public/operator-key`), pinned. Needed for operator-attested boxes; unset = they are refused |
 | `TRISHOOL_PLATFORM_URL` | Where operator cards are served (default: the gateway URL) |
-| `TRISHOOL_TEE_ONLY=1` | Refuse operator-attested (non-TEE) boxes. Off by default and not shown in the app; Trishool staff set TEE only per account or key so the gateway doesn't offer them |
+| `TRISHOOL_BOX_TRUST` | Which kinds of box to seal to: `all` (default), `tee_only` or `non_tee_only`. Anything else refuses every box (`box_trust_unknown`). Not shown in the app; Trishool staff set box trust per account or key so the gateway doesn't offer the other kind |
+| `TRISHOOL_TEE_ONLY=1` | Older alias for `TRISHOOL_BOX_TRUST=tee_only` (off only for a clear no: `0`, `false`, `no`, `off`). If both are set and disagree, every box is refused |
 | `TRISHOOL_LOG` | Log filter, e.g. `info` |
 
 ## Operator-attested boxes (no TEE)
@@ -95,7 +96,20 @@ the operator key **pinned in settings** (`operator_key`, never learned online), 
 this box and its box key, and the box's signature covers this app's nonce and the sealing-key
 card. Such boxes are shown as `tee: false`, "operator-attested (proved by operator)"; the hardware and
 firmware checks read "not applicable", never passed. The box's operator could read prompts sent to
-it; Trishool's gateway still can't. With `tee_only` on, the proxy refuses them before sealing.
+it; Trishool's gateway still can't.
+
+## Box trust
+
+| `TRISHOOL_BOX_TRUST` | Seals to | Refused before sealing (`box_proof_refused:…`) |
+|---|---|---|
+| `all` (default) | TEE and operator-attested boxes | — |
+| `tee_only` | TEE boxes only | operator-attested boxes (`tee_only`) |
+| `non_tee_only` | operator-attested boxes only | TEE boxes (`non_tee_only`) |
+| anything else, or disagreeing with `TRISHOOL_TEE_ONLY` | nothing | every box (`box_trust_unknown`), before it is even asked for a proof; the app says so |
+
+A refused box is passed over for the next one the gateway offers; nothing is ever sealed to it.
+`TRISHOOL_TEE_ONLY=1` still works as `tee_only`; set alone to a clear no it turns `tee_only` off.
+A settings file from before box trust with `tee_only = true` reads as `tee_only`.
 
 ## What is never kept, logged or shown
 

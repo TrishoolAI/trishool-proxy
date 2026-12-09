@@ -99,6 +99,9 @@ export interface ApprovedRelease {
   tcb_statuses: string[];
 }
 
+/** "all" (default) | "tee_only" | "non_tee_only"; any other string is unknown and fails closed. */
+export type BoxTrust = "all" | "tee_only" | "non_tee_only" | (string & {});
+
 export interface Settings {
   gateway_url: string;
   port: number;
@@ -117,8 +120,12 @@ export interface Settings {
   operator_key: string;
   /** Where operator cards are served; empty = the gateway URL. */
   platform_url: string;
-  /** Refuse operator-attested (non-TEE) boxes. Hidden: off by default, not shown in the app UI. */
-  tee_only: boolean;
+  /**
+   * Which kinds of box this proxy seals to. Hidden: not shown in the app UI; set with
+   * TRISHOOL_BOX_TRUST (or the older TRISHOOL_TEE_ONLY). Anything other than the three names
+   * (the backend writes "box_trust_unknown") refuses every box; never read it as "all".
+   */
+  box_trust: BoxTrust;
   appearance: "system" | "light" | "dark" | string;
   notifications: boolean;
 }
