@@ -27,6 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::anthropic;
 use crate::engine::{self, Engine, ProvenBox, ProxyError};
@@ -211,6 +212,55 @@ pub enum Piece {
     Usage(Value),
     /// The stream ended with this code (already logged).
     Failed(String),
+    /// The proxy's own receipt check, after the last answer byte (or after `Failed`, as "none"
+    /// with the code as the failed step). Sent as one SSE comment line on the OpenAI route.
+    Check {
+        status: String,
+        failed_step: Option<String>,
+        steps: Value,
+    },
+}
+
+/// The gateway's receipt id header, passed through to the client on every answer.
+pub const RECEIPT_ID_HEADER: &str = "x-receipt-id";
+
+/// The comment line that ends a stream: `: trishool-receipt-check {json}\n\n`.
+pub const RECEIPT_CHECK_PREFIX: &str = ": trishool-receipt-check ";
+
+/// The gateway's `x-receipt-id`, read before the answer body is consumed.
+fn receipt_id_of(sent: &engine::Sent) -> Option<String> {
+    sent.response
+        .headers()
+        .get(RECEIPT_ID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn with_receipt_id(mut r: Response, receipt_id: Option<&str>) -> Response {
+    if let Some(v) = receipt_id.and_then(|id| header::HeaderValue::from_str(id).ok()) {
+        r.headers_mut().insert(RECEIPT_ID_HEADER, v);
+    }
+    r
+}
+
+/// The receipt-check comment: what this proxy found, and the SHA-256 (hex) of every SSE byte it
+/// sent before this line (through `data: [DONE]\n\n`, or through the error event).
+pub fn receipt_check_line(
+    receipt_id: Option<&str>,
+    status: &str,
+    failed_step: Option<&str>,
+    steps: &Value,
+    stream_sha256: &str,
+) -> Bytes {
+    let check = json!({
+        "receipt_id": receipt_id,
+        "verified": status == "verified",
+        "status": status,
+        "failed_step": failed_step,
+        "stream_sha256": stream_sha256,
+        "steps": steps,
+    });
+    Bytes::from(format!("{RECEIPT_CHECK_PREFIX}{check}\n\n"))
 }
 
 struct Started {
@@ -612,29 +662,62 @@ fn stream_pieces(
         }
         if let Some(code) = failure {
             started.record(&state, Some(&proven), None, Some(&code), ("none", None));
-            yield Piece::Failed(code);
+            yield Piece::Failed(code.clone());
+            yield Piece::Check { status: "none".into(), failed_step: Some(code), steps: json!([]) };
             return;
         }
         let usage = opener.usage.clone();
-        if let Some(u) = &usage { yield Piece::Usage(u.clone()); }
+        // The check runs as its own task, started before [DONE]: a client that hangs up at
+        // [DONE] (OpenAI SDKs stop reading there) still gets its receipt checked and recorded.
         let answer = json!({"choices": [{"message": {"content": text}}]});
-        let (proven, (verdict, failed, steps)) = with_fresh_card(
-            proven,
-            |card| {
-                let (engine, sealed, receipt, answer) = (&engine, &sealed, receipt.as_ref(), answer.clone());
-                async move { check_receipt(engine, &card, sealed, receipt, answer).await }
-            },
-            |stale| prove_again(&engine, stale.model.clone(), stale.server_id.clone()),
-        )
-        .await;
-        if let Some(r) = &receipt { state.usage.keep_receipt(&started.id, r, &steps); }
-        if verdict != "verified" {
-            // Already delivered: alert, stop using this box, prove again next time.
-            engine.forget_box(&proven.server_id);
-            state.notice_receipt_failed(&proven, failed.as_deref());
-        }
-        started.record(&state, Some(&proven), usage.as_ref(), None, (&verdict, failed));
+        let check = tokio::spawn(check_and_record(state, engine, started, proven, sealed, receipt, usage.clone(), answer));
+        if let Some(u) = usage { yield Piece::Usage(u); }
+        yield match check.await {
+            Ok((status, failed_step, steps)) => Piece::Check { status, failed_step, steps },
+            Err(_) => Piece::Check { status: "none".into(), failed_step: Some("receipt_check_crashed".into()), steps: json!([]) },
+        };
     }
+}
+
+/// The end of a stream's receipt check: checked, kept, acted on and recorded.
+#[allow(clippy::too_many_arguments)]
+async fn check_and_record(
+    state: AppState,
+    engine: Arc<Engine>,
+    started: Started,
+    proven: ProvenBox,
+    sealed: SealedRequest,
+    receipt: Option<Value>,
+    usage: Option<Value>,
+    answer: Value,
+) -> (String, Option<String>, Value) {
+    // N46: a box that moved release is proven again and the receipt checked on the fresh card.
+    let (proven, (verdict, failed, steps)) = with_fresh_card(
+        proven,
+        |card| {
+            let (engine, sealed, receipt, answer) =
+                (&engine, &sealed, receipt.as_ref(), answer.clone());
+            async move { check_receipt(engine, &card, sealed, receipt, answer).await }
+        },
+        |stale| prove_again(&engine, stale.model.clone(), stale.server_id.clone()),
+    )
+    .await;
+    if let Some(r) = &receipt {
+        state.usage.keep_receipt(&started.id, r, &steps);
+    }
+    if verdict != "verified" {
+        // Already delivered: alert, stop using this box, prove again next time.
+        engine.forget_box(&proven.server_id);
+        state.notice_receipt_failed(&proven, failed.as_deref());
+    }
+    started.record(
+        &state,
+        Some(&proven),
+        usage.as_ref(),
+        None,
+        (&verdict, failed.clone()),
+    );
+    (verdict, failed, steps)
 }
 
 fn sse(value: &Value) -> Bytes {
@@ -679,8 +762,9 @@ async fn chat(
             return proxy_error(&e);
         }
     };
+    let receipt_id = receipt_id_of(&sent);
     if !stream {
-        return match whole(&state, &engine, &started, sent).await {
+        let r = match whole(&state, &engine, &started, sent).await {
             Ok((answer, verdict)) => {
                 let mut r = axum::Json(answer).into_response();
                 r.headers_mut().insert(
@@ -697,28 +781,46 @@ async fn chat(
             }
             Err(e) => proxy_error(&e),
         };
+        return with_receipt_id(r, receipt_id.as_deref());
     }
     let chunk_id = format!("chatcmpl-e2e-{}", &started.id[4..]);
     let created = now_ms() / 1000;
+    let receipt_id_after = receipt_id.clone();
     let pieces = stream_pieces(state.clone(), engine, started, sent);
-    let body = pieces.flat_map(move |piece| {
-        let chunk = |delta: Value, finish: Value| json!({"id": chunk_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
-        let out: Vec<Bytes> = match piece {
-            Piece::Text(t) => vec![sse(&chunk(json!({"content": t}), Value::Null))],
-            Piece::Usage(u) => vec![
-                sse(&chunk(json!({}), json!("stop"))),
-                sse(&json!({"id": chunk_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u})),
-                Bytes::from_static(b"data: [DONE]\n\n"),
-            ],
-            Piece::Failed(code) => vec![sse(&json!({"error": {"code": code, "message": plain(&code)}}))],
-        };
-        futures_util::stream::iter(out.into_iter().map(Ok::<_, std::convert::Infallible>))
-    });
-    Response::builder()
+    let body = async_stream::stream! {
+        // Every byte sent goes through the hash until the check line, which is not covered.
+        let mut sent_bytes = Sha256::new();
+        let mut pieces = Box::pin(pieces);
+        while let Some(piece) = pieces.next().await {
+            let chunk = |delta: Value, finish: Value| json!({"id": chunk_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+            let out: Vec<Bytes> = match piece {
+                Piece::Text(t) => vec![sse(&chunk(json!({"content": t}), Value::Null))],
+                Piece::Usage(u) => vec![
+                    sse(&chunk(json!({}), json!("stop"))),
+                    sse(&json!({"id": chunk_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u})),
+                    Bytes::from_static(b"data: [DONE]\n\n"),
+                ],
+                Piece::Failed(code) => vec![sse(&json!({"error": {"code": code, "message": plain(&code)}}))],
+                Piece::Check { status, failed_step, steps } => {
+                    let hash = hex::encode(sent_bytes.clone().finalize());
+                    yield Ok::<_, std::convert::Infallible>(receipt_check_line(
+                        receipt_id.as_deref(), &status, failed_step.as_deref(), &steps, &hash,
+                    ));
+                    continue;
+                }
+            };
+            for b in out {
+                sent_bytes.update(&b);
+                yield Ok(b);
+            }
+        }
+    };
+    let response = Response::builder()
         .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body))
-        .unwrap_or_else(|_| error(500, "internal"))
+        .unwrap_or_else(|_| error(500, "internal"));
+    with_receipt_id(response, receipt_id_after.as_deref())
 }
 
 async fn count_tokens(bytes: Bytes) -> Response {
@@ -769,9 +871,12 @@ async fn messages(
             return anthropic::error(e.status, "api_error", &plain(&e.code));
         }
     };
+    // Header only on this route: the Anthropic stream gets no receipt-check comment (it has no
+    // `data: [DONE]` to hash up to, and Anthropic clients have no use for it).
+    let receipt_id = receipt_id_of(&sent);
     if !upstream_stream {
         let msg_id = format!("msg_{}", &started.id[4..]);
-        return match whole(&state, &engine, &started, sent).await {
+        let r = match whole(&state, &engine, &started, sent).await {
             Ok((answer, _)) => {
                 let message = anthropic::from_chat(&answer, &model, &msg_id);
                 if wants_stream {
@@ -782,10 +887,14 @@ async fn messages(
             }
             Err(e) => anthropic::error(e.status, "api_error", &plain(&e.code)),
         };
+        return with_receipt_id(r, receipt_id.as_deref());
     }
     let msg_id = format!("msg_{}", &started.id[4..]);
     let pieces = stream_pieces(state.clone(), engine, started, sent);
-    anthropic::stream_response(pieces, model, msg_id)
+    with_receipt_id(
+        anthropic::stream_response(pieces, model, msg_id),
+        receipt_id.as_deref(),
+    )
 }
 
 /// Binds the Local API. Loopback only unless network access is allowed.
