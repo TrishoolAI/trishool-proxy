@@ -282,7 +282,38 @@ fn s<'a>(r: &'a Map<String, Value>, name: &str) -> &'a str {
     r.get(name).and_then(Value::as_str).unwrap_or("")
 }
 
-fn quote_step(a: &Attested) -> Outcome {
+/// The verifier of a box admitted on the operator-attested branch (no TEE): the platform checked
+/// its box key's approval, its images and its GPUs, so those rows say operator-attested.
+pub const OPERATOR_ATTESTED: &str = "trishool-operator-attested-v1";
+const OPERATOR: &str = "operator-attested (proved by operator)";
+
+fn is_operator_box(a: &Attested) -> bool {
+    a.verifier.as_deref() == Some(OPERATOR_ATTESTED)
+}
+
+/// The platform's rule (check_v2._quote): the receipt's trust must match how the box was
+/// proved. Never skipped for a receipt that claims TEE.
+fn quote_step(a: &Attested, served: &Map<String, Value>) -> Outcome {
+    let operator_box = is_operator_box(a);
+    let says_operator = s(served, "trust") == "operator_attested";
+    if operator_box && (!says_operator || s(served, "tee") != "none") {
+        return (
+            Status::Failed,
+            "The box was proved operator-attested (no TEE), but its receipt says TEE.".into(),
+        );
+    }
+    if says_operator && !operator_box {
+        return (
+            Status::Failed,
+            "The receipt says operator-attested, but the box's check was not.".into(),
+        );
+    }
+    if operator_box {
+        return (
+            Status::Skipped,
+            format!("No TEE: {OPERATOR}; its box key is approved by a Trishool admin."),
+        );
+    }
     if a.tcb_status.is_none() && a.debug_td.is_none() {
         return (
             Status::Skipped,
@@ -314,6 +345,12 @@ fn quote_step(a: &Attested) -> Outcome {
 }
 
 fn compose_step(a: &Attested, allowed: &[String]) -> Outcome {
+    if is_operator_box(a) {
+        return (
+            Status::Skipped,
+            format!("No measured compose: {OPERATOR}; its images match a Trishool build."),
+        );
+    }
     let Some(compose) = &a.compose_hash else {
         return (
             Status::Skipped,
@@ -344,6 +381,17 @@ fn compose_step(a: &Attested, allowed: &[String]) -> Outcome {
 }
 
 fn gpu_step(a: &Attested) -> Outcome {
+    if is_operator_box(a) && a.nras_passed.is_none() {
+        let count = a.gpu_count.map_or_else(|| "None".into(), |c| c.to_string());
+        let model = a.gpu_model.as_deref().unwrap_or("None");
+        return (
+            Status::Skipped,
+            format!(
+                "No NVIDIA evidence: {OPERATOR}; {count} {model} as the box reported them, \
+                 matched to its box type."
+            ),
+        );
+    }
     let Some(passed) = a.nras_passed else {
         return (
             Status::Skipped,
@@ -793,7 +841,8 @@ pub fn check(
             if let Some(a) = attested {
                 let times = r["times"].as_object().cloned().unwrap_or_default();
                 outcomes.push(attestation_step(s(&boxed, "attestation_id"), &times, a));
-                outcomes.push(quote_step(a));
+                let served = r["served"].as_object().cloned().unwrap_or_default();
+                outcomes.push(quote_step(a, &served));
                 outcomes.push(compose_step(a, allowed_compose));
                 outcomes.push(gpu_step(a));
             }
