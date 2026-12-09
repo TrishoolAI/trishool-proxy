@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use trishool_attest::{
-    CpuVerifier, DstackVerifierHttp, GpuVerifier, NrasClient, SELF_TRUST_LABEL, Trust,
+    CpuVerifier, DstackVerifierHttp, GpuVerifier, NrasClient, OPERATOR_TRUST_LABEL, Trust,
 };
 
 use crate::agents::Agents;
@@ -56,10 +56,10 @@ pub struct Verification {
     pub details: Vec<(String, String)>,
     /// Short one-liner for the protection card ("Intel TDX + NVIDIA GPU").
     pub summary: String,
-    /// `false` when the proven box is self-attested (no TEE).
+    /// `false` when the proven box is operator-attested (no TEE).
     #[serde(default)]
     pub tee: bool,
-    /// "secure hardware (TEE)" or "self-attested (proved by operator)"; empty before a proof.
+    /// "secure hardware (TEE)" or "operator-attested (proved by operator)"; empty before a proof.
     #[serde(default)]
     pub trust: String,
 }
@@ -68,9 +68,9 @@ pub struct Verification {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReceiptView {
     pub record: UsageRecord,
-    /// `Some(false)` when the box was self-attested (no TEE); None when no box was reached.
+    /// `Some(false)` when the box was operator-attested (no TEE); None when no box was reached.
     pub tee: Option<bool>,
-    /// e.g. "self-attested (proved by operator)".
+    /// e.g. "operator-attested (proved by operator)".
     pub trust: Option<String>,
     pub checks: Vec<CheckView>,
     pub receipt: Option<Value>,
@@ -130,7 +130,7 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
         ),
         "tee_only" => (
             0,
-            "This box has no secure hardware (it is self-attested), and TEE only is on.",
+            "This box has no secure hardware (it is operator-attested), and TEE only is on.",
         ),
         "operator_key_unset" | "operator_key_invalid" => (
             0,
@@ -142,7 +142,7 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
         | "operator_card_not_found"
         | "operator_card_unavailable"
         | "box_key_mismatch"
-        | "self_attested_box" => (0, "Trishool's operator card for this box didn't check out."),
+        | "operator_attested_box" => (0, "Trishool's operator card for this box didn't check out."),
         "bad_box_signature" => (
             1,
             "The box's signature didn't answer this app's challenge, so it could be a replay.",
@@ -151,9 +151,9 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
     }
 }
 
-/// The five checks for a self-attested box (no TEE): the hardware and firmware checks are not
+/// The five checks for an operator-attested box (no TEE): the hardware and firmware checks are not
 /// applicable, never "passed".
-fn self_attested_checks() -> Vec<CheckView> {
+fn operator_attested_checks() -> Vec<CheckView> {
     let check = |title: &str, detail: &str, ok: Option<bool>| CheckView {
         title: title.into(),
         detail: detail.into(),
@@ -224,7 +224,7 @@ fn fingerprint(s: &str) -> String {
 
 fn verification_from(p: &ProvenBox) -> Verification {
     if !p.trust.is_tee() {
-        return self_attested_verification(p);
+        return operator_attested_verification(p);
     }
     let fact = |k: &str| {
         p.facts
@@ -286,7 +286,7 @@ fn verification_from(p: &ProvenBox) -> Verification {
     }
 }
 
-fn self_attested_verification(p: &ProvenBox) -> Verification {
+fn operator_attested_verification(p: &ProvenBox) -> Verification {
     let fact = |k: &str| p.facts.get(k).and_then(Value::as_str).map(str::to_owned);
     let gpus = match (p.gpu_count, fact("gpu_model")) {
         (0, _) => String::new(),
@@ -295,7 +295,7 @@ fn self_attested_verification(p: &ProvenBox) -> Verification {
     };
     let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
     let mut details = vec![
-        ("Trust".to_owned(), SELF_TRUST_LABEL.to_owned()),
+        ("Trust".to_owned(), OPERATOR_TRUST_LABEL.to_owned()),
         (
             "Hardware".to_owned(),
             format!("No secure hardware (TEE: no){gpus}"),
@@ -309,11 +309,11 @@ fn self_attested_verification(p: &ProvenBox) -> Verification {
         ok: true,
         checked_at_ms: p.proven_at_ms,
         valid_until_ms: Some(p.not_after_ms),
-        checks: self_attested_checks(),
+        checks: operator_attested_checks(),
         details,
-        summary: "Self-attested (proved by operator)".into(),
+        summary: "Operator-attested (proved by operator)".into(),
         tee: false,
-        trust: SELF_TRUST_LABEL.into(),
+        trust: OPERATOR_TRUST_LABEL.into(),
     }
 }
 
@@ -935,7 +935,7 @@ impl Service {
             .and_then(|k| k.get("receipt").cloned())
             .filter(|v| !v.is_null());
         let trust = match record.trust.as_deref() {
-            Some("self_attested") => Some(Trust::SelfAttested),
+            Some("operator_attested") => Some(Trust::OperatorAttested),
             Some("tee") => Some(Trust::Tee),
             _ => None,
         };
@@ -1052,11 +1052,11 @@ fn failed_verification(code: &str) -> Verification {
 }
 
 fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
-    let self_attested = r.trust.as_deref() == Some("self_attested");
-    let signed = if self_attested {
+    let operator_attested = r.trust.as_deref() == Some("operator_attested");
+    let signed = if operator_attested {
         (
             "Signed by the proven box",
-            "The signature comes from the same box the app proved (self-attested, proved by operator; no secure hardware).",
+            "The signature comes from the same box the app proved (operator-attested, proved by operator; no secure hardware).",
         )
     } else {
         (
@@ -1080,7 +1080,7 @@ fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
         "{} in · {} out, as counted on the {}.",
         r.prompt_tokens,
         r.completion_tokens,
-        if self_attested { "box" } else { "hardware" }
+        if operator_attested { "box" } else { "hardware" }
     );
     // The receipt checker's step names, mapped to the four plain checks.
     let failed_at = r.receipt_failed_step.as_deref().map(|s| match s {
@@ -1152,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn self_attested_refusals_point_at_a_plain_check() {
+    fn operator_attested_refusals_point_at_a_plain_check() {
         for code in [
             "tee_only",
             "operator_key_unset",
@@ -1166,8 +1166,8 @@ mod tests {
         }
         let c = checks_for(Some("box_proof_refused:bad_box_signature"));
         assert_eq!(c[1].ok, Some(false));
-        // A self-attested box never shows the hardware or firmware check as passed.
-        let s = self_attested_checks();
+        // A operator-attested box never shows the hardware or firmware check as passed.
+        let s = operator_attested_checks();
         assert_eq!(s[0].ok, None);
         assert_eq!(s[3].ok, None);
     }

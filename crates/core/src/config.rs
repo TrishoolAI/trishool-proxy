@@ -13,9 +13,9 @@
 //! | `TRISHOOL_CLIENT_HOSTS` | extra Host values, comma-separated |
 //! | `TRISHOOL_E2E_HINT=0` | no prefix hint |
 //! | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
-//! | `TRISHOOL_OPERATOR_KEY` | the platform's operator key, pinned (self-attested boxes need it) |
+//! | `TRISHOOL_OPERATOR_KEY` | the platform's operator key, pinned (operator-attested boxes need it) |
 //! | `TRISHOOL_PLATFORM_URL` | where operator cards are served (default: the gateway URL) |
-//! | `TRISHOOL_TEE_ONLY=1` | refuse self-attested (non-TEE) boxes |
+//! | `TRISHOOL_TEE_ONLY=1` | refuse operator-attested (non-TEE) boxes |
 //! | `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID`, `_KEY_PROVIDER_ID`, `_TCB_STATUSES`, `_TEE_VARIANTS` | approved release (same names as the platform's Python proxy) |
 
 use std::path::{Path, PathBuf};

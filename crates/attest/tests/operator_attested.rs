@@ -1,4 +1,4 @@
-//! Self-attested boxes (no TEE), checked against the shared vectors `self_attested_v1.json`
+//! Operator-attested boxes (no TEE), checked against the shared vectors `operator_attested_v1.json`
 //! (fixed test seeds: box 0x11…, operator 0x33…). Every refusal first, then the pass.
 
 use base64::Engine;
@@ -7,12 +7,12 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use trishool_attest::{
-    ApprovedRelease, BoxFut, CpuVerifier, GpuVerifier, Refused, SELF_FORMAT, Trust, canonical,
-    check, check_self, is_self_attested, statement, verify_box_signature,
+    ApprovedRelease, BoxFut, CpuVerifier, GpuVerifier, OPERATOR_FORMAT, Refused, Trust, canonical,
+    check, check_operator_attested, is_operator_attested, statement, verify_box_signature,
 };
 
 fn vectors() -> Value {
-    serde_json::from_str(include_str!("../../../vectors/self_attested_v1.json")).expect("json")
+    serde_json::from_str(include_str!("../../../vectors/operator_attested_v1.json")).expect("json")
 }
 
 fn s(v: &Value, key: &str) -> String {
@@ -59,14 +59,14 @@ fn digest(card: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(card)))
 }
 
-/// A self-attested answer signed by the vector's box key for `nonce`.
+/// A operator-attested answer signed by the vector's box key for `nonce`.
 fn answer(nonce: &str) -> Value {
     let kd = digest(&keyset_card());
     let sig = seed("box_private_seed_hex").sign(&statement(&kd, nonce));
     json!({
         "attestation": "", "info": "{}", "gpu": "", "keyset_digest": kd,
         "card": String::from_utf8(keyset_card()).expect("utf8"),
-        "self_attested": {"format": SELF_FORMAT, "box_key": s(&vectors()["customer_attest"], "box_key"),
+        "operator_attested": {"format": OPERATOR_FORMAT, "box_key": s(&vectors()["customer_attest"], "box_key"),
             "sig": URL_SAFE_NO_PAD.encode(sig.to_bytes())},
     })
 }
@@ -89,7 +89,7 @@ fn run(
     server: &str,
     now: u64,
 ) -> Result<trishool_attest::Verdict, Refused> {
-    check_self(answer, NONCE, &keyset_card(), card, key, server, now)
+    check_operator_attested(answer, NONCE, &keyset_card(), card, key, server, now)
 }
 
 fn code(r: Result<trishool_attest::Verdict, Refused>) -> String {
@@ -312,9 +312,9 @@ fn a_box_key_the_card_does_not_name_is_refused() {
     let stranger = SigningKey::from_bytes(&[0x44; 32]);
     let mut a = answer(NONCE);
     let kd = s(&a, "keyset_digest");
-    a["self_attested"]["box_key"] =
+    a["operator_attested"]["box_key"] =
         json!(URL_SAFE_NO_PAD.encode(stranger.verifying_key().to_bytes()));
-    a["self_attested"]["sig"] =
+    a["operator_attested"]["sig"] =
         json!(URL_SAFE_NO_PAD.encode(stranger.sign(&statement(&kd, NONCE)).to_bytes()));
     assert_eq!(
         code(run(
@@ -342,7 +342,7 @@ fn a_signature_for_another_nonce_or_keyset_is_refused() {
         "bad_box_signature"
     );
     let mut garbled = answer(NONCE);
-    garbled["self_attested"]["sig"] = json!("not-a-signature");
+    garbled["operator_attested"]["sig"] = json!("not-a-signature");
     assert_eq!(
         code(run(
             &garbled,
@@ -360,7 +360,7 @@ fn a_keyset_card_that_is_not_the_signed_digest_is_refused() {
     let mut a = answer(NONCE);
     let kd = digest(b"{\"e2e_key\":\"someone-else\"}");
     a["keyset_digest"] = json!(kd);
-    a["self_attested"]["sig"] = json!(
+    a["operator_attested"]["sig"] = json!(
         URL_SAFE_NO_PAD.encode(
             seed("box_private_seed_hex")
                 .sign(&statement(&kd, NONCE))
@@ -380,14 +380,14 @@ fn a_keyset_card_that_is_not_the_signed_digest_is_refused() {
 }
 
 #[test]
-fn a_malformed_self_attested_claim_or_nonce_is_refused() {
+fn a_malformed_operator_attested_claim_or_nonce_is_refused() {
     for change in [
         json!({"format": "other", "box_key": "x", "sig": "y"}),
         json!({"box_key": "x"}),
         json!("x"),
     ] {
         let mut a = answer(NONCE);
-        a["self_attested"] = change;
+        a["operator_attested"] = change;
         assert_eq!(
             code(run(
                 &a,
@@ -400,7 +400,7 @@ fn a_malformed_self_attested_claim_or_nonce_is_refused() {
         );
     }
     let a = answer(NONCE);
-    let r = check_self(
+    let r = check_operator_attested(
         &a,
         "ABC",
         &keyset_card(),
@@ -416,20 +416,20 @@ struct NeverCalled;
 
 impl CpuVerifier for NeverCalled {
     fn verify<'a>(&'a self, _: &'a str) -> BoxFut<'a, Result<Value, Refused>> {
-        panic!("the TEE checker must never see a self-attested answer")
+        panic!("the TEE checker must never see an operator-attested answer")
     }
 }
 
 impl GpuVerifier for NeverCalled {
     fn verify<'a>(&'a self, _: &'a [Value], _: &'a str) -> BoxFut<'a, Result<Vec<Value>, Refused>> {
-        panic!("the TEE checker must never see a self-attested answer")
+        panic!("the TEE checker must never see an operator-attested answer")
     }
 }
 
 #[tokio::test]
-async fn the_tee_path_refuses_a_self_attested_answer_without_running() {
+async fn the_tee_path_refuses_a_operator_attested_answer_without_running() {
     let a = answer(NONCE);
-    assert!(is_self_attested(&a));
+    assert!(is_operator_attested(&a));
     let release = ApprovedRelease {
         os_image_hash: "aa".into(),
         compose_hashes: vec!["bb".into()],
@@ -448,16 +448,16 @@ async fn the_tee_path_refuses_a_self_attested_answer_without_running() {
         now_ms(),
     )
     .await;
-    assert_eq!(r.unwrap_err().code, "self_attested_box");
+    assert_eq!(r.unwrap_err().code, "operator_attested_box");
     let mut plain = a.clone();
-    plain["self_attested"] = Value::Null;
-    assert!(!is_self_attested(&plain));
+    plain["operator_attested"] = Value::Null;
+    assert!(!is_operator_attested(&plain));
 }
 
 // ---------------------------------------------------------------- the pass
 
 #[test]
-fn a_good_self_attested_box_passes_as_self_attested_never_as_tee() {
+fn a_good_operator_attested_box_passes_as_operator_attested_never_as_tee() {
     let v = run(
         &answer(NONCE),
         &op_card(),
@@ -466,7 +466,7 @@ fn a_good_self_attested_box_passes_as_self_attested_never_as_tee() {
         now_ms(),
     )
     .expect("passes");
-    assert_eq!(v.trust, Trust::SelfAttested);
+    assert_eq!(v.trust, Trust::OperatorAttested);
     assert!(!v.trust.is_tee());
     assert_eq!(v.e2e_key.as_deref(), Some("e2e-key-text"));
     assert_eq!(v.receipt_key.as_deref(), Some("receipt-key-text"));
@@ -477,7 +477,7 @@ fn a_good_self_attested_box_passes_as_self_attested_never_as_tee() {
     assert_eq!(v.facts["tee"], json!(false));
     assert_eq!(
         v.facts["trust_label"],
-        json!("self-attested (proved by operator)")
+        json!("operator-attested (proved by operator)")
     );
     // No hardware or Phala ACI verdict is ever reported as passed for such a box.
     assert_eq!(v.facts["hardware_proof"], json!("not_applicable"));

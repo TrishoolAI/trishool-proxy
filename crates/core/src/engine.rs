@@ -99,7 +99,7 @@ pub struct ProvenBox {
     pub subject: Value,
     pub facts: Value,
     pub proven_at_ms: u64,
-    /// Hardware-proven (TEE) or self-attested (proved by operator).
+    /// Hardware-proven (TEE) or operator-attested (proved by operator).
     pub trust: Trust,
 }
 
@@ -136,11 +136,11 @@ impl ProvenBox {
     }
 }
 
-/// The machine word for a trust level: `tee` | `self_attested`.
+/// The machine word for a trust level: `tee` | `operator_attested`.
 pub fn trust_word(trust: Trust) -> &'static str {
     match trust {
         Trust::Tee => "tee",
-        Trust::SelfAttested => "self_attested",
+        Trust::OperatorAttested => "operator_attested",
     }
 }
 
@@ -148,7 +148,7 @@ pub fn trust_word(trust: Trust) -> &'static str {
 pub fn trust_label(trust: Trust) -> &'static str {
     match trust {
         Trust::Tee => "secure hardware (TEE)",
-        Trust::SelfAttested => trishool_attest::SELF_TRUST_LABEL,
+        Trust::OperatorAttested => trishool_attest::OPERATOR_TRUST_LABEL,
     }
 }
 
@@ -177,10 +177,10 @@ pub struct EngineConfig {
     pub gpu: Arc<dyn GpuVerifier>,
     /// Where `GET /v1/public/operator-cards/{server_id}` is served (the platform's public API).
     pub platform: String,
-    /// The platform's operator key, pinned in settings. None: self-attested boxes are refused
+    /// The platform's operator key, pinned in settings. None: operator-attested boxes are refused
     /// (`operator_key_unset`); it is never learned from the network.
     pub operator_key: Option<String>,
-    /// TEE only: refuse self-attested boxes before anything is sealed to them (`tee_only`).
+    /// TEE only: refuse operator-attested boxes before anything is sealed to them (`tee_only`).
     pub tee_only: bool,
 }
 
@@ -450,7 +450,7 @@ impl Engine {
             .unwrap_or(server_id)
             .to_owned();
         let refused = |code: &str| ProxyError::new(502, format!("box_proof_refused:{code}"));
-        let verdict = if trishool_attest::is_self_attested(&result) {
+        let verdict = if trishool_attest::is_operator_attested(&result) {
             // No TEE: never the hardware path. TEE only stops here, before any card is fetched.
             if self.cfg.tee_only {
                 return Err(refused("tee_only"));
@@ -462,7 +462,7 @@ impl Engine {
                 return Err(refused("operator_card_wrong_box"));
             }
             let operator_card = self.operator_card(&id).await?;
-            trishool_attest::check_self(
+            trishool_attest::check_operator_attested(
                 &result,
                 &nonce,
                 card.as_bytes(),
@@ -504,7 +504,7 @@ impl Engine {
         })
     }
 
-    /// The platform's signed operator card for a self-attested box (public; no API key sent).
+    /// The platform's signed operator card for an operator-attested box (public; no API key sent).
     /// The signature is checked by the caller against the pinned key, never trusted here.
     async fn operator_card(&self, server_id: &str) -> Result<Value, ProxyError> {
         let refused = |code: &str| ProxyError::new(502, format!("box_proof_refused:{code}"));

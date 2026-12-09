@@ -1,8 +1,8 @@
-//! A self-attested box (no TEE): proved by the box's own Ed25519 key and vouched for by the
-//! platform's signed operator card (self-attested contract v1, sections 8 and 9).
+//! A operator-attested box (no TEE): proved by the box's own Ed25519 key and vouched for by the
+//! platform's signed operator card (operator-attested contract v1, sections 8 and 9).
 //!
-//! Such a box answers `/attest` with `attestation` and `gpu` empty and a `self_attested` object:
-//! `{"format": "trishool-self-attested-v1", "box_key": <text>, "sig": <b64url>}`, where `sig` is
+//! Such a box answers `/attest` with `attestation` and `gpu` empty and a `operator_attested` object:
+//! `{"format": "trishool-operator-attested-v1", "box_key": <text>, "sig": <b64url>}`, where `sig` is
 //! the box key's Ed25519 signature over the exact ACI statement bytes for the customer's own
 //! nonce ([`crate::statement`]). The box key itself means nothing until the platform's operator
 //! card, signed with the operator key the customer PINNED in config, names it for this server.
@@ -14,11 +14,11 @@
 //! |---|---|
 //! | `operator_key_unset` | no operator key is pinned (never trusted on first use) |
 //! | `operator_key_invalid` | the pinned key is not a 43-character Ed25519 key text |
-//! | `bad_nonce`, `bad_result` | as for TEE boxes; `self_attested` malformed |
+//! | `bad_nonce`, `bad_result` | as for TEE boxes; `operator_attested` malformed |
 //! | `operator_card_invalid` | card shape, signature, purpose, `tee`/`trust`, `box_key_sha256` |
 //! | `operator_card_expired` | card `not_after_ms` ≤ now |
 //! | `operator_card_wrong_box` | card `server_id` ≠ the box being sealed to |
-//! | `box_key_mismatch` | card `box_key` ≠ `self_attested.box_key` |
+//! | `box_key_mismatch` | card `box_key` ≠ `operator_attested.box_key` |
 //! | `bad_box_signature` | the box key's signature over this nonce's statement fails |
 //! | `card_mismatch`, `card_expired` | the keyset card, exactly as for TEE boxes |
 
@@ -32,17 +32,19 @@ use crate::binding::{push_json_string, statement};
 use crate::rules::{refused, same_bytes};
 use crate::{Refused, Trust, Verdict, good_nonce, read_card};
 
-/// `attest_result.self_attested.format` and the box evidence format.
-pub const SELF_FORMAT: &str = "trishool-self-attested-v1";
+/// `attest_result.operator_attested.format` and the box evidence format.
+pub const OPERATOR_FORMAT: &str = "trishool-operator-attested-v1";
 /// The operator card's `purpose`, and the operator key's.
 pub const OPERATOR_CARD_PURPOSE: &str = "trishool.operator_card.v1";
 /// How the proxy names this trust level to people.
-pub const SELF_TRUST_LABEL: &str = "self-attested (proved by operator)";
+pub const OPERATOR_TRUST_LABEL: &str = "operator-attested (proved by operator)";
 
-/// The box's answer claims to be self-attested: it carries a non-null `self_attested`. Such an
-/// answer is only ever checked by [`check_self`]; [`crate::check`] refuses it.
-pub fn is_self_attested(answer: &Value) -> bool {
-    answer.get("self_attested").is_some_and(|v| !v.is_null())
+/// The box's answer claims to be operator-attested: it carries a non-null `operator_attested`. Such an
+/// answer is only ever checked by [`check_operator_attested`]; [`crate::check`] refuses it.
+pub fn is_operator_attested(answer: &Value) -> bool {
+    answer
+        .get("operator_attested")
+        .is_some_and(|v| !v.is_null())
 }
 
 /// What a passed operator card says about the box (shown to people; never keys).
@@ -58,12 +60,12 @@ pub struct OperatorCard {
     pub approval_id: Option<String>,
 }
 
-/// Checks a self-attested box's answer for the customer's own `nonce`.
+/// Checks an operator-attested box's answer for the customer's own `nonce`.
 ///
 /// `card` is the box's keyset card (its SHA-256 must be `keyset_digest`); `operator_card` is the
 /// JSON from `GET /v1/public/operator-cards/{server_id}`; `operator_key` is the pinned key text;
 /// `server_id` is the box the request will be sealed to.
-pub fn check_self(
+pub fn check_operator_attested(
     answer: &Value,
     nonce: &str,
     card: &[u8],
@@ -80,11 +82,11 @@ pub fn check_self(
         return Err(refused("bad_result"));
     };
     let claim = answer
-        .get("self_attested")
+        .get("operator_attested")
         .and_then(Value::as_object)
         .ok_or_else(|| refused("bad_result"))?;
     let claim_text = |name: &str| claim.get(name).and_then(Value::as_str);
-    let (Some(SELF_FORMAT), Some(box_key), Some(box_sig)) = (
+    let (Some(OPERATOR_FORMAT), Some(box_key), Some(box_sig)) = (
         claim_text("format"),
         claim_text("box_key"),
         claim_text("sig"),
@@ -115,9 +117,9 @@ pub fn check_self(
             .map_or(Value::Null, |s| json!(s))
     };
     let facts = json!({
-        "trust": "self_attested",
+        "trust": "operator_attested",
         "tee": false,
-        "trust_label": SELF_TRUST_LABEL,
+        "trust_label": OPERATOR_TRUST_LABEL,
         // No TEE: nothing about the hardware was proved by Intel, NVIDIA or Phala's verifier.
         "hardware_proof": "not_applicable",
         "aci_verifier": "not_applicable",
@@ -136,7 +138,7 @@ pub fn check_self(
         "card_checked": true,
         "operator_card_checked": true,
     });
-    tracing::info!(gpus = op.gpu_count, "attest.self_attested.passed");
+    tracing::info!(gpus = op.gpu_count, "attest.operator_attested.passed");
     Ok(Verdict {
         e2e_key: card_text("e2e_key"),
         receipt_key: card_text("receipt_key"),
@@ -146,7 +148,7 @@ pub fn check_self(
         // Reuse ends with whichever card ends first.
         not_after_ms: Some(keys.not_after_ms.min(op.not_after_ms)),
         facts,
-        trust: Trust::SelfAttested,
+        trust: Trust::OperatorAttested,
     })
 }
 
@@ -187,7 +189,7 @@ pub fn verify_box_signature(
 }
 
 /// The operator card: signed by the pinned key, for this purpose, unexpired, for this server,
-/// a self-attested box (`tee` "none", `trust` "self_attested"). Returns what it vouches for.
+/// an operator-attested box (`tee` "none", `trust` "operator_attested"). Returns what it vouches for.
 pub fn check_operator_card(
     card: &Value,
     pinned: &VerifyingKey,
@@ -209,7 +211,7 @@ pub fn check_operator_card(
     let text = |name: &str| fields.get(name).and_then(Value::as_str);
     if text("purpose") != Some(OPERATOR_CARD_PURPOSE)
         || text("tee") != Some("none")
-        || text("trust") != Some("self_attested")
+        || text("trust") != Some("operator_attested")
     {
         return Err(invalid());
     }

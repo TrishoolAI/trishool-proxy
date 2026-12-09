@@ -42,7 +42,7 @@ export interface UsageRecord {
   error_code: string | null;
   receipt: ReceiptVerdict | string;
   receipt_failed_step: string | null;
-  /** "tee" | "self_attested" | null (no box reached) */
+  /** "tee" | "operator_attested" | null (no box reached) */
   trust?: string | null;
 }
 
@@ -59,11 +59,11 @@ export interface BoxProof {
   weights_hash: string | null;
   card_expires_ms: number;
   proven_at_ms: number;
-  /** false for a self-attested box (no TEE). */
+  /** false for an operator-attested box (no TEE). */
   tee: boolean;
-  /** "tee" | "self_attested" */
+  /** "tee" | "operator_attested" */
   trust: string;
-  /** e.g. "self-attested (proved by operator)" */
+  /** e.g. "operator-attested (proved by operator)" */
   trust_label: string;
 }
 
@@ -113,11 +113,11 @@ export interface Settings {
   nras_url: string;
   nras_keys_url: string;
   release: ApprovedRelease;
-  /** The platform's operator key, pinned (Ed25519, base64url). Empty: self-attested boxes are refused. */
+  /** The platform's operator key, pinned (Ed25519, base64url). Empty: operator-attested boxes are refused. */
   operator_key: string;
   /** Where operator cards are served; empty = the gateway URL. */
   platform_url: string;
-  /** Refuse self-attested (non-TEE) boxes. */
+  /** Refuse operator-attested (non-TEE) boxes. Hidden: off by default, not shown in the app UI. */
   tee_only: boolean;
   appearance: "system" | "light" | "dark" | string;
   notifications: boolean;
@@ -156,16 +156,16 @@ export interface Verification {
   /** [label, value] pairs, e.g. ["Hardware", "Intel TDX confidential VM · 1 NVIDIA GPU"]. */
   details: [string, string][];
   summary: string;
-  /** false when the proven box is self-attested (no TEE). */
+  /** false when the proven box is operator-attested (no TEE). */
   tee: boolean;
-  /** "secure hardware (TEE)" | "self-attested (proved by operator)"; "" before a proof. */
+  /** "secure hardware (TEE)" | "operator-attested (proved by operator)"; "" before a proof. */
   trust: string;
 }
 
 /** One request's receipt panel (service.rs ReceiptView). */
 export interface ReceiptView {
   record: UsageRecord;
-  /** false for a self-attested box; null when no box was reached. */
+  /** false for an operator-attested box; null when no box was reached. */
   tee: boolean | null;
   trust: string | null;
   checks: CheckView[];

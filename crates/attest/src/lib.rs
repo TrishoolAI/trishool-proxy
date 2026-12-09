@@ -21,9 +21,9 @@ use serde_json::{Map, Value, json};
 mod binding;
 mod dstack;
 mod nras;
+mod operator_attested;
 mod retry;
 mod rules;
-mod self_attested;
 
 pub use binding::{PURPOSE, SECONDS_BELOW, binding, not_after_ms, statement};
 pub use dstack::{DSTACK_VERIFIER_DEADLINE, DstackVerifierHttp};
@@ -31,11 +31,11 @@ pub use nras::{
     Clock, NRAS_ATTEST_DEADLINE, NRAS_ATTEST_URL, NRAS_KEYS_DEADLINE,
     NRAS_KEYS_REFETCH_GAP_SECONDS, NRAS_KEYS_URL, NrasClient,
 };
-pub use rules::GOOGLE_TDX;
-pub use self_attested::{
-    OPERATOR_CARD_PURPOSE, OperatorCard, SELF_FORMAT, SELF_TRUST_LABEL, canonical,
-    check_operator_card, check_self, is_self_attested, verify_box_signature,
+pub use operator_attested::{
+    OPERATOR_CARD_PURPOSE, OPERATOR_FORMAT, OPERATOR_TRUST_LABEL, OperatorCard, canonical,
+    check_operator_attested, check_operator_card, is_operator_attested, verify_box_signature,
 };
+pub use rules::GOOGLE_TDX;
 
 use rules::{boot_gpu_claims, check_cpu, gpu_passed, refused, same_bytes};
 
@@ -82,7 +82,7 @@ pub enum Trust {
     #[default]
     Tee,
     /// No TEE: proven by its own box key and vouched for by the platform's signed operator card.
-    SelfAttested,
+    OperatorAttested,
 }
 
 impl Trust {
@@ -106,7 +106,7 @@ pub struct Verdict {
     /// subject's release / model_release_id / replica / manifest_hash, gpu_count, gpu_proof
     /// (`boot_record` or `nras`), card_checked. Never secrets or keys.
     pub facts: Value,
-    /// TEE for [`check`], self-attested for [`check_self`].
+    /// TEE for [`check`], operator-attested for [`check_operator_attested`].
     #[serde(default)]
     pub trust: Trust,
 }
@@ -139,9 +139,9 @@ pub async fn check(
     if !good_nonce(nonce) {
         return Err(refused("bad_nonce"));
     }
-    // A self-attested answer is never checked as a TEE one (no fall-through to "trusted").
-    if is_self_attested(answer) {
-        return Err(refused("self_attested_box"));
+    // A operator-attested answer is never checked as a TEE one (no fall-through to "trusted").
+    if is_operator_attested(answer) {
+        return Err(refused("operator_attested_box"));
     }
     let fields = answer.as_object().filter(|a| {
         RESULT_FIELDS

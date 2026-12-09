@@ -72,7 +72,7 @@ pub struct UsageRecord {
     pub receipt: String,
     /// First failed receipt step, if any.
     pub receipt_failed_step: Option<String>,
-    /// The box's trust when it answered: `tee` | `self_attested`; None when no box was reached.
+    /// The box's trust when it answered: `tee` | `operator_attested`; None when no box was reached.
     #[serde(default)]
     pub trust: Option<String>,
 }
@@ -93,13 +93,13 @@ pub struct BoxProof {
     pub weights_hash: Option<String>,
     pub card_expires_ms: u64,
     pub proven_at_ms: u64,
-    /// `false` for a self-attested box (no TEE).
+    /// `false` for an operator-attested box (no TEE).
     #[serde(default = "yes")]
     pub tee: bool,
-    /// `tee` | `self_attested`.
+    /// `tee` | `operator_attested`.
     #[serde(default)]
     pub trust: String,
-    /// e.g. "self-attested (proved by operator)".
+    /// e.g. "operator-attested (proved by operator)".
     #[serde(default)]
     pub trust_label: String,
 }
@@ -169,12 +169,13 @@ pub struct Settings {
     /// The approved release a box must prove.
     pub release: ApprovedRelease,
     /// The platform's operator key (Ed25519, base64url, 43 characters), pinned here. Needed to
-    /// accept self-attested (non-TEE) boxes; empty = they are refused. Never learned online.
+    /// accept operator-attested (non-TEE) boxes; empty = they are refused. Never learned online.
     pub operator_key: String,
     /// Where the operator cards are served. Empty = the gateway URL.
     pub platform_url: String,
-    /// TEE only: refuse self-attested boxes, even if the gateway offers one. Pair it with the
-    /// account or key setting on the Trishool dashboard so the gateway doesn't offer them.
+    /// TEE only: refuse operator-attested boxes, even if the gateway offers one. Hidden and off
+    /// by default (not shown in the app); Trishool staff set TEE only per account or key, so the
+    /// gateway doesn't offer them. This is the proxy's own belt-and-braces copy.
     pub tee_only: bool,
     /// "system" | "light" | "dark"
     pub appearance: String,
