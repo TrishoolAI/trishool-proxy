@@ -373,6 +373,51 @@ pub(crate) fn with_trust_check(
     steps
 }
 
+/// A receipt check: ("verified"|"failed"|"none", first failed step, steps JSON).
+type Checked = (String, Option<String>, Value);
+
+/// N46: a box that moved to another release since it was proven fails `release` against the old
+/// card, though nothing is wrong. Only then: prove the box once more and check the same receipt
+/// against the fresh card (every step again). The prompt is never sent twice; any other failure,
+/// a proof that fails, or a fresh card that still disagrees keeps the receipt failed.
+async fn with_fresh_card<C, CF, P, PF>(
+    proven: ProvenBox,
+    check: C,
+    prove_again: P,
+) -> (ProvenBox, Checked)
+where
+    C: Fn(ProvenBox) -> CF,
+    CF: std::future::Future<Output = Checked>,
+    P: FnOnce(&ProvenBox) -> PF,
+    PF: std::future::Future<Output = Result<ProvenBox, ProxyError>>,
+{
+    let first = check(proven.clone()).await;
+    if first.1.as_deref() != Some("release") {
+        return (proven, first);
+    }
+    match prove_again(&proven).await {
+        Ok(fresh) => {
+            let again = check(fresh.clone()).await;
+            tracing::info!(
+                verdict = again.0.as_str(),
+                "box proven again after a release change"
+            );
+            (fresh, again)
+        }
+        Err(_) => (proven, first),
+    }
+}
+
+/// Drops the box's card and proves it again (shared with any request proving it at the same time).
+async fn prove_again(
+    engine: &Arc<Engine>,
+    model: String,
+    server_id: String,
+) -> Result<ProvenBox, ProxyError> {
+    engine.forget_box(&server_id);
+    engine.box_for(&model, &server_id).await
+}
+
 /// Checks the receipt and returns ("verified"|"failed"|"none", first failed step, steps JSON).
 async fn check_receipt(
     engine: &Engine,
@@ -482,8 +527,15 @@ async fn whole(
         );
         ProxyError::new(502, "answer_does_not_open")
     })?;
-    let (verdict, failed, steps) =
-        check_receipt(engine, &proven, &sealed, receipt.as_ref(), opened.clone()).await;
+    let (proven, (verdict, failed, steps)) = with_fresh_card(
+        proven,
+        |card| {
+            let (sealed, receipt, opened) = (&sealed, receipt.as_ref(), opened.clone());
+            async move { check_receipt(engine, &card, sealed, receipt, opened).await }
+        },
+        |stale| prove_again(engine, stale.model.clone(), stale.server_id.clone()),
+    )
+    .await;
     if let Some(r) = &receipt {
         state.usage.keep_receipt(&started.id, r, &steps);
     }
@@ -566,7 +618,15 @@ fn stream_pieces(
         let usage = opener.usage.clone();
         if let Some(u) = &usage { yield Piece::Usage(u.clone()); }
         let answer = json!({"choices": [{"message": {"content": text}}]});
-        let (verdict, failed, steps) = check_receipt(&engine, &proven, &sealed, receipt.as_ref(), answer).await;
+        let (proven, (verdict, failed, steps)) = with_fresh_card(
+            proven,
+            |card| {
+                let (engine, sealed, receipt, answer) = (&engine, &sealed, receipt.as_ref(), answer.clone());
+                async move { check_receipt(engine, &card, sealed, receipt, answer).await }
+            },
+            |stale| prove_again(&engine, stale.model.clone(), stale.server_id.clone()),
+        )
+        .await;
         if let Some(r) = &receipt { state.usage.keep_receipt(&started.id, r, &steps); }
         if verdict != "verified" {
             // Already delivered: alert, stop using this box, prove again next time.
@@ -826,5 +886,121 @@ mod trust_tests {
         let last = steps.last().unwrap();
         assert_eq!(last.step, TRUST_MISMATCH_STEP);
         assert_eq!(last.status, "failed");
+    }
+}
+
+#[cfg(test)]
+mod fresh_card_tests {
+    //! N46: a box that moved release since it was proven fails the receipt's release step against
+    //! the old card. One fresh proof, then the same receipt is checked again; nothing else retries.
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn proven(release: &str) -> ProvenBox {
+        ProvenBox {
+            server_id: "box-1".into(),
+            model: "m".into(),
+            e2e_key: String::new(),
+            not_after_ms: 0,
+            gpu_count: 1,
+            tcb_status: None,
+            subject: json!({ "model_release_id": release }),
+            facts: json!({}),
+            proven_at_ms: 0,
+            trust: trishool_attest::Trust::OperatorAttested,
+        }
+    }
+
+    /// The receipt names release "r4": a card for r4 verifies it, any other fails at `release`.
+    async fn check(card: ProvenBox) -> Checked {
+        if card.subject["model_release_id"] == "r4" {
+            ("verified".into(), None, json!([]))
+        } else {
+            ("failed".into(), Some("release".into()), json!([]))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_card_is_proven_again_once_and_the_same_receipt_then_verifies() {
+        let proofs = AtomicUsize::new(0);
+
+        let (card, (verdict, failed, _)) = with_fresh_card(proven("r3"), check, |_| {
+            proofs.fetch_add(1, Ordering::SeqCst);
+            async { Ok(proven("r4")) }
+        })
+        .await;
+
+        assert_eq!((verdict.as_str(), failed), ("verified", None));
+        assert_eq!(card.subject["model_release_id"], "r4");
+        assert_eq!(proofs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_card_that_still_disagrees_fails_without_another_proof() {
+        let proofs = AtomicUsize::new(0);
+
+        let (_, (verdict, failed, _)) = with_fresh_card(proven("r3"), check, |_| {
+            proofs.fetch_add(1, Ordering::SeqCst);
+            async { Ok(proven("r5")) }
+        })
+        .await;
+
+        assert_eq!(
+            (verdict.as_str(), failed.as_deref()),
+            ("failed", Some("release"))
+        );
+        assert_eq!(proofs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn any_other_failed_step_is_never_proven_again() {
+        let proofs = AtomicUsize::new(0);
+        let bad_signature = |_: ProvenBox| async {
+            (
+                "failed".to_string(),
+                Some("signature".to_string()),
+                json!([]),
+            )
+        };
+
+        let (_, (verdict, failed, _)) = with_fresh_card(proven("r3"), bad_signature, |_| {
+            proofs.fetch_add(1, Ordering::SeqCst);
+            async { Ok(proven("r4")) }
+        })
+        .await;
+
+        assert_eq!(
+            (verdict.as_str(), failed.as_deref()),
+            ("failed", Some("signature"))
+        );
+        assert_eq!(proofs.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_box_that_cannot_be_proven_again_keeps_the_first_failure() {
+        let (card, (verdict, failed, _)) = with_fresh_card(proven("r3"), check, |_| async {
+            Err(ProxyError::new(502, "box_proof_failed"))
+        })
+        .await;
+
+        assert_eq!(
+            (verdict.as_str(), failed.as_deref()),
+            ("failed", Some("release"))
+        );
+        assert_eq!(card.subject["model_release_id"], "r3");
+    }
+
+    #[tokio::test]
+    async fn a_verified_receipt_is_not_proven_again() {
+        let proofs = AtomicUsize::new(0);
+
+        let (_, (verdict, _, _)) = with_fresh_card(proven("r4"), check, |_| {
+            proofs.fetch_add(1, Ordering::SeqCst);
+            async { Ok(proven("r4")) }
+        })
+        .await;
+
+        assert_eq!(verdict, "verified");
+        assert_eq!(proofs.load(Ordering::SeqCst), 0);
     }
 }
