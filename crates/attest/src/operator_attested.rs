@@ -15,7 +15,7 @@
 //! | `operator_key_unset` | no operator key is pinned (never trusted on first use) |
 //! | `operator_key_invalid` | the pinned key is not a 43-character Ed25519 key text |
 //! | `bad_nonce`, `bad_result` | as for TEE boxes; `operator_attested` malformed |
-//! | `operator_card_invalid` | card shape, signature, purpose, `tee`/`trust`, `box_key_sha256` |
+//! | `operator_card_invalid` | card shape, signature, purpose, `tee`/`trust`, `box_key_sha256`, life > 1 h or issued > 5 min ahead |
 //! | `operator_card_expired` | card `not_after_ms` ≤ now |
 //! | `operator_card_wrong_box` | card `server_id` ≠ the box being sealed to |
 //! | `box_key_mismatch` | card `box_key` ≠ `operator_attested.box_key` |
@@ -36,6 +36,10 @@ use crate::{Refused, Trust, Verdict, good_nonce, read_card};
 pub const OPERATOR_FORMAT: &str = "trishool-operator-attested-v1";
 /// The operator card's `purpose`, and the operator key's.
 pub const OPERATOR_CARD_PURPOSE: &str = "trishool.operator_card.v1";
+/// An operator card is valid this long from `issued_at_ms` (contract section 9).
+pub const OPERATOR_CARD_LIFETIME_MS: u64 = 3_600_000;
+/// How far ahead of this computer's clock a card's `issued_at_ms` may be.
+pub const OPERATOR_CARD_SKEW_MS: u64 = 300_000;
 /// How the proxy names this trust level to people.
 pub const OPERATOR_TRUST_LABEL: &str = "operator-attested (proved by operator)";
 
@@ -225,6 +229,17 @@ pub fn check_operator_card(
         .get("not_after_ms")
         .and_then(Value::as_u64)
         .ok_or_else(invalid)?;
+    let issued_at_ms = fields
+        .get("issued_at_ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    // Valid 1 h from issue: a longer-lived or future-dated card would outlast a revoke.
+    if not_after_ms <= issued_at_ms
+        || not_after_ms - issued_at_ms > OPERATOR_CARD_LIFETIME_MS
+        || issued_at_ms > now_ms.saturating_add(OPERATOR_CARD_SKEW_MS)
+    {
+        return Err(invalid());
+    }
     if not_after_ms <= now_ms {
         return Err(refused("operator_card_expired"));
     }

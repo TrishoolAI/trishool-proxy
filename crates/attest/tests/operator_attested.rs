@@ -289,6 +289,52 @@ fn an_expired_card_is_refused() {
 }
 
 #[test]
+fn a_card_valid_for_more_than_an_hour_or_issued_in_the_future_is_refused() {
+    // Cards live 1 h from issue (contract section 9): a longer-lived card would outlast a revoke.
+    let a = answer(NONCE);
+    let issued = op_card()["issued_at_ms"].as_u64().expect("ms");
+    let key = operator_key();
+    let long = resigned(|c| {
+        c.insert("not_after_ms".into(), json!(issued + 3_600_001));
+    });
+    assert_eq!(
+        code(run(&a, &long, Some(&key), &server_id(), now_ms())),
+        "operator_card_invalid"
+    );
+    let no_issue = resigned(|c| {
+        c.remove("issued_at_ms");
+    });
+    assert_eq!(
+        code(run(&a, &no_issue, Some(&key), &server_id(), now_ms())),
+        "operator_card_invalid"
+    );
+    let backwards = resigned(|c| {
+        c.insert("issued_at_ms".into(), json!(issued + 3_600_000));
+    });
+    assert_eq!(
+        code(run(&a, &backwards, Some(&key), &server_id(), now_ms())),
+        "operator_card_invalid"
+    );
+    // Issued a year ahead with a 1 h life: refused now, not held for a year.
+    let year = 365 * 24 * 3_600_000_u64;
+    let future = resigned(|c| {
+        c.insert("issued_at_ms".into(), json!(issued + year));
+        c.insert("not_after_ms".into(), json!(issued + year + 3_600_000));
+    });
+    assert_eq!(
+        code(run(&a, &future, Some(&key), &server_id(), now_ms())),
+        "operator_card_invalid"
+    );
+    // Exactly 1 h, and a few minutes of clock skew, still pass.
+    let skewed = resigned(|c| {
+        c.insert("issued_at_ms".into(), json!(now_ms() + 120_000));
+        c.insert("not_after_ms".into(), json!(now_ms() + 120_000 + 3_600_000));
+    });
+    assert!(run(&a, &skewed, Some(&key), &server_id(), now_ms()).is_ok());
+    assert!(run(&a, &op_card(), Some(&key), &server_id(), now_ms()).is_ok());
+}
+
+#[test]
 fn a_card_for_another_server_is_refused() {
     let a = answer(NONCE);
     assert_eq!(
