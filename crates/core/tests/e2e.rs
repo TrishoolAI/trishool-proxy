@@ -789,6 +789,13 @@ async fn anthropic_messages_pass_the_receipt_id_through_and_add_no_comment() {
         assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID, "stream={stream}");
         let body = r.text().await.unwrap();
         assert!(!body.contains(CHECK_PREFIX), "{body}");
+        // The usage row keeps the receipt id, so it can be checked on the website.
+        let row = p.svc.usage(1, None).remove(0);
+        assert_eq!(
+            row.receipt_id.as_deref(),
+            Some(RECEIPT_ID),
+            "stream={stream}"
+        );
     }
 }
 

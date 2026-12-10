@@ -20,6 +20,8 @@ export type Recent = {
   out: number;
   /** "protected": receipt verified. "checking": receipt still being checked. "failed": receipt did not verify. "error": request failed. */
   result: "protected" | "checking" | "failed" | "error";
+  /** The gateway's receipt id, when one came: checkable on the Trishool website. */
+  receipt_id?: string | null;
 };
 
 export type AgentView = {
@@ -82,6 +84,7 @@ export type ReceiptModel = {
   error_code: string | null;
   checks: Check[];
   signed: unknown | null;
+  receipt_id?: string | null;
 };
 
 // ---- mapping the live service onto the view ----
@@ -91,7 +94,7 @@ const PHASES: Record<Snapshot["protection"], Phase> = { off: "off", starting: "v
 export function toRecent(r: UsageRecord): Recent {
   const result: Recent["result"] =
     r.status !== "ok" ? "error" : r.receipt === "verified" ? "protected" : r.receipt === "pending" ? "checking" : "failed";
-  return { id: r.id, at_ms: r.at_ms, agent: r.agent, model: r.model, in: r.prompt_tokens, out: r.completion_tokens, tokens: r.prompt_tokens + r.completion_tokens, result };
+  return { id: r.id, at_ms: r.at_ms, agent: r.agent, model: r.model, in: r.prompt_tokens, out: r.completion_tokens, tokens: r.prompt_tokens + r.completion_tokens, result, receipt_id: r.receipt_id ?? null };
 }
 
 export function fromLive(snap: Snapshot, verification: Verification | null, usage: UsageRecord[], retry_at_ms: number | null, now_ms: number): View {
@@ -133,6 +136,7 @@ export function toReceipt(v: ReceiptView): ReceiptModel {
     error_code: r.error_code,
     checks: v.checks,
     signed: v.receipt,
+    receipt_id: r.receipt_id ?? null,
   };
 }
 

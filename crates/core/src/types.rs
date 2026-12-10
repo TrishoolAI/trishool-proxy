@@ -75,6 +75,9 @@ pub struct UsageRecord {
     /// The box's trust when it answered: `tee` | `operator_attested`; None when no box was reached.
     #[serde(default)]
     pub trust: Option<String>,
+    /// The gateway's receipt id (`x-receipt-id`): checkable on the website. None when none came.
+    #[serde(default)]
+    pub receipt_id: Option<String>,
 }
 
 /// A box this proxy proved itself, for the box-proof panel.
