@@ -380,7 +380,25 @@ fn compose_step(a: &Attested, allowed: &[String]) -> Outcome {
     )
 }
 
+/// A non-TEE box's GPU proof: its own signed NVML report, checked by the platform. Never NRAS
+/// (N64); the same words as the platform's check.
+const SELF_REPORT: &str = "self-reported by box, checked by platform (not hardware-signed)";
+
 fn gpu_step(a: &Attested) -> Outcome {
+    if a.gpu_proof.as_deref() == Some("self_report") {
+        if a.nras_passed != Some(true) {
+            return (
+                Status::Failed,
+                format!("The box's GPU self-report did not pass ({SELF_REPORT})."),
+            );
+        }
+        let count = a.gpu_count.map_or_else(|| "None".into(), |c| c.to_string());
+        let model = a.gpu_model.as_deref().unwrap_or("None");
+        return (
+            Status::Passed,
+            format!("{count}\u{d7} {model}, {SELF_REPORT}."),
+        );
+    }
     if is_operator_box(a) && a.nras_passed.is_none() {
         let count = a.gpu_count.map_or_else(|| "None".into(), |c| c.to_string());
         let model = a.gpu_model.as_deref().unwrap_or("None");
