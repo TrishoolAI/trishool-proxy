@@ -224,6 +224,9 @@ pub struct Engine {
     pub cfg: EngineConfig,
     client: reqwest::Client,
     boxes: Mutex<HashMap<String, ProvenBox>>,
+    /// The most recent proof a request asked for, passed or refused (its code): what the
+    /// privacy panel shows.
+    last_proof: Mutex<Option<Result<ProvenBox, String>>>,
     proving: Mutex<HashMap<String, ProofFuture>>,
     routes: Mutex<HashMap<RouteKey, (Route, Instant)>>,
     /// Boxes this proxy's box trust rules out (by the kind their proof showed), with the code:
@@ -269,6 +272,7 @@ impl Engine {
             cfg,
             client,
             boxes: Mutex::new(HashMap::new()),
+            last_proof: Mutex::new(None),
             proving: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
             ruled_out: Mutex::new(HashMap::new()),
@@ -420,6 +424,10 @@ impl Engine {
     }
 
     /// A proven key for this box: cached until near expiry; one proof per box at a time, shared.
+    pub fn last_proof(&self) -> Option<Result<ProvenBox, String>> {
+        lock(&self.last_proof).clone()
+    }
+
     pub async fn box_for(
         self: &Arc<Self>,
         model: &str,
@@ -443,6 +451,7 @@ impl Engine {
                     async move {
                         let result = me.prove(&model, &id).await;
                         lock(&me.proving).remove(&id);
+                        *lock(&me.last_proof) = Some(result.clone().map_err(|e| e.code.clone()));
                         match &result {
                             Ok(p) => {
                                 lock(&me.boxes).insert(id, p.clone());

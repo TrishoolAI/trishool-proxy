@@ -597,7 +597,13 @@ impl Service {
         }
     }
 
+    /// The last proof a request asked for (passed or refused); before any, a failed start's checks.
     pub fn verification(&self) -> Option<Verification> {
+        match self.inner.engine().and_then(|e| e.last_proof()) {
+            Some(Ok(proven)) => return Some(verification_from(&proven)),
+            Some(Err(code)) => return Some(failed_verification(&code)),
+            None => {}
+        }
         lock(&self.inner.status).verification.clone()
     }
 
@@ -642,7 +648,9 @@ impl Service {
         true
     }
 
-    /// Turns protection on: build the engine, then prove one sealed box. Returns when settled.
+    /// Turns protection on: the key works, the gateway answers and the approved release is set.
+    /// No box is proven here: every request proves the box it is sealed to just before it is
+    /// sent, whatever model it names, so nothing leaves unproven.
     pub async fn start(&self) -> Snapshot {
         let generation = {
             let mut st = lock(&self.inner.status);
@@ -657,7 +665,7 @@ impl Service {
             Ok(v) => {
                 st.protection = Protection::Protected;
                 st.since_ms = Some(now_ms());
-                st.verification = Some(v);
+                st.verification = v;
             }
             Err((p, v)) => {
                 st.protection = if p.code == "gateway_unreachable" {
@@ -697,7 +705,7 @@ impl Service {
     }
 
     #[allow(clippy::result_large_err)] // private; the error carries the failed checks for the window
-    async fn prove_once(&self) -> Result<Verification, (Problem, Option<Verification>)> {
+    async fn prove_once(&self) -> Result<Option<Verification>, (Problem, Option<Verification>)> {
         let i = &self.inner;
         let settings = i.settings();
         let secrets = i.secrets.get();
@@ -750,50 +758,17 @@ impl Service {
             },
             i.client.clone(),
         );
-        let models = i.models(true).await.map_err(|p| (p, None))?;
-        let Some(model) = models.iter().find(|m| m.sealed) else {
-            return Err((
-                problem(
-                    "no_sealed_model",
-                    "Your key has no models that run sealed.",
-                    "Check your plan in the Trishool dashboard.",
-                ),
-                None,
-            ));
-        };
-        let route = engine
-            .route(&model.id, &[], true)
-            .await
-            .map_err(|e| (from_proxy(&e), None))?;
-        if route.ids.is_empty() {
-            return Err((
-                problem(
-                    "no_sealed_box",
-                    "No sealed hardware is free for your models right now.",
-                    "The app retries on its own.",
-                ),
-                None,
-            ));
+        if engine.cfg.box_trust == crate::types::BoxTrust::Unknown {
+            let e = ProxyError::new(502, "box_proof_refused:box_trust_unknown");
+            return Err((from_proxy(&e), Some(failed_verification(&e.code))));
         }
-        // The first box this proxy may use: boxes it passes over (box trust rules out their kind,
-        // no operator key pinned) don't count (N34), so the whole list is walked. Any other
-        // refusal stops here.
-        let mut last = None;
-        for id in &route.ids {
-            match engine.box_for(&model.id, id).await {
-                Ok(proven) => {
-                    let v = verification_from(&proven);
-                    if let Ok(mut e) = i.engine.write() {
-                        *e = Some(engine);
-                    }
-                    return Ok(v);
-                }
-                Err(e) if crate::engine::passed_over(&e.code) => last = Some(e),
-                Err(e) => return Err((from_proxy(&e), Some(failed_verification(&e.code)))),
-            }
+        // The gateway answers with this key: that is all "on" needs. Which model and which box
+        // are each request's business.
+        i.models(true).await.map_err(|p| (p, None))?;
+        if let Ok(mut e) = i.engine.write() {
+            *e = Some(engine);
         }
-        let e = last.unwrap_or_else(|| ProxyError::new(503, "no_sealed_box"));
-        Err((from_proxy(&e), Some(failed_verification(&e.code))))
+        Ok(None)
     }
 
     // ---- account ----
