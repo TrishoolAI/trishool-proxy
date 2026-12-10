@@ -900,3 +900,63 @@ fn an_operator_box_that_somehow_has_gpu_evidence_is_still_checked() {
 
     assert_eq!(status(&results, "gpu"), "failed");
 }
+
+// N64: a non-TEE box's GPU proof is its own signed NVML self-report, checked by the platform.
+// The customer must never read it as NVIDIA NRAS; the wording matches the platform's check.
+
+const SELF_REPORT_LABEL: &str = "self-reported by box, checked by platform (not hardware-signed)";
+
+fn self_reported(passed: Option<bool>) -> Attested {
+    Attested {
+        nras_passed: passed,
+        gpu_proof: Some("self_report".into()),
+        ..operator_box()
+    }
+}
+
+fn operator_gpu(box_: &Attested) -> (String, String) {
+    let results = trishool_receipts::check_for_customer(
+        &sealed_served(operator_served()),
+        Some(box_),
+        &card(),
+        "s-1",
+        Some(&sent()),
+    );
+    (
+        status(&results, "gpu").to_string(),
+        detail(&results, "gpu").to_string(),
+    )
+}
+
+#[test]
+fn n64_a_passed_self_report_says_self_reported_never_nras() {
+    let (status, detail) = operator_gpu(&self_reported(Some(true)));
+
+    assert_eq!(status, "passed");
+    assert_eq!(detail, format!("1\u{d7} H100, {SELF_REPORT_LABEL}."));
+    assert!(!detail.contains("NRAS"), "{detail}");
+}
+
+#[test]
+fn n64_a_failed_or_missing_self_report_fails_and_says_so() {
+    for passed in [Some(false), None] {
+        let (status, detail) = operator_gpu(&self_reported(passed));
+
+        assert_eq!(status, "failed", "{passed:?}");
+        assert_eq!(
+            detail,
+            format!("The box's GPU self-report did not pass ({SELF_REPORT_LABEL})."),
+            "{passed:?}"
+        );
+    }
+}
+
+#[test]
+fn n64_a_real_nras_proof_keeps_the_nras_wording() {
+    let results = check(&honest(), &proven(), &release(), Mine::default());
+
+    assert!(
+        detail(&results, "gpu").starts_with("NVIDIA NRAS: "),
+        "{results:?}"
+    );
+}
