@@ -7,7 +7,7 @@
 //! |---|---|
 //! | Route reuse | 3 s per (model, hint, conversation) |
 //! | Proof reuse | until the card's `not_after` − 60 s; one proof per box in flight, shared |
-//! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend on a fresh route, once per changed box (≤ 3) |
+//! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend on a fresh route, once per changed box, at most 3 resends (all sends stay under the 100 s cap) |
 //! | Next box | on `sealed_box_unavailable`: next on the list or the 409's `X-Trishool-Route`; ≤ 3 boxes |
 //! | Retry | once, on a fresh route, for 409/502/503/504 and `route_token_refused`; 1 s first on `no_capacity` |
 //! | Route token | sent as `X-Trishool-Route-Token`; renewed first if older than 6 s (it lives 10 s) |

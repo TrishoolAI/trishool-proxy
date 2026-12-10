@@ -880,6 +880,33 @@ async fn n67_two_rebuilt_boxes_are_each_proven_again_and_the_request_still_serve
     );
 }
 
+// N67 bound: one resend per changed box, BOX_TRIES of them at most. Four boxes that all keep
+// refusing: four sends (the first and three resends), then the refusal reaches the caller.
+#[tokio::test]
+async fn n67_resends_after_changed_boxes_stop_at_box_tries() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    let ids = ["box-a1", "box-b2", "box-c3", "box-d4"];
+    *lock(&gw.offer) = ids.iter().map(|b| b.to_string()).collect();
+    lock(&gw.never_opens).extend(ids.iter().map(|b| b.to_string()));
+    gw.reroute_on_open_failed.store(true, Ordering::SeqCst);
+    let sends = lock(&gw.sends).len();
+
+    let r = p.chat_in(false, "c-n67-cap").await;
+
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "e2e_open_failed"
+    );
+    let sends = lock(&gw.sends)[sends..].to_vec();
+    assert_eq!(
+        sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+        ids,
+        "one send per box, never a fifth"
+    );
+}
+
 #[tokio::test]
 async fn a_box_moved_to_another_model_is_proven_again_and_the_request_still_served() {
     let (gw, url) = gateway().await;
