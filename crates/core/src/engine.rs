@@ -7,7 +7,7 @@
 //! |---|---|
 //! | Route reuse | 3 s per (model, hint, conversation) |
 //! | Proof reuse | until the card's `not_after` − 60 s; one proof per box in flight, shared |
-//! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend once on a fresh route |
+//! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend on a fresh route, once per changed box (≤ 3) |
 //! | Next box | on `sealed_box_unavailable`: next on the list or the 409's `X-Trishool-Route`; ≤ 3 boxes |
 //! | Retry | once, on a fresh route, for 409/502/503/504 and `route_token_refused`; 1 s first on `no_capacity` |
 //! | Route token | sent as `X-Trishool-Route-Token`; renewed first if older than 6 s (it lives 10 s) |
@@ -73,6 +73,8 @@ pub struct ProxyError {
     pub route: Vec<String>,
     /// A 409's `X-Trishool-Route-Token` for that list.
     pub token: Option<String>,
+    /// The box that changed (`BOX_CHANGED`), so each changed box gets its one resend (N67).
+    pub box_id: Option<String>,
 }
 
 impl ProxyError {
@@ -82,6 +84,7 @@ impl ProxyError {
             code: code.into(),
             route: vec![],
             token: None,
+            box_id: None,
         }
     }
 }
@@ -608,12 +611,21 @@ impl Engine {
         body: &Map<String, Value>,
         hint: &[(String, String)],
     ) -> Result<Sent, ProxyError> {
-        // Two separate allowances, each used at most once: the resend after a box changed and the
-        // retry round, so at most three routed sends per request.
-        let (mut resent, mut retried, mut fresh) = (false, false, false);
+        // Two separate allowances: one resend per box that changed (N67: after a reload every
+        // box's kept proof can be stale at once, and the resend may go to another stale box; a
+        // box that still refuses after its new proof is returned as is, never looped), at most
+        // BOX_TRIES of them; and one retry round.
+        let (mut changed, mut retried, mut fresh) = (Vec::<Option<String>>::new(), false, false);
         loop {
             match self.send_routed(body, hint, fresh).await {
-                Err(e) if !resent && BOX_CHANGED.contains(&e.code.as_str()) => resent = true,
+                Err(e)
+                    if BOX_CHANGED.contains(&e.code.as_str())
+                        && changed.len() < BOX_TRIES
+                        && e.box_id.is_some()
+                        && !changed.contains(&e.box_id) =>
+                {
+                    changed.push(e.box_id.clone());
+                }
                 Err(e)
                     if !retried
                         && (matches!(e.status, 409 | 502 | 503 | 504)
@@ -719,6 +731,7 @@ impl Engine {
                     code: "sealed_box_unavailable".into(),
                     route: renewed.ids,
                     token: renewed.token,
+                    box_id: None,
                 });
             }
             token = renewed.token;
@@ -773,11 +786,15 @@ impl Engine {
             if code == "route_token_refused" {
                 self.forget_route(model, hint);
             }
+            let box_id = BOX_CHANGED
+                .contains(&code.as_str())
+                .then(|| server_id.to_owned());
             return Err(ProxyError {
                 status,
                 code,
                 route,
                 token,
+                box_id,
             });
         }
         Ok(Sent {
