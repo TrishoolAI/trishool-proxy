@@ -77,6 +77,8 @@ struct Gw {
     /// The next proved box is rebuilt right after its proof: the proof the proxy holds is stale.
     /// (Answers here carry no receipt, so the proxy re-proves after each one anyway.)
     rebuild_after_proof_once: AtomicBool,
+    /// After an e2e_open_failed, the gateway offers the failing box last (it routes elsewhere).
+    reroute_on_open_failed: AtomicBool,
     /// Operator-attested (non-TEE) boxes: they answer with the box key's signature, not a quote.
     operator_boxes: Mutex<HashSet<String>>,
     /// Operator cards served.
@@ -246,6 +248,11 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
         .ok()
         .filter(|_| !lock(&gw.never_opens).contains(&id))
     else {
+        if gw.reroute_on_open_failed.load(Ordering::SeqCst) {
+            let mut offer = lock(&gw.offer);
+            offer.retain(|b| b != &id);
+            offer.push(id.clone());
+        }
         return gw_error(400, "e2e_open_failed");
     };
     let opened: Value = serde_json::from_slice(&plaintext).unwrap();
@@ -839,6 +846,64 @@ async fn a_rebuilt_box_is_proven_again_and_the_first_request_still_served() {
     assert_eq!(
         sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
         ["box-a1", "box-a1"]
+    );
+}
+
+// N67 (10 Dec): both TEE boxes reloaded (new keys) while the proxy held their old proofs. The
+// first box refused, the resend went to the second box, also stale, and the customer saw
+// e2e_open_failed. Each changed box is proven again and resent to once; a box that still
+// refuses after its new proof is returned as is (no loop).
+#[tokio::test]
+async fn n67_two_rebuilt_boxes_are_each_proven_again_and_the_request_still_served() {
+    let (gw, url) = gateway().await;
+    // Answers carry receipts, so the proxy keeps each proof (as with the real gateway).
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+    for id in ["box-b2", "box-a1"] {
+        *lock(&gw.offer) = vec![id.into()];
+        assert_eq!(p.chat_in(false, id).await.status(), 200, "{id} proven");
+    }
+    gw.rebuild("box-a1");
+    gw.rebuild("box-b2");
+    *lock(&gw.offer) = vec!["box-a1".into(), "box-b2".into()];
+    gw.reroute_on_open_failed.store(true, Ordering::SeqCst);
+    let sends = lock(&gw.sends).len();
+
+    let r = p.chat_in(false, "c-n67").await;
+
+    assert_eq!(r.status(), 200);
+    let sends = lock(&gw.sends)[sends..].to_vec();
+    assert_eq!(
+        sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+        ["box-a1", "box-b2", "box-a1"],
+        "each stale box refused once, then the re-proven one served"
+    );
+}
+
+// N67 bound: one resend per changed box, BOX_TRIES of them at most. Four boxes that all keep
+// refusing: four sends (the first and three resends), then the refusal reaches the caller.
+#[tokio::test]
+async fn n67_resends_after_changed_boxes_stop_at_box_tries() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    let ids = ["box-a1", "box-b2", "box-c3", "box-d4"];
+    *lock(&gw.offer) = ids.iter().map(|b| b.to_string()).collect();
+    lock(&gw.never_opens).extend(ids.iter().map(|b| b.to_string()));
+    gw.reroute_on_open_failed.store(true, Ordering::SeqCst);
+    let sends = lock(&gw.sends).len();
+
+    let r = p.chat_in(false, "c-n67-cap").await;
+
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "e2e_open_failed"
+    );
+    let sends = lock(&gw.sends)[sends..].to_vec();
+    assert_eq!(
+        sends.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(),
+        ids,
+        "one send per box, never a fifth"
     );
 }
 
