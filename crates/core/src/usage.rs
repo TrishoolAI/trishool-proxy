@@ -165,11 +165,18 @@ impl UsageLog {
     }
 }
 
+/// One CSV cell. A cell a spreadsheet would run as a formula (starting `= + - @`, tab or CR) gets
+/// a leading `'` so it opens as text (OWASP CSV injection); `, " \n \r` are quoted.
 fn csv_cell(text: &str) -> String {
-    if text.contains([',', '"', '\n']) {
-        format!("\"{}\"", text.replace('"', "\"\""))
+    let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{text}")
     } else {
         text.to_owned()
+    };
+    if text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text
     }
 }
 
@@ -228,6 +235,27 @@ mod tests {
             trust: None,
             receipt_id: None,
         }
+    }
+
+    #[test]
+    fn a_cell_a_spreadsheet_would_run_as_a_formula_is_kept_as_text() {
+        for (raw, cell) in [
+            ("=HYPERLINK(\"x\")", "\"'=HYPERLINK(\"\"x\"\")\""),
+            ("+1", "'+1"),
+            ("-1", "'-1"),
+            ("@SUM(A1)", "'@SUM(A1)"),
+            ("\tagent", "'\tagent"),
+            ("\ragent", "\"'\ragent\""),
+            ("plain", "plain"),
+            ("", ""),
+        ] {
+            assert_eq!(csv_cell(raw), cell, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_carriage_return_is_quoted() {
+        assert_eq!(csv_cell("a\rb"), "\"a\rb\"");
     }
 
     #[test]
