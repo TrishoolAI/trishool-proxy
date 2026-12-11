@@ -89,6 +89,8 @@ struct Gw {
     card_status: Mutex<Option<u16>>,
     /// Answers carry a box-signed v2 receipt (bound to a kept proof at `/v1/attestations/{id}`).
     sign_receipts: AtomicBool,
+    /// The gateway leaves out `x-receipt-id` (an older gateway).
+    no_receipt_id: AtomicBool,
     /// The signed receipt names another answer than the one sent: its hashes check fails.
     receipt_for_other_answer: AtomicBool,
     /// The stream breaks: a `failed` line with this code after the first piece.
@@ -298,14 +300,13 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
         out.push_str(&json!({"type": "done", "receipt": receipt}).to_string());
         out.push('\n');
     }
-    (
-        [
-            ("content-type", "application/x-ndjson"),
-            ("x-receipt-id", RECEIPT_ID),
-        ],
-        out,
-    )
-        .into_response()
+    let mut answer = ([("content-type", "application/x-ndjson")], out).into_response();
+    if !gw.no_receipt_id.load(Ordering::SeqCst) {
+        answer
+            .headers_mut()
+            .insert("x-receipt-id", RECEIPT_ID.parse().unwrap());
+    }
+    answer
 }
 
 const RECEIPT_ID: &str = "rcpt-01JF0000000000000000000042";
@@ -581,6 +582,22 @@ async fn protected(gw_url: &str, tweak: impl FnOnce(&mut Settings)) -> Proxy {
     p
 }
 
+/// A refused request: its exact status and error code, and nothing else was sent. Returns the body.
+async fn refused_with(r: reqwest::Response, status: u16, code: &str) -> String {
+    let got = r.status().as_u16();
+    let body = r.text().await.unwrap();
+    let found = serde_json::from_str::<Value>(&body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/code")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    assert_eq!((got, found.as_str()), (status, code), "{body}");
+    body
+}
+
 fn lenient(s: &mut Settings) {
     s.strict_receipts = false;
 }
@@ -643,7 +660,7 @@ async fn turning_on_is_not_tied_to_any_model_or_box() {
     assert_eq!(gw.attests.load(Ordering::SeqCst), 0);
     assert!(p.svc.verification().is_none());
     // A request with no box free is refused and nothing is sent.
-    assert_ne!(p.chat(false).await.status(), 200);
+    refused_with(p.chat(false).await, 503, "no_sealed_box").await;
     assert!(lock(&gw.sends).is_empty());
 }
 
@@ -1009,8 +1026,7 @@ async fn a_box_with_the_wrong_software_is_never_sent_anything() {
     let (gw, url) = gateway().await;
     lock(&gw.bad).insert("box-a1".into());
     let p = protected(&url, lenient).await;
-    let refused = p.chat(false).await;
-    assert_ne!(refused.status(), 200);
+    refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
     let v = p.svc.verification().unwrap();
     assert!(!v.ok);
     assert_eq!(
@@ -1019,7 +1035,7 @@ async fn a_box_with_the_wrong_software_is_never_sent_anything() {
         "the software check is the one that failed"
     );
     // Asked again, still refused: the bad box is never sent anything.
-    assert_ne!(p.chat(false).await.status(), 200);
+    refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
     assert!(lock(&gw.sends).is_empty());
 }
 
@@ -1256,8 +1272,7 @@ async fn tee_only_refuses_a_operator_attested_box_before_anything_is_sealed() {
         s.box_trust = "tee_only".into();
     })
     .await;
-    let refused = p.chat(false).await;
-    assert_ne!(refused.status(), 200);
+    refused_with(p.chat(false).await, 503, "no_tee_box").await;
     let v = p.svc.verification().unwrap();
     assert_eq!(v.checks[0].ok, Some(false));
     assert!(
@@ -1290,8 +1305,12 @@ async fn without_a_pinned_operator_key_a_operator_attested_box_is_refused() {
     let (gw, url) = gateway().await;
     operator_box(&gw);
     let p = protected(&url, lenient).await;
-    let refused = p.chat(false).await;
-    assert_ne!(refused.status(), 200);
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:operator_key_unset",
+    )
+    .await;
     let v = p.svc.verification().unwrap();
     assert!(
         v.checks[0].detail.contains("no valid operator key"),
@@ -1301,7 +1320,12 @@ async fn without_a_pinned_operator_key_a_operator_attested_box_is_refused() {
     // Nothing is learned from the network: the card is not even fetched.
     assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
     assert!(lock(&gw.sends).is_empty());
-    assert_ne!(p.chat(false).await.status(), 200);
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:operator_key_unset",
+    )
+    .await;
     assert!(lock(&gw.sends).is_empty());
 }
 
@@ -1311,8 +1335,12 @@ async fn an_operator_card_signed_by_another_key_is_refused() {
     operator_box(&gw);
     *lock(&gw.card_seed) = Some([0x55; 32]);
     let p = protected(&url, pinned).await;
-    let refused = p.chat(false).await;
-    assert_ne!(refused.status(), 200);
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:operator_card_invalid",
+    )
+    .await;
     let v = p.svc.verification().unwrap();
     assert!(
         v.checks[0].detail.contains("operator card"),
@@ -1377,7 +1405,7 @@ async fn tee_only_with_only_operator_boxes_offered_refuses_with_tee_only() {
         s.box_trust = "tee_only".into();
     })
     .await;
-    assert_ne!(p.chat(false).await.status(), 200);
+    refused_with(p.chat(false).await, 503, "no_tee_box").await;
     let v = p.svc.verification().unwrap();
     assert!(
         v.checks[0].detail.contains("TEE only"),
@@ -1435,9 +1463,7 @@ async fn non_tee_only_refuses_a_tee_box_before_anything_is_sealed() {
         s.box_trust = "non_tee_only".into();
     })
     .await;
-    let refused = p.chat(false).await;
-    assert_ne!(refused.status(), 200);
-    let answer = refused.text().await.unwrap();
+    let answer = refused_with(p.chat(false).await, 503, "no_non_tee_box").await;
     assert!(answer.contains("non-TEE only"), "{answer}");
     let v = p.svc.verification().unwrap();
     assert_eq!(v.checks[0].ok, Some(false));
@@ -1584,7 +1610,7 @@ async fn changing_box_trust_reproves_with_the_new_rule() {
     next.box_trust = "non_tee_only".into();
     p.svc.save_settings(next).await.unwrap();
     // The proven TEE box is forgotten: under the new rule it is refused, nothing more is sent.
-    assert_ne!(p.chat(false).await.status(), 200);
+    refused_with(p.chat(false).await, 503, "no_non_tee_box").await;
     assert_eq!(lock(&gw.sends).len(), 1);
 }
 
@@ -1600,7 +1626,16 @@ async fn card_failure_detail(tweak: impl FnOnce(&Gw, &mut Settings)) -> String {
         }
     })
     .await;
-    assert_ne!(p.chat(false).await.status(), 200);
+    // Each caller checks which card check failed; every card failure is a 502 proof refusal.
+    let refused = p.chat(false).await;
+    assert_eq!(refused.status(), 502);
+    assert!(
+        refused
+            .text()
+            .await
+            .unwrap()
+            .contains("box_proof_refused:operator_card")
+    );
     assert!(lock(&gw.sends).is_empty());
     p.svc.verification().unwrap().checks[0].detail.clone()
 }
@@ -1796,7 +1831,7 @@ async fn a_refused_requests_panel_keeps_the_time_it_was_refused() {
     let (gw, url) = gateway().await;
     lock(&gw.bad).insert("box-a1".into());
     let p = protected(&url, lenient).await;
-    assert_ne!(p.chat(false).await.status(), 200);
+    refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
     let first = p.svc.verification().unwrap();
     assert!(!first.ok);
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1812,7 +1847,7 @@ async fn a_request_with_no_box_offered_proves_nothing_and_leaves_the_panel_alone
     let (gw, url) = gateway().await;
     lock(&gw.offer).clear();
     let p = protected(&url, lenient).await;
-    assert_ne!(p.chat(false).await.status(), 200);
+    refused_with(p.chat(false).await, 503, "no_sealed_box").await;
     assert!(
         p.svc.verification().is_none(),
         "no box was offered, so no proof was refused"
@@ -1878,4 +1913,41 @@ fn a_receipt_id_is_kept_only_when_it_looks_like_one() {
     assert!(!is_receipt_id(&"a".repeat(129)));
     assert!(!is_receipt_id("id with space"));
     assert!(!is_receipt_id("id\"><script>"));
+}
+
+#[tokio::test]
+async fn openai_chat_keeps_the_receipt_id_on_the_usage_row_whole_and_streamed() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+    for stream in [false, true] {
+        let r = p.chat(stream).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID, "stream={stream}");
+        let _ = r.text().await.unwrap();
+        let row = p.svc.usage(1, None).remove(0);
+        assert_eq!(
+            row.receipt_id.as_deref(),
+            Some(RECEIPT_ID),
+            "stream={stream}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_answer_without_a_receipt_id_leaves_it_empty() {
+    let (gw, url) = gateway().await;
+    gw.no_receipt_id.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+    for stream in [false, true] {
+        let r = p.chat(stream).await;
+        assert_eq!(r.status(), 200);
+        assert!(r.headers().get("x-receipt-id").is_none(), "stream={stream}");
+        let _ = r.text().await.unwrap();
+        assert_eq!(
+            p.svc.usage(1, None).remove(0).receipt_id,
+            None,
+            "stream={stream}"
+        );
+    }
 }

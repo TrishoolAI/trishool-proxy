@@ -35,14 +35,14 @@ trishool-proxy token show --reveal       # the local token your tools use
 | Command | Does |
 |---|---|
 | `serve` (`start`) | Runs the Local API and protection until stopped; retries every 30 s while failed or offline |
-| `status` | Protected or not, endpoint, masked token. Exit 0 protected, 2 not |
+| `status` | Protected or not, endpoint, masked token. Exit 0 protected, 2 not. Protected = key, gateway and approved release check out; boxes are proven per request |
 | `login` / `logout` | Save or forget the API key (never an argument, never printed) |
 | `token show [--reveal] [--agent ID]`, `token rotate` | The local token; rotating updates connected agents |
 | `models` | Models your key can use; only sealed ones work |
 | `usage`, `usage export [PATH] --format csv\|json`, `usage clear --yes` | History: counts only, never content |
 | `receipt ID` | One request's signed receipt and its checks |
 | `agents list`, `agents connect ID [--model M] [--dry-run] [--revision R]`, `agents disconnect ID` | Point coding agents at the proxy, each with its own token |
-| `doctor` | Every step, including which hardware was proven |
+| `doctor` | Every step, and proves one box for a sealed model (sends nothing): fails if none can be proven |
 | `settings show`, `settings set KEY VALUE`, `settings reset` | Settings (`--json` everywhere) |
 
 `--home DIR` (or `TRISHOOL_PROXY_HOME`) keeps everything in one folder.
@@ -64,7 +64,9 @@ docker exec trishool-proxy trishool-proxy token show --reveal
 - Publish the port on `127.0.0.1` and use the **same port** inside and out: the proxy checks the
   `Host` header against its own port.
 - Other containers reach it by name: list that name in `TRISHOOL_CLIENT_HOSTS`.
-- The container is healthy only while protected. It runs as a non-root user.
+- The container is healthy only while protected (key, gateway and approved release check out). A box
+  is proven for each request before anything is sent; run `doctor` to prove one now. It runs as a
+  non-root user.
 
 ## Settings from the environment
 

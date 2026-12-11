@@ -31,7 +31,9 @@ ENV TRISHOOL_PROXY_HOME=/data \
     TRISHOOL_PORT=8787
 VOLUME /data
 EXPOSE 8787
-# Healthy only while protected: an unprotected proxy refuses every request.
+# Healthy only while protected: the key works, the gateway answers and the approved release is set.
+# Protected does not mean a box is proven: each request proves its own box before anything is
+# sent, and is refused if none can be. `trishool-proxy doctor` proves one box.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD ["trishool-proxy", "status"]
 ENTRYPOINT ["trishool-proxy"]
 CMD ["serve"]
