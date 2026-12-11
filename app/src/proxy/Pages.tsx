@@ -727,7 +727,7 @@ export function VerificationDialog({ v, failed, details, retry_at_ms, now_ms }: 
       }
     >
       {!data ? (
-        <Verdict ok={false} title="Not checked yet" sub="Turn on protection and the app checks the gateway's hardware proof before anything is sent." />
+        <Verdict ok={false} title="Not checked yet" sub="Each request proves its box's hardware before anything is sent to it. With protection on, press Verify again to check one box now." />
       ) : data.ok ? (
         <Verdict ok title="Verified" sub={`Checked ${when(data.checked_at_ms)}${data.valid_until_ms ? ` · valid until ${hm(data.valid_until_ms)}` : ""} · checks again on its own`} />
       ) : (

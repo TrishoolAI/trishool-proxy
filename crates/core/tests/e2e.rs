@@ -1771,3 +1771,111 @@ async fn a_client_that_hangs_up_at_done_still_gets_its_receipt_checked_and_recor
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].receipt, "verified");
 }
+
+// ---------------------------------------------------------------- what the privacy panel shows
+
+#[tokio::test]
+async fn the_panel_shows_each_requests_own_proof_not_a_passed_over_boxs_refusal() {
+    // Review of #12: no operator key pinned, route [operator box, TEE box]. Every request passes
+    // over the operator box and is served by the TEE box; the panel must say Verified each time.
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("opr-c3".into());
+    *lock(&gw.offer) = vec!["opr-c3".into(), "box-a1".into()];
+    let p = protected(&url, lenient).await;
+    for _ in 0..3 {
+        assert_eq!(p.chat(false).await.status(), 200);
+        let v = p.svc.verification().unwrap();
+        assert!(v.ok, "a served request shows its own passed proof");
+        assert!(v.tee);
+    }
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "box-a1"));
+}
+
+#[tokio::test]
+async fn a_refused_requests_panel_keeps_the_time_it_was_refused() {
+    let (gw, url) = gateway().await;
+    lock(&gw.bad).insert("box-a1".into());
+    let p = protected(&url, lenient).await;
+    assert_ne!(p.chat(false).await.status(), 200);
+    let first = p.svc.verification().unwrap();
+    assert!(!first.ok);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(
+        p.svc.verification().unwrap().checked_at_ms,
+        first.checked_at_ms,
+        "reading the panel again does not move its time"
+    );
+}
+
+#[tokio::test]
+async fn a_request_with_no_box_offered_proves_nothing_and_leaves_the_panel_alone() {
+    let (gw, url) = gateway().await;
+    lock(&gw.offer).clear();
+    let p = protected(&url, lenient).await;
+    assert_ne!(p.chat(false).await.status(), 200);
+    assert!(
+        p.svc.verification().is_none(),
+        "no box was offered, so no proof was refused"
+    );
+}
+
+#[tokio::test]
+async fn verify_again_proves_one_box_and_sends_nothing() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    assert!(p.svc.verification().is_none());
+    let snap = p.svc.verify_again().await;
+    assert_eq!(snap.protection, Protection::Protected);
+    assert!(p.svc.verification().unwrap().ok);
+    assert_eq!(gw.attests.load(Ordering::SeqCst), 1);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn verify_again_shows_a_refused_box_as_failed() {
+    let (gw, url) = gateway().await;
+    lock(&gw.bad).extend(["box-a1".into(), "box-b2".into()]);
+    let p = protected(&url, lenient).await;
+    p.svc.verify_again().await;
+    assert!(!p.svc.verification().unwrap().ok);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn probe_passes_only_when_a_box_is_proven() {
+    // It proves the first box this proxy may use that passes (both offered boxes bad = a fail).
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    assert!(p.svc.probe().await.is_ok());
+
+    let (gw2, url2) = gateway().await;
+    lock(&gw2.offer).clear();
+    let empty = protected(&url2, lenient).await;
+    assert!(
+        empty.svc.probe().await.is_err(),
+        "no box offered is not a pass"
+    );
+
+    let (gw3, url3) = gateway().await;
+    lock(&gw3.bad).extend(["box-a1".into(), "box-b2".into()]);
+    let bad = protected(&url3, lenient).await;
+    assert!(
+        bad.svc.probe().await.is_err(),
+        "wrong software is not a pass"
+    );
+    assert!(lock(&gw3.sends).is_empty());
+
+    let off = proxy(&url, lenient).await;
+    assert_eq!(off.svc.probe().await.unwrap_err().code, "not_protected");
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[test]
+fn a_receipt_id_is_kept_only_when_it_looks_like_one() {
+    use trishool_proxy_core::server::is_receipt_id;
+    assert!(is_receipt_id("rcpt_01HZX-abc"));
+    assert!(!is_receipt_id(""));
+    assert!(!is_receipt_id(&"a".repeat(129)));
+    assert!(!is_receipt_id("id with space"));
+    assert!(!is_receipt_id("id\"><script>"));
+}

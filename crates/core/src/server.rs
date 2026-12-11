@@ -227,13 +227,23 @@ pub const RECEIPT_ID_HEADER: &str = "x-receipt-id";
 /// The comment line that ends a stream: `: trishool-receipt-check {json}\n\n`.
 pub const RECEIPT_CHECK_PREFIX: &str = ": trishool-receipt-check ";
 
-/// The gateway's `x-receipt-id`, read before the answer body is consumed.
+/// The gateway's `x-receipt-id`, read before the answer body is consumed. Kept only when it looks
+/// like an id (at most 128 of `A-Z a-z 0-9 _ -`); anything else is dropped, never stored.
 fn receipt_id_of(sent: &engine::Sent) -> Option<String> {
     sent.response
         .headers()
         .get(RECEIPT_ID_HEADER)
         .and_then(|v| v.to_str().ok())
+        .filter(|id| is_receipt_id(id))
         .map(str::to_owned)
+}
+
+pub fn is_receipt_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn with_receipt_id(mut r: Response, receipt_id: Option<&str>) -> Response {

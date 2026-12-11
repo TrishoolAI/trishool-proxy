@@ -28,7 +28,7 @@ use trishool_attest::{
 
 use crate::agents::Agents;
 use crate::config::{self, Paths};
-use crate::engine::{Engine, EngineConfig, ProvenBox, ProxyError, trust_label};
+use crate::engine::{Engine, EngineConfig, Noted, ProvenBox, ProxyError, trust_label};
 use crate::secrets::{self, DEFAULT_AGENT, SecretStore};
 use crate::types::*;
 use crate::usage::{UsageLog, now_ms};
@@ -597,14 +597,45 @@ impl Service {
         }
     }
 
-    /// The last proof a request asked for (passed or refused); before any, a failed start's checks.
+    /// The proof behind the newest request (or Verify again): the box it was sealed to, or why
+    /// none could be, at the time it was refused. Before any, a failed start's checks.
     pub fn verification(&self) -> Option<Verification> {
         match self.inner.engine().and_then(|e| e.last_proof()) {
-            Some(Ok(proven)) => return Some(verification_from(&proven)),
-            Some(Err(code)) => return Some(failed_verification(&code)),
+            Some(Noted::Proven(proven)) => return Some(verification_from(&proven)),
+            Some(Noted::Refused { code, at_ms }) => {
+                let mut v = failed_verification(&code);
+                v.checked_at_ms = at_ms;
+                return Some(v);
+            }
             None => {}
         }
         lock(&self.inner.status).verification.clone()
+    }
+
+    /// Proves one box for the first sealed model, as a request would, and sends nothing: what
+    /// Verify again and `doctor` show. Needs protection on.
+    pub async fn probe(&self) -> Result<Verification, Problem> {
+        let Some(engine) = self.inner.engine() else {
+            return Err(problem(
+                "not_protected",
+                "Protection is off, so no box was checked.",
+                "Turn on protection and try again.",
+            ));
+        };
+        let models = self.inner.models(false).await?;
+        let Some(model) = models.iter().find(|m| m.sealed) else {
+            return Err(problem(
+                "no_sealed_model",
+                "No sealed model is offered, so no box could be checked.",
+                "Try again when a sealed model is listed.",
+            ));
+        };
+        let result = engine.probe(&model.id).await;
+        self.inner.bump();
+        match result {
+            Ok(proven) => Ok(verification_from(&proven)),
+            Err(e) => Err(from_proxy(&e)),
+        }
     }
 
     // ---- protection ----
@@ -681,12 +712,18 @@ impl Service {
         self.snapshot()
     }
 
-    /// Re-runs the proof without dropping protection first (Verify again).
+    /// Verify again: forgets every proven box, checks the key and gateway, then proves one box
+    /// for a sealed model so the panel shows a fresh result (passed or refused).
     pub async fn verify_again(&self) -> Snapshot {
         if let Some(e) = self.inner.engine() {
             e.forget_all();
         }
-        self.start().await
+        let snap = self.start().await;
+        if snap.protection != Protection::Protected {
+            return snap;
+        }
+        let _ = self.probe().await;
+        self.snapshot()
     }
 
     pub fn stop(&self) -> Snapshot {
