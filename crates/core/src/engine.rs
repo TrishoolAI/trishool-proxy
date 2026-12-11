@@ -243,8 +243,6 @@ impl std::fmt::Debug for Engine {
     }
 }
 
-/// What one sent request leaves for the caller: the proven box, the sealed request (to open the
-/// answer and check the receipt) and the gateway's NDJSON answer.
 /// A request's proof verdict as the privacy panel shows it.
 #[derive(Clone, Debug)]
 pub enum Noted {
@@ -252,6 +250,8 @@ pub enum Noted {
     Refused { code: String, at_ms: u64 },
 }
 
+/// What one sent request leaves for the caller: the proven box, the sealed request (to open the
+/// answer and check the receipt) and the gateway's NDJSON answer.
 pub struct Sent {
     pub proven: ProvenBox,
     pub sealed: SealedRequest,
