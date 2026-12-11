@@ -32,7 +32,8 @@ ENV TRISHOOL_PROXY_HOME=/data \
 VOLUME /data
 EXPOSE 8787
 # Healthy only while protected: the key works, the gateway answers, the approved release is set
-# and box trust is a known value (an unknown TRISHOOL_BOX_TRUST stops protection).
+# and box trust is a known value (an unknown or conflicting TRISHOOL_BOX_TRUST /
+# TRISHOOL_TEE_ONLY stops protection).
 # Protected does not mean a box is proven: each request proves its own box before anything is
 # sent, and is refused if none can be. `trishool-proxy doctor` proves one box.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s CMD ["trishool-proxy", "status"]

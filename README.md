@@ -35,7 +35,7 @@ trishool-proxy token show --reveal       # the local token your tools use
 | Command | Does |
 |---|---|
 | `serve` (`start`) | Runs the Local API and protection until stopped; retries every 30 s while failed or offline |
-| `status` | Protected or not, endpoint, masked token. Exit 0 protected, 2 not. Protected = key, gateway and approved release check out and box trust is a known value (an unknown `TRISHOOL_BOX_TRUST` stops protection); boxes are proven per request |
+| `status` | Protected or not, endpoint, masked token. Exit 0 protected, 2 not. Protected = key, gateway and approved release check out and box trust is a known value (an unknown or conflicting `TRISHOOL_BOX_TRUST` / `TRISHOOL_TEE_ONLY` stops protection); boxes are proven per request |
 | `login` / `logout` | Save or forget the API key (never an argument, never printed) |
 | `token show [--reveal] [--agent ID]`, `token rotate` | The local token; rotating updates connected agents |
 | `models` | Models your key can use; only sealed ones work |
@@ -65,7 +65,7 @@ docker exec trishool-proxy trishool-proxy token show --reveal
   `Host` header against its own port.
 - Other containers reach it by name: list that name in `TRISHOOL_CLIENT_HOSTS`.
 - The container is healthy only while protected (key, gateway and approved release check out, and
-  box trust is a known value: an unknown `TRISHOOL_BOX_TRUST` stops protection). A box
+  box trust is a known value: an unknown or conflicting `TRISHOOL_BOX_TRUST` / `TRISHOOL_TEE_ONLY` stops protection). A box
   is proven for each request before anything is sent; run `doctor` to prove one now. It runs as a
   non-root user.
 
