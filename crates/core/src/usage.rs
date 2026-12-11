@@ -175,7 +175,7 @@ fn csv_cell(text: &str) -> String {
 
 pub fn to_csv(records: &[UsageRecord]) -> String {
     let mut out = String::from(
-        "id,time_ms,agent,model,box,stream,prompt_tokens,completion_tokens,latency_ms,status,error,receipt,receipt_failed_step,trust\n",
+        "id,time_ms,agent,model,box,stream,prompt_tokens,completion_tokens,latency_ms,status,error,receipt,receipt_failed_step,trust,receipt_id\n",
     );
     for r in records {
         let row = [
@@ -193,6 +193,7 @@ pub fn to_csv(records: &[UsageRecord]) -> String {
             r.receipt.clone(),
             r.receipt_failed_step.clone().unwrap_or_default(),
             r.trust.clone().unwrap_or_default(),
+            r.receipt_id.clone().unwrap_or_default(),
         ];
         out.push_str(
             &row.iter()
@@ -227,6 +228,20 @@ mod tests {
             trust: None,
             receipt_id: None,
         }
+    }
+
+    #[test]
+    fn the_csv_export_carries_each_rows_receipt_id() {
+        let mut with = rec("a", 1);
+        with.receipt_id = Some("rcpt-01".into());
+        let csv = to_csv(&[with, rec("b", 2)]);
+        let mut lines = csv.lines();
+        assert!(lines.next().unwrap().ends_with(",trust,receipt_id"));
+        assert!(lines.next().unwrap().ends_with(",rcpt-01"));
+        assert!(
+            lines.next().unwrap().ends_with(','),
+            "no receipt id: an empty cell"
+        );
     }
 
     #[test]
