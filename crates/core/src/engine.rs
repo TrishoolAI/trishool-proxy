@@ -224,6 +224,9 @@ pub struct Engine {
     pub cfg: EngineConfig,
     client: reqwest::Client,
     boxes: Mutex<HashMap<String, ProvenBox>>,
+    /// The proof behind the newest request (or probe) that reached a proof verdict: the box it
+    /// was sealed to, or the refusal's code with when it was refused. What the privacy panel shows.
+    last_proof: Mutex<Option<Noted>>,
     proving: Mutex<HashMap<String, ProofFuture>>,
     routes: Mutex<HashMap<RouteKey, (Route, Instant)>>,
     /// Boxes this proxy's box trust rules out (by the kind their proof showed), with the code:
@@ -238,6 +241,13 @@ impl std::fmt::Debug for Engine {
             .field("cfg", &self.cfg)
             .finish_non_exhaustive()
     }
+}
+
+/// A request's proof verdict as the privacy panel shows it.
+#[derive(Clone, Debug)]
+pub enum Noted {
+    Proven(Box<ProvenBox>),
+    Refused { code: String, at_ms: u64 },
 }
 
 /// What one sent request leaves for the caller: the proven box, the sealed request (to open the
@@ -269,6 +279,7 @@ impl Engine {
             cfg,
             client,
             boxes: Mutex::new(HashMap::new()),
+            last_proof: Mutex::new(None),
             proving: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
             ruled_out: Mutex::new(HashMap::new()),
@@ -417,6 +428,42 @@ impl Engine {
         };
         self.keep_route(model, hint, route.clone());
         Ok(route)
+    }
+
+    /// The proof behind the newest request or probe (see `Noted`).
+    pub fn last_proof(&self) -> Option<Noted> {
+        lock(&self.last_proof).clone()
+    }
+
+    /// Keeps a box's proof verdict for the panel: passed, or the refusal's code and time.
+    fn note(&self, result: &Result<ProvenBox, ProxyError>) {
+        *lock(&self.last_proof) = Some(match result {
+            Ok(proven) => Noted::Proven(Box::new(proven.clone())),
+            Err(e) => Noted::Refused {
+                code: e.code.clone(),
+                at_ms: now_ms(),
+            },
+        });
+    }
+
+    /// Proves one box the gateway offers for `model`, as a request would (for `doctor` and Verify
+    /// again): the first box this proxy may use that passes, else the last refusal. Sends nothing.
+    pub async fn probe(self: &Arc<Self>, model: &str) -> Result<ProvenBox, ProxyError> {
+        let route = self.route(model, &[], true).await?;
+        let mut last = ProxyError::new(503, "no_sealed_box");
+        for id in &route.ids {
+            match self.box_for(model, id).await {
+                Ok(proven) => {
+                    let found = Ok(proven);
+                    self.note(&found);
+                    return found;
+                }
+                Err(e) => last = e,
+            }
+        }
+        let refused = Err(last);
+        self.note(&refused);
+        refused
     }
 
     /// A proven key for this box: cached until near expiry; one proof per box at a time, shared.
@@ -600,16 +647,33 @@ impl Engine {
         body: Map<String, Value>,
         hint: Vec<(String, String)>,
     ) -> Result<Sent, ProxyError> {
-        match tokio::time::timeout(SEND_DEADLINE, self.send_retrying(&body, &hint)).await {
-            Ok(result) => result,
-            Err(_) => Err(ProxyError::new(504, "sealed_send_timeout")),
+        // This request's newest proof verdict (each box it tried): what the panel shows after it.
+        let proof = Mutex::new(None);
+        let result =
+            match tokio::time::timeout(SEND_DEADLINE, self.send_retrying(&body, &hint, &proof))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(ProxyError::new(504, "sealed_send_timeout")),
+            };
+        match (
+            &result,
+            proof.into_inner().unwrap_or_else(|e| e.into_inner()),
+        ) {
+            // Served: the box it was sealed to, never a box passed over on the way.
+            (Ok(sent), _) => self.note(&Ok(sent.proven.clone())),
+            // Not served: the last proof it reached; none (gateway, no box) leaves the panel as is.
+            (Err(_), Some(last)) => self.note(&last),
+            (Err(_), None) => {}
         }
+        result
     }
 
     async fn send_retrying(
         self: &Arc<Self>,
         body: &Map<String, Value>,
         hint: &[(String, String)],
+        proof: &Mutex<Option<Result<ProvenBox, ProxyError>>>,
     ) -> Result<Sent, ProxyError> {
         // Two separate allowances: one resend per box that changed (N67: after a reload every
         // box's kept proof can be stale at once, and the resend may go to another stale box; a
@@ -617,7 +681,7 @@ impl Engine {
         // BOX_TRIES of them; and one retry round.
         let (mut changed, mut retried, mut fresh) = (Vec::<Option<String>>::new(), false, false);
         loop {
-            match self.send_routed(body, hint, fresh).await {
+            match self.send_routed(body, hint, fresh, proof).await {
                 Err(e)
                     if BOX_CHANGED.contains(&e.code.as_str())
                         && changed.len() < BOX_TRIES
@@ -647,6 +711,7 @@ impl Engine {
         body: &Map<String, Value>,
         hint: &[(String, String)],
         fresh: bool,
+        proof: &Mutex<Option<Result<ProvenBox, ProxyError>>>,
     ) -> Result<Sent, ProxyError> {
         let model = body
             .get("model")
@@ -667,7 +732,7 @@ impl Engine {
                 continue;
             }
             seen.push(id.clone());
-            match self.send_to(&model, &id, &route, body, hint).await {
+            match self.send_to(&model, &id, &route, body, hint, proof).await {
                 Ok(sent) => return Ok(sent),
                 // This proxy won't use this kind of box (box trust, or no operator key pinned):
                 // nothing was sealed to it, so try the next box on the list.
@@ -719,8 +784,11 @@ impl Engine {
         route: &Route,
         body: &Map<String, Value>,
         hint: &[(String, String)],
+        proof: &Mutex<Option<Result<ProvenBox, ProxyError>>>,
     ) -> Result<Sent, ProxyError> {
-        let proven = self.box_for(model, server_id).await?;
+        let proven = self.box_for(model, server_id).await;
+        *lock(proof) = Some(proven.clone());
+        let proven = proven?;
         let mut token = route.token.clone();
         if token.is_some() && route.issued.elapsed() > TOKEN_FRESH {
             // A slow proof: the token may lapse in flight. A fresh one, if the box is still offered.

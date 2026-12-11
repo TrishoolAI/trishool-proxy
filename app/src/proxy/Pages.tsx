@@ -548,7 +548,7 @@ export function UsagePage({ view }: { view: View }) {
       <Card title="Usage history" desc={`${rows.length ? `${rows.length.toLocaleString()} records` : "No records"} · kept on this computer`} act={<button type="button" class="px-btn" onClick={() => act.exportUsage("csv")}><Icon.Download size={14} />Export CSV</button>}>
         {shown.length ? (
           <table class="px-table">
-            <thead><tr><th>Time</th><th>Agent</th><th>Model</th><th class="r">Tokens</th><th>Result</th></tr></thead>
+            <thead><tr><th>Time</th><th>Agent</th><th>Model</th><th class="r">Tokens</th><th>Result</th><th>Receipt ID</th></tr></thead>
             <tbody>
               {shown.map((r) => (
                 <tr class="px-tr" tabIndex={0} onClick={() => act.openReceipt(r.id)} onKeyDown={(e) => e.key === "Enter" && act.openReceipt(r.id)}>
@@ -557,6 +557,11 @@ export function UsagePage({ view }: { view: View }) {
                   <td class="px-mono px-model" style={{ fontSize: "12px" }} title={r.model}><span class="px-clamp">{soft(r.model)}</span></td>
                   <td class="r">{r.tokens.toLocaleString()}</td>
                   <td><State tone={RESULT[r.result][0]} text={RESULT[r.result][1]} /></td>
+                  <td>
+                    {r.receipt_id ? (
+                      <button type="button" class="px-icon px-icon--ghost" aria-label="Copy receipt ID" title={r.receipt_id} onClick={(e) => { e.stopPropagation(); act.copy(r.receipt_id!, "Receipt ID"); }} onKeyDown={(e) => e.stopPropagation()}><Icon.Copy size={14} /></button>
+                    ) : <span class="px-faint">—</span>}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -722,7 +727,7 @@ export function VerificationDialog({ v, failed, details, retry_at_ms, now_ms }: 
       }
     >
       {!data ? (
-        <Verdict ok={false} title="Not checked yet" sub="Turn on protection and the app checks the gateway's hardware proof before anything is sent." />
+        <Verdict ok={false} title="Not checked yet" sub="Each request proves its box's hardware before anything is sent to it. With protection on, press Verify again to check one box now." />
       ) : data.ok ? (
         <Verdict ok title="Verified" sub={`Checked ${when(data.checked_at_ms)}${data.valid_until_ms ? ` · valid until ${hm(data.valid_until_ms)}` : ""} · checks again on its own`} />
       ) : (
@@ -769,6 +774,9 @@ export function ReceiptDialog({ r, failed }: { r?: ReceiptModel; failed?: boolea
           ["Agent", agentName(data.agent)],
           ["Model", <span class="px-mono">{data.model}</span>],
           ["Tokens", `${data.in.toLocaleString()} in · ${data.out.toLocaleString()} out`],
+          ...(data.receipt_id
+            ? [["Receipt ID", <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}><span class="px-mono px-select-text">{data.receipt_id}</span><button type="button" class="px-icon px-icon--ghost" aria-label="Copy receipt ID" onClick={() => act.copy(data.receipt_id!, "Receipt ID")}><Icon.Copy size={14} /></button></span>] as [string, ComponentChildren]]
+            : []),
         ]}
       />
       {!errored && <CheckList checks={data.checks} />}

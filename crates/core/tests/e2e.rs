@@ -592,14 +592,13 @@ async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
     let (gw, url) = gateway().await;
     let p = protected(&url, lenient).await;
 
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
     let v = p.svc.verification().unwrap();
     assert!(v.ok);
     assert!(v.checks.iter().all(|c| c.ok == Some(true)));
     // The window never names boxes.
     assert!(!serde_json::to_string(&v).unwrap().contains("box-a1"));
-
-    let r = p.chat(false).await;
-    assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["x-trishool-receipt-verified"], "false");
     let answer: Value = r.json().await.unwrap();
     assert_eq!(answer["choices"][0]["message"]["content"], ANSWER);
@@ -629,6 +628,23 @@ async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
     for secret in [PROMPT, ANSWER, KEY, p.token.as_str()] {
         assert!(!written.contains(secret), "a file holds {secret:?}");
     }
+}
+
+#[tokio::test]
+async fn turning_on_is_not_tied_to_any_model_or_box() {
+    // 10 Dec demo: the key's first listed model had no box, and the app refused to turn on.
+    let (gw, url) = gateway().await;
+    lock(&gw.offer).clear();
+
+    let p = protected(&url, lenient).await;
+
+    // No route asked, no box proven at start: each request proves its own box.
+    assert_eq!(gw.routes.load(Ordering::SeqCst), 0);
+    assert_eq!(gw.attests.load(Ordering::SeqCst), 0);
+    assert!(p.svc.verification().is_none());
+    // A request with no box free is refused and nothing is sent.
+    assert_ne!(p.chat(false).await.status(), 200);
+    assert!(lock(&gw.sends).is_empty());
 }
 
 #[tokio::test]
@@ -773,6 +789,13 @@ async fn anthropic_messages_pass_the_receipt_id_through_and_add_no_comment() {
         assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID, "stream={stream}");
         let body = r.text().await.unwrap();
         assert!(!body.contains(CHECK_PREFIX), "{body}");
+        // The usage row keeps the receipt id, so it can be checked on the website.
+        let row = p.svc.usage(1, None).remove(0);
+        assert_eq!(
+            row.receipt_id.as_deref(),
+            Some(RECEIPT_ID),
+            "stream={stream}"
+        );
     }
 }
 
@@ -985,16 +1008,9 @@ async fn a_token_older_than_six_seconds_is_renewed_before_sending() {
 async fn a_box_with_the_wrong_software_is_never_sent_anything() {
     let (gw, url) = gateway().await;
     lock(&gw.bad).insert("box-a1".into());
-    let p = proxy(&url, lenient).await;
-    let snap = p.svc.start().await;
-    assert_eq!(snap.protection, Protection::Failed);
-    let problem = snap.problem.unwrap();
-    assert_eq!(problem.code, "verification_failed");
-    assert!(
-        problem.plain.contains("Nothing was sent"),
-        "{}",
-        problem.plain
-    );
+    let p = protected(&url, lenient).await;
+    let refused = p.chat(false).await;
+    assert_ne!(refused.status(), 200);
     let v = p.svc.verification().unwrap();
     assert!(!v.ok);
     assert_eq!(
@@ -1002,9 +1018,8 @@ async fn a_box_with_the_wrong_software_is_never_sent_anything() {
         Some(false),
         "the software check is the one that failed"
     );
-    let r = p.chat(false).await;
-    assert_eq!(r.status(), 503);
-    assert!(r.text().await.unwrap().contains("not_protected"));
+    // Asked again, still refused: the bad box is never sent anything.
+    assert_ne!(p.chat(false).await.status(), 200);
     assert!(lock(&gw.sends).is_empty());
 }
 
@@ -1203,6 +1218,8 @@ async fn a_operator_attested_box_is_proven_by_its_operator_card_and_shown_as_not
     operator_box(&gw);
     let p = protected(&url, pinned).await;
 
+    assert_eq!(p.chat(false).await.status(), 200);
+
     let v = p.svc.verification().unwrap();
     assert!(v.ok);
     assert!(!v.tee);
@@ -1213,15 +1230,6 @@ async fn a_operator_attested_box_is_proven_by_its_operator_card_and_shown_as_not
     assert!(v.checks[0].detail.starts_with("Not applicable"));
     assert_eq!(v.checks[3].ok, None);
     assert_eq!(gw.cards.load(Ordering::SeqCst), 1);
-
-    let snap = p.svc.snapshot();
-    assert_eq!(snap.boxes.len(), 1);
-    assert!(!snap.boxes[0].tee);
-    assert_eq!(snap.boxes[0].trust, "operator_attested");
-    assert_eq!(
-        snap.boxes[0].trust_label,
-        "operator-attested (proved by operator)"
-    );
 
     let r = p.chat(false).await;
     assert_eq!(r.status(), 200);
@@ -1243,13 +1251,13 @@ async fn a_operator_attested_box_is_proven_by_its_operator_card_and_shown_as_not
 async fn tee_only_refuses_a_operator_attested_box_before_anything_is_sealed() {
     let (gw, url) = gateway().await;
     operator_box(&gw);
-    let p = proxy(&url, |s| {
+    let p = protected(&url, |s| {
         pinned(s);
         s.box_trust = "tee_only".into();
     })
     .await;
-    let snap = p.svc.start().await;
-    assert_eq!(snap.protection, Protection::Failed);
+    let refused = p.chat(false).await;
+    assert_ne!(refused.status(), 200);
     let v = p.svc.verification().unwrap();
     assert_eq!(v.checks[0].ok, Some(false));
     assert!(
@@ -1270,20 +1278,20 @@ async fn tee_only_still_accepts_a_tee_box() {
         s.box_trust = "tee_only".into();
     })
     .await;
+    assert_eq!(p.chat(false).await.status(), 200);
     let v = p.svc.verification().unwrap();
     assert!(v.tee);
     assert_eq!(v.trust, "secure hardware (TEE)");
     assert!(v.checks.iter().all(|c| c.ok == Some(true)));
-    assert!(p.svc.snapshot().boxes[0].tee);
 }
 
 #[tokio::test]
 async fn without_a_pinned_operator_key_a_operator_attested_box_is_refused() {
     let (gw, url) = gateway().await;
     operator_box(&gw);
-    let p = proxy(&url, lenient).await;
-    let snap = p.svc.start().await;
-    assert_eq!(snap.protection, Protection::Failed);
+    let p = protected(&url, lenient).await;
+    let refused = p.chat(false).await;
+    assert_ne!(refused.status(), 200);
     let v = p.svc.verification().unwrap();
     assert!(
         v.checks[0].detail.contains("no valid operator key"),
@@ -1293,8 +1301,7 @@ async fn without_a_pinned_operator_key_a_operator_attested_box_is_refused() {
     // Nothing is learned from the network: the card is not even fetched.
     assert_eq!(gw.cards.load(Ordering::SeqCst), 0);
     assert!(lock(&gw.sends).is_empty());
-    let r = p.chat(false).await;
-    assert_eq!(r.status(), 503);
+    assert_ne!(p.chat(false).await.status(), 200);
     assert!(lock(&gw.sends).is_empty());
 }
 
@@ -1303,9 +1310,9 @@ async fn an_operator_card_signed_by_another_key_is_refused() {
     let (gw, url) = gateway().await;
     operator_box(&gw);
     *lock(&gw.card_seed) = Some([0x55; 32]);
-    let p = proxy(&url, pinned).await;
-    let snap = p.svc.start().await;
-    assert_eq!(snap.protection, Protection::Failed);
+    let p = protected(&url, pinned).await;
+    let refused = p.chat(false).await;
+    assert_ne!(refused.status(), 200);
     let v = p.svc.verification().unwrap();
     assert!(
         v.checks[0].detail.contains("operator card"),
@@ -1332,6 +1339,7 @@ async fn tee_only_passes_over_an_operator_box_on_the_route_list_to_a_tee_box() {
         s.box_trust = "tee_only".into();
     })
     .await;
+    assert_eq!(p.chat(false).await.status(), 200);
     let v = p.svc.verification().unwrap();
     assert!(v.tee);
     let r = p.chat(false).await;
@@ -1364,12 +1372,12 @@ async fn tee_only_passes_over_an_operator_box_on_the_gateways_409_list() {
 async fn tee_only_with_only_operator_boxes_offered_refuses_with_tee_only() {
     let (gw, url) = gateway().await;
     operator_box(&gw);
-    let p = proxy(&url, |s| {
+    let p = protected(&url, |s| {
         pinned(s);
         s.box_trust = "tee_only".into();
     })
     .await;
-    assert_eq!(p.svc.start().await.protection, Protection::Failed);
+    assert_ne!(p.chat(false).await.status(), 200);
     let v = p.svc.verification().unwrap();
     assert!(
         v.checks[0].detail.contains("TEE only"),
@@ -1399,6 +1407,7 @@ async fn all_accepts_a_tee_box() {
         s.box_trust = "all".into();
     })
     .await;
+    assert_eq!(p.chat(false).await.status(), 200);
     assert!(p.svc.verification().unwrap().tee);
     assert_eq!(p.chat(false).await.status(), 200);
 }
@@ -1412,6 +1421,7 @@ async fn all_accepts_an_operator_attested_box() {
         s.box_trust = "all".into();
     })
     .await;
+    assert_eq!(p.chat(false).await.status(), 200);
     assert!(!p.svc.verification().unwrap().tee);
     assert_eq!(p.chat(false).await.status(), 200);
     assert!(lock(&gw.sends).iter().all(|(b, _)| b == "opr-c3"));
@@ -1420,15 +1430,15 @@ async fn all_accepts_an_operator_attested_box() {
 #[tokio::test]
 async fn non_tee_only_refuses_a_tee_box_before_anything_is_sealed() {
     let (gw, url) = gateway().await;
-    let p = proxy(&url, |s| {
+    let p = protected(&url, |s| {
         pinned(s);
         s.box_trust = "non_tee_only".into();
     })
     .await;
-    let snap = p.svc.start().await;
-    assert_eq!(snap.protection, Protection::Failed);
-    let problem = snap.problem.unwrap();
-    assert!(problem.plain.contains("non-TEE only"), "{}", problem.plain);
+    let refused = p.chat(false).await;
+    assert_ne!(refused.status(), 200);
+    let answer = refused.text().await.unwrap();
+    assert!(answer.contains("non-TEE only"), "{answer}");
     let v = p.svc.verification().unwrap();
     assert_eq!(v.checks[0].ok, Some(false));
     assert!(
@@ -1452,6 +1462,7 @@ async fn non_tee_only_accepts_an_operator_attested_box() {
         s.box_trust = "non_tee_only".into();
     })
     .await;
+    assert_eq!(p.chat(false).await.status(), 200);
     let v = p.svc.verification().unwrap();
     assert!(!v.tee);
     assert_eq!(v.trust, "operator-attested (proved by operator)");
@@ -1468,6 +1479,7 @@ async fn non_tee_only_passes_over_a_tee_box_on_the_route_list_to_an_operator_box
         s.box_trust = "non_tee_only".into();
     })
     .await;
+    assert_eq!(p.chat(false).await.status(), 200);
     assert!(!p.svc.verification().unwrap().tee);
     let r = p.chat(false).await;
     assert_eq!(r.status(), 200);
@@ -1505,6 +1517,7 @@ async fn tee_only_and_non_tee_only_pick_opposite_boxes_from_the_same_list() {
                 s.box_trust = mode.into();
             })
             .await;
+            assert_eq!(p.chat(false).await.status(), 200);
             assert_eq!(
                 p.svc.verification().unwrap().tee,
                 want_tee,
@@ -1565,12 +1578,14 @@ async fn an_unknown_box_trust_refuses_every_box_and_says_so() {
 async fn changing_box_trust_reproves_with_the_new_rule() {
     let (gw, url) = gateway().await;
     let p = protected(&url, pinned).await;
+    assert_eq!(p.chat(false).await.status(), 200);
     assert!(p.svc.verification().unwrap().tee);
     let mut next = p.svc.inner().settings();
     next.box_trust = "non_tee_only".into();
-    let snap = p.svc.save_settings(next).await.unwrap();
-    assert_eq!(snap.protection, Protection::Failed);
-    assert!(lock(&gw.sends).is_empty());
+    p.svc.save_settings(next).await.unwrap();
+    // The proven TEE box is forgotten: under the new rule it is refused, nothing more is sent.
+    assert_ne!(p.chat(false).await.status(), 200);
+    assert_eq!(lock(&gw.sends).len(), 1);
 }
 
 async fn card_failure_detail(tweak: impl FnOnce(&Gw, &mut Settings)) -> String {
@@ -1578,14 +1593,14 @@ async fn card_failure_detail(tweak: impl FnOnce(&Gw, &mut Settings)) -> String {
     operator_box(&gw);
     let mut extra = Settings::default();
     tweak(&gw, &mut extra);
-    let p = proxy(&url, |s| {
+    let p = protected(&url, |s| {
         pinned(s);
         if !extra.platform_url.is_empty() {
             s.platform_url = extra.platform_url.clone();
         }
     })
     .await;
-    assert_eq!(p.svc.start().await.protection, Protection::Failed);
+    assert_ne!(p.chat(false).await.status(), 200);
     assert!(lock(&gw.sends).is_empty());
     p.svc.verification().unwrap().checks[0].detail.clone()
 }
@@ -1755,4 +1770,112 @@ async fn a_client_that_hangs_up_at_done_still_gets_its_receipt_checked_and_recor
     }
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].receipt, "verified");
+}
+
+// ---------------------------------------------------------------- what the privacy panel shows
+
+#[tokio::test]
+async fn the_panel_shows_each_requests_own_proof_not_a_passed_over_boxs_refusal() {
+    // Review of #12: no operator key pinned, route [operator box, TEE box]. Every request passes
+    // over the operator box and is served by the TEE box; the panel must say Verified each time.
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("opr-c3".into());
+    *lock(&gw.offer) = vec!["opr-c3".into(), "box-a1".into()];
+    let p = protected(&url, lenient).await;
+    for _ in 0..3 {
+        assert_eq!(p.chat(false).await.status(), 200);
+        let v = p.svc.verification().unwrap();
+        assert!(v.ok, "a served request shows its own passed proof");
+        assert!(v.tee);
+    }
+    assert!(lock(&gw.sends).iter().all(|(b, _)| b == "box-a1"));
+}
+
+#[tokio::test]
+async fn a_refused_requests_panel_keeps_the_time_it_was_refused() {
+    let (gw, url) = gateway().await;
+    lock(&gw.bad).insert("box-a1".into());
+    let p = protected(&url, lenient).await;
+    assert_ne!(p.chat(false).await.status(), 200);
+    let first = p.svc.verification().unwrap();
+    assert!(!first.ok);
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(
+        p.svc.verification().unwrap().checked_at_ms,
+        first.checked_at_ms,
+        "reading the panel again does not move its time"
+    );
+}
+
+#[tokio::test]
+async fn a_request_with_no_box_offered_proves_nothing_and_leaves_the_panel_alone() {
+    let (gw, url) = gateway().await;
+    lock(&gw.offer).clear();
+    let p = protected(&url, lenient).await;
+    assert_ne!(p.chat(false).await.status(), 200);
+    assert!(
+        p.svc.verification().is_none(),
+        "no box was offered, so no proof was refused"
+    );
+}
+
+#[tokio::test]
+async fn verify_again_proves_one_box_and_sends_nothing() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    assert!(p.svc.verification().is_none());
+    let snap = p.svc.verify_again().await;
+    assert_eq!(snap.protection, Protection::Protected);
+    assert!(p.svc.verification().unwrap().ok);
+    assert_eq!(gw.attests.load(Ordering::SeqCst), 1);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn verify_again_shows_a_refused_box_as_failed() {
+    let (gw, url) = gateway().await;
+    lock(&gw.bad).extend(["box-a1".into(), "box-b2".into()]);
+    let p = protected(&url, lenient).await;
+    p.svc.verify_again().await;
+    assert!(!p.svc.verification().unwrap().ok);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn probe_passes_only_when_a_box_is_proven() {
+    // It proves the first box this proxy may use that passes (both offered boxes bad = a fail).
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    assert!(p.svc.probe().await.is_ok());
+
+    let (gw2, url2) = gateway().await;
+    lock(&gw2.offer).clear();
+    let empty = protected(&url2, lenient).await;
+    assert!(
+        empty.svc.probe().await.is_err(),
+        "no box offered is not a pass"
+    );
+
+    let (gw3, url3) = gateway().await;
+    lock(&gw3.bad).extend(["box-a1".into(), "box-b2".into()]);
+    let bad = protected(&url3, lenient).await;
+    assert!(
+        bad.svc.probe().await.is_err(),
+        "wrong software is not a pass"
+    );
+    assert!(lock(&gw3.sends).is_empty());
+
+    let off = proxy(&url, lenient).await;
+    assert_eq!(off.svc.probe().await.unwrap_err().code, "not_protected");
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[test]
+fn a_receipt_id_is_kept_only_when_it_looks_like_one() {
+    use trishool_proxy_core::server::is_receipt_id;
+    assert!(is_receipt_id("rcpt_01HZX-abc"));
+    assert!(!is_receipt_id(""));
+    assert!(!is_receipt_id(&"a".repeat(129)));
+    assert!(!is_receipt_id("id with space"));
+    assert!(!is_receipt_id("id\"><script>"));
 }

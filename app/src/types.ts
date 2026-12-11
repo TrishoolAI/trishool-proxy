@@ -44,6 +44,8 @@ export interface UsageRecord {
   receipt_failed_step: string | null;
   /** "tee" | "operator_attested" | null (no box reached) */
   trust?: string | null;
+  /** The gateway's receipt id: checkable on the Trishool website. */
+  receipt_id?: string | null;
 }
 
 export interface BoxProof {

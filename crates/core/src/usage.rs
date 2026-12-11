@@ -225,6 +225,7 @@ mod tests {
             receipt: "verified".into(),
             receipt_failed_step: None,
             trust: None,
+            receipt_id: None,
         }
     }
 

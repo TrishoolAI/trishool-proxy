@@ -227,13 +227,23 @@ pub const RECEIPT_ID_HEADER: &str = "x-receipt-id";
 /// The comment line that ends a stream: `: trishool-receipt-check {json}\n\n`.
 pub const RECEIPT_CHECK_PREFIX: &str = ": trishool-receipt-check ";
 
-/// The gateway's `x-receipt-id`, read before the answer body is consumed.
+/// The gateway's `x-receipt-id`, read before the answer body is consumed. Kept only when it looks
+/// like an id (at most 128 of `A-Z a-z 0-9 _ -`); anything else is dropped, never stored.
 fn receipt_id_of(sent: &engine::Sent) -> Option<String> {
     sent.response
         .headers()
         .get(RECEIPT_ID_HEADER)
         .and_then(|v| v.to_str().ok())
+        .filter(|id| is_receipt_id(id))
         .map(str::to_owned)
+}
+
+pub fn is_receipt_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn with_receipt_id(mut r: Response, receipt_id: Option<&str>) -> Response {
@@ -270,6 +280,8 @@ struct Started {
     stream: bool,
     at: Instant,
     at_ms: u64,
+    /// The gateway's receipt id, once the answer's headers named one.
+    receipt_id: Option<String>,
 }
 
 impl Started {
@@ -306,6 +318,7 @@ impl Started {
             receipt: receipt.0.to_owned(),
             receipt_failed_step: receipt.1,
             trust: proven.map(|p| crate::engine::trust_word(p.trust).to_owned()),
+            receipt_id: self.receipt_id.clone(),
         });
         state.bump();
         tracing::info!(id = %self.id, agent = %self.agent, model = %self.model,
@@ -744,13 +757,14 @@ async fn chat(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let started = Started {
+    let mut started = Started {
         id: request_id(),
         agent,
         model: model.clone(),
         stream,
         at: Instant::now(),
         at_ms: now_ms(),
+        receipt_id: None,
     };
     let conversation = headers
         .get("x-trishool-conversation-id")
@@ -763,6 +777,7 @@ async fn chat(
         }
     };
     let receipt_id = receipt_id_of(&sent);
+    started.receipt_id = receipt_id.clone();
     if !stream {
         let r = match whole(&state, &engine, &started, sent).await {
             Ok((answer, verdict)) => {
@@ -856,13 +871,14 @@ async fn messages(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let started = Started {
+    let mut started = Started {
         id: request_id(),
         agent,
         model: model.clone(),
         stream: wants_stream,
         at: Instant::now(),
         at_ms: now_ms(),
+        receipt_id: None,
     };
     let sent = match send_chat(&state, &engine, body, None).await {
         Ok(s) => s,
@@ -874,6 +890,7 @@ async fn messages(
     // Header only on this route: the Anthropic stream gets no receipt-check comment (it has no
     // `data: [DONE]` to hash up to, and Anthropic clients have no use for it).
     let receipt_id = receipt_id_of(&sent);
+    started.receipt_id = receipt_id.clone();
     if !upstream_stream {
         let msg_id = format!("msg_{}", &started.id[4..]);
         let r = match whole(&state, &engine, &started, sent).await {

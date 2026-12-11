@@ -597,8 +597,20 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
     let mut boxes = json!([]);
     if good {
         let proved = svc.start().await;
-        let ok = proved.protection == Protection::Protected;
-        good &= step("Proof", ok, describe(&proved));
+        let on = proved.protection == Protection::Protected;
+        good &= step("Protection", on, describe(&proved));
+        // A pass means one real box was proven for a sealed model, as a request would prove it.
+        let probe = if on { Some(svc.probe().await) } else { None };
+        if let Some(probe) = &probe {
+            good &= step(
+                "Proof",
+                probe.is_ok(),
+                match probe {
+                    Ok(v) => format!("a box was proven: {}", v.summary),
+                    Err(p) => format!("no box could be proven: {} {}", p.plain, p.action),
+                },
+            );
+        }
         if let Some(v) = svc.verification() {
             for c in &v.checks {
                 if !j {
@@ -612,9 +624,10 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
             }
         }
         // Diagnostics only: the hardware this run proved. The window never shows these.
-        boxes = json!(proved.boxes);
+        let proven = svc.snapshot().boxes;
+        boxes = json!(proven);
         if !j {
-            for b in &proved.boxes {
+            for b in &proven {
                 println!(
                     "  {} {} · {} · TEE {} · {} GPU · TCB {} · card valid until {}",
                     b.short,
