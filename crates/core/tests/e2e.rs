@@ -93,6 +93,8 @@ struct Gw {
     no_receipt_id: AtomicBool,
     /// The signed receipt names another answer than the one sent: its hashes check fails.
     receipt_for_other_answer: AtomicBool,
+    /// The signed receipt's served label says operator-attested, whatever the proof was.
+    receipt_says_operator: AtomicBool,
     /// The stream breaks: a `failed` line with this code after the first piece.
     stream_fails_with: Mutex<Option<String>>,
 }
@@ -292,7 +294,12 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
             } else {
                 ANSWER
             };
-            signed_receipt(&id, &plaintext, &blob, text)
+            let served = if gw.receipt_says_operator.load(Ordering::SeqCst) {
+                json!({"zdr": true, "tee": "none", "trust": "operator_attested", "sealed": true})
+            } else {
+                json!({"zdr": true, "tee": "tdx+h100-cc", "trust": "hardware", "sealed": true})
+            };
+            signed_receipt(&id, &plaintext, &blob, text, served)
         } else {
             Value::Null
         };
@@ -336,7 +343,13 @@ async fn gw_attestation(Path(id): Path<String>) -> Response {
 }
 
 /// A box-signed v2 receipt for this sealed request and an answer with `text`.
-fn signed_receipt(server_id: &str, plaintext: &[u8], blob: &[u8], text: &str) -> Value {
+fn signed_receipt(
+    server_id: &str,
+    plaintext: &[u8],
+    blob: &[u8],
+    text: &str,
+    served: Value,
+) -> Value {
     let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
     let opened: Value = serde_json::from_slice(plaintext).unwrap();
     let response_pk = STANDARD
@@ -355,7 +368,7 @@ fn signed_receipt(server_id: &str, plaintext: &[u8], blob: &[u8], text: &str) ->
         "req_sha256": sha(plaintext),
         "resp_sha256": trishool_receipts::answer_sha256(text, None).unwrap(),
         "caller": null,
-        "served": {"zdr": true, "tee": "tdx+h100-cc", "trust": "hardware", "sealed": true},
+        "served": served,
         "box": {"server_id": server_id, "box_release_id": "r1", "attestation_id": proof_id()},
         "session_id": format!("sha256:{}", proof_id()),
         "workload_keyset_digest": null,
@@ -752,6 +765,27 @@ async fn a_stream_ends_with_the_receipt_check_after_done_and_hashes_what_was_sen
     let mut changed = before.as_bytes().to_vec();
     changed[10] ^= 1;
     assert_ne!(check["stream_sha256"], sha_hex(&changed));
+}
+
+// VarKrishin, 12 Dec 2026: the proxy stays a proxy. Its one trust check is that the key it seals
+// to belongs to a proven box; the proxy adds no served-label step of its own. (The shared receipt
+// checker, crates/receipts N36, still reads served.trust in its quote step.)
+#[tokio::test]
+async fn the_proxy_adds_no_served_label_check_of_its_own() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    gw.receipt_says_operator.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+
+    let body = p.chat(true).await.text().await.unwrap();
+    let (_, check) = split_check(&body);
+
+    let steps = check["steps"].as_array().expect("steps");
+    assert!(
+        steps.iter().all(|s| s["step"] != "receipt_trust_mismatch"),
+        "{check}"
+    );
+    assert_ne!(check["failed_step"], "receipt_trust_mismatch", "{check}");
 }
 
 #[tokio::test]
