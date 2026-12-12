@@ -1142,10 +1142,13 @@ fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
         if operator_attested { "box" } else { "hardware" }
     );
     // The receipt checker's step names, mapped to the four plain checks.
-    let trust_mismatch =
-        r.receipt_failed_step.as_deref() == Some(crate::server::TRUST_MISMATCH_STEP);
+    let box_mismatch = r
+        .receipt_failed_step
+        .as_deref()
+        .filter(|s| crate::server::is_box_mismatch_step(s))
+        .map(box_mismatch_detail);
     let failed_at = r.receipt_failed_step.as_deref().map(|s| match s {
-        crate::server::TRUST_MISMATCH_STEP => 0,
+        s if crate::server::is_box_mismatch_step(s) => 0,
         s if s.contains("sign") || s.contains("key") || s.contains("attest") => 0,
         s if s.contains("request") || s.contains("nonce") => 1,
         s if s.contains("response") || s.contains("answer") || s.contains("hash") => 2,
@@ -1164,11 +1167,7 @@ fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
             match failed_at {
                 Some(at) if i == at => CheckView {
                     title: (*t).into(),
-                    detail: if trust_mismatch {
-                        "The receipt claims a different kind of box (secure hardware or operator-attested) than the one the app proved.".into()
-                    } else {
-                        failure_detail(i)
-                    },
+                    detail: box_mismatch.map_or_else(|| failure_detail(i), str::to_owned),
                     ok: Some(false),
                 },
                 Some(at) if i > at => CheckView {
@@ -1189,6 +1188,20 @@ fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
             }
         })
         .collect()
+}
+
+/// The plain words for a receipt that describes another box than the one the app proved.
+fn box_mismatch_detail(step: &str) -> &'static str {
+    match step {
+        crate::server::TEE_MISMATCH_STEP => {
+            "The receipt names a different TEE than the one the app proved."
+        }
+        crate::server::GPU_UNPROVEN_STEP => "The receipt claims a GPU, but the box proved none.",
+        crate::server::GPU_HIDDEN_STEP => "The receipt hides the box's GPUs.",
+        _ => {
+            "The receipt claims a different kind of box (secure hardware or operator-attested) than the one the app proved."
+        }
+    }
 }
 
 fn failure_detail(i: usize) -> String {
@@ -1219,6 +1232,33 @@ mod tests {
         assert_eq!(c[0].ok, Some(false));
         assert!(c[0].detail.contains("kind of box"), "{}", c[0].detail);
         assert_eq!(c[1].ok, None);
+    }
+
+    fn failed_at(step: &str) -> Vec<CheckView> {
+        let r: UsageRecord = serde_json::from_value(serde_json::json!({
+            "id": "r1", "at_ms": 0, "agent": "a", "model": "m", "box_id": "b", "stream": false,
+            "prompt_tokens": 1, "completion_tokens": 1, "latency_ms": 1, "status": "ok",
+            "error_code": null, "receipt": "failed", "receipt_failed_step": step, "trust": "tee"
+        }))
+        .expect("record");
+        receipt_checks(&r)
+    }
+
+    #[test]
+    fn a_receipt_naming_another_tee_or_gpu_fails_the_signed_by_check_with_its_own_words() {
+        for (step, words) in [
+            (crate::server::TEE_MISMATCH_STEP, "different TEE"),
+            (
+                crate::server::GPU_UNPROVEN_STEP,
+                "claims a GPU, but the box proved none",
+            ),
+            (crate::server::GPU_HIDDEN_STEP, "hides the box's GPUs"),
+        ] {
+            let c = failed_at(step);
+            assert_eq!(c[0].ok, Some(false), "{step}");
+            assert!(c[0].detail.contains(words), "{step}: {}", c[0].detail);
+            assert_eq!(c[1].ok, None, "{step}");
+        }
     }
 
     fn tee_box(variant: &str, gpus: usize) -> ProvenBox {
