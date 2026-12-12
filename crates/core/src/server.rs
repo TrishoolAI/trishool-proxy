@@ -384,146 +384,50 @@ fn lines(response: reqwest::Response) -> impl Stream<Item = Result<Value, String
 /// The receipt step added when the receipt's `served.trust` / `served.tee` disagree with how this
 /// proxy proved the box. A non-TEE box never passes as TEE, and the other way round.
 pub const TRUST_MISMATCH_STEP: &str = "receipt_trust_mismatch";
-/// The CPU part of `served.tee` names another TEE than the `tee_variant` this proxy proved
-/// (legacy `tdx` matches any variant ending in `tdx`).
-pub const TEE_MISMATCH_STEP: &str = "receipt_tee_mismatch";
-/// `served.tee` claims a GPU (`+…`), but the box this proxy proved has no GPU.
-pub const GPU_UNPROVEN_STEP: &str = "receipt_gpu_unproven";
-/// `served.tee` claims no GPU, but the box this proxy proved has GPUs.
-pub const GPU_HIDDEN_STEP: &str = "receipt_gpu_hidden";
 
-/// `true` for any step that says the receipt describes another box than the one proved.
-pub fn is_box_mismatch_step(step: &str) -> bool {
-    [
-        TRUST_MISMATCH_STEP,
-        TEE_MISMATCH_STEP,
-        GPU_UNPROVEN_STEP,
-        GPU_HIDDEN_STEP,
-    ]
-    .contains(&step)
-}
-
-/// Why a receipt disagrees with the box this proxy proved: the step that fails, and its words.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Mismatch {
-    pub step: &'static str,
-    pub why: String,
-}
-
-impl Mismatch {
-    fn new(step: &'static str, why: impl Into<String>) -> Self {
-        Self {
-            step,
-            why: why.into(),
-        }
-    }
-}
-
-/// The proven box has GPUs: a GPU count above 0, or any GPU proof (`boot_record`, `nras`, …).
-fn gpus_proven(facts: &Value) -> bool {
-    let count = |k: &str| facts.get(k).and_then(Value::as_u64).unwrap_or(0);
-    let proof = facts.get("gpu_proof").and_then(Value::as_str);
-    count("gpu_count") > 0 || count("gpus") > 0 || proof.is_some_and(|p| p != "none")
-}
-
-/// The CPU part of `served.tee` names the proven variant: equal, or legacy `tdx` for any
-/// variant ending in `tdx`.
-fn cpu_matches(cpu: &str, proven: &str) -> bool {
-    cpu == proven || (cpu == "tdx" && proven.ends_with("tdx"))
-}
-
-/// Why the receipt's claimed box disagrees with the proof, if it does. `facts` are the facts this
-/// proxy proved for the box (`cpu_tee`, `gpus`, `gpu_count`, `gpu_proof`).
-/// - An operator-proven box must sign `trust` "operator_attested" and `tee` "none" (missing or
-///   unknown = mismatch); nothing else is checked for it.
-/// - A TEE-proven box must not sign either. If it signs a `tee` label `<cpu>` or `<cpu>+<gpu>`:
-///   `<cpu>` must match the proven `tee_variant` (a proof with no variant fails closed); `+` (a
-///   GPU claim) needs proven GPUs; no `+` while GPUs were proven fails too.
-/// - A receipt with no `served.tee` (v1, older boxes) is left as it was for a TEE box.
+/// Why the receipt's claimed trust disagrees with the proof, if it does. An operator-proven box
+/// must sign `trust` "operator_attested" and `tee` "none" (missing or unknown = mismatch); a
+/// TEE-proven box must not sign either (a receipt with no `served` block is left as it was).
 pub(crate) fn receipt_trust_mismatch(
     proven: trishool_attest::Trust,
-    facts: &Value,
     receipt: &Value,
-) -> Option<Mismatch> {
+) -> Option<&'static str> {
     let served = |k: &str| {
         receipt
             .pointer(&format!("/served/{k}"))
             .and_then(Value::as_str)
     };
     let (tee, trust) = (served("tee"), served("trust"));
-    if !proven.is_tee() {
-        return (trust != Some("operator_attested") || tee != Some("none")).then(|| {
-            Mismatch::new(
-                TRUST_MISMATCH_STEP,
-                "The receipt doesn't say operator-attested with no TEE, but the app proved an operator-attested box.",
-            )
-        });
-    }
-    if trust == Some("operator_attested") || tee == Some("none") {
-        return Some(Mismatch::new(
-            TRUST_MISMATCH_STEP,
+    if proven.is_tee() {
+        (trust == Some("operator_attested") || tee == Some("none")).then_some(
             "The receipt says an operator-attested box (no TEE) answered, but the app proved secure hardware.",
-        ));
-    }
-    let tee = tee?;
-    let (cpu, claims_gpu) = match tee.split_once('+') {
-        Some((cpu, _)) => (cpu, true),
-        None => (tee, false),
-    };
-    let variant = facts
-        .get("cpu_tee")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty() && *v != "none");
-    match variant {
-        Some(v) if cpu_matches(cpu, v) => {}
-        Some(v) => {
-            return Some(Mismatch::new(
-                TEE_MISMATCH_STEP,
-                format!("The receipt names TEE \"{cpu}\", but the app proved \"{v}\"."),
-            ));
-        }
-        None => {
-            return Some(Mismatch::new(
-                TEE_MISMATCH_STEP,
-                format!(
-                    "The receipt names TEE \"{cpu}\", but the app's proof names no TEE variant."
-                ),
-            ));
-        }
-    }
-    match (claims_gpu, gpus_proven(facts)) {
-        (true, false) => Some(Mismatch::new(
-            GPU_UNPROVEN_STEP,
-            "The receipt claims a GPU, but the box proved none.",
-        )),
-        (false, true) => Some(Mismatch::new(
-            GPU_HIDDEN_STEP,
-            "The receipt hides the box's GPUs.",
-        )),
-        _ => None,
+        )
+    } else {
+        (trust != Some("operator_attested") || tee != Some("none")).then_some(
+            "The receipt doesn't say operator-attested with no TEE, but the app proved an operator-attested box.",
+        )
     }
 }
 
-/// Adds a failed step when the receipt's claimed box disagrees with the proof (an earlier failure
+/// Adds a failed trust step when the receipt's trust disagrees with the proof (an earlier failure
 /// stays the first one).
 pub(crate) fn with_trust_check(
     mut steps: Vec<trishool_receipts::StepResult>,
     proven: trishool_attest::Trust,
-    facts: &Value,
     receipt: &Value,
 ) -> Vec<trishool_receipts::StepResult> {
-    if let Some(m) = receipt_trust_mismatch(proven, facts, receipt) {
+    if let Some(why) = receipt_trust_mismatch(proven, receipt) {
         let status = if steps.iter().any(|s| s.status == "failed") {
             "not_run"
         } else {
             "failed"
         };
         steps.push(trishool_receipts::StepResult {
-            step: m.step.into(),
+            step: TRUST_MISMATCH_STEP.into(),
             title: "Same kind of box as the one proved".into(),
             status: status.into(),
             detail: if status == "failed" {
-                m.why
+                why.into()
             } else {
                 "Not checked: an earlier check failed.".into()
             },
@@ -613,7 +517,7 @@ async fn check_receipt(
         Some(&sent),
         &engine.allowed_compose(),
     );
-    let steps = with_trust_check(steps, proven.trust, &proven.facts, receipt);
+    let steps = with_trust_check(steps, proven.trust, receipt);
     let failed = steps
         .iter()
         .find(|s| s.status == "failed")
@@ -1055,36 +959,14 @@ mod trust_tests {
         json!({"v": 2, "served": {"zdr": true, "sealed": true, "tee": tee, "trust": trust}})
     }
 
-    fn hw(tee: &str) -> Value {
-        v2(json!(tee), json!("hardware"))
-    }
-
-    /// The facts a TEE proof states: its `tee_variant` and how many GPUs it proved.
-    fn tee_facts(variant: &str, gpus: u64) -> Value {
-        let (gpus_fact, proof) = if gpus == 0 {
-            (json!("none"), "none")
-        } else {
-            (json!(gpus), "boot_record")
-        };
-        json!({"cpu_tee": variant, "tee_variant": variant, "gpus": gpus_fact,
-            "gpu_count": gpus, "gpu_proof": proof, "tee": true, "trust": "tee"})
-    }
-
-    fn operator_facts() -> Value {
-        json!({"cpu_tee": "none", "gpus": 2, "gpu_count": 2, "gpu_proof": "self_report",
-            "tee": false, "trust": "operator_attested"})
-    }
-
-    fn step_of(trust: Trust, facts: &Value, receipt: &Value) -> Option<&'static str> {
-        receipt_trust_mismatch(trust, facts, receipt).map(|m| m.step)
-    }
-
     #[test]
     fn an_operator_proven_box_must_sign_operator_attested_and_no_tee() {
-        let (op, f) = (Trust::OperatorAttested, operator_facts());
-        assert!(step_of(op, &f, &v2(json!("none"), json!("operator_attested"))).is_none());
+        let op = Trust::OperatorAttested;
+        assert!(
+            receipt_trust_mismatch(op, &v2(json!("none"), json!("operator_attested"))).is_none()
+        );
         for bad in [
-            hw("tdx+h100-cc"),
+            v2(json!("tdx+h100-cc"), json!("hardware")),
             v2(json!("none"), json!("hardware")),
             v2(json!("tdx+h100-cc"), json!("operator_attested")),
             v2(json!("none"), json!("something_new")),
@@ -1092,189 +974,44 @@ mod trust_tests {
             json!({"v": 2}),
             json!({"v": 1, "attestation_id": "a"}),
         ] {
-            assert_eq!(step_of(op, &f, &bad), Some(TRUST_MISMATCH_STEP), "{bad}");
+            assert!(receipt_trust_mismatch(op, &bad).is_some(), "{bad}");
         }
     }
 
     #[test]
     fn a_tee_proven_box_must_not_sign_operator_attested_or_no_tee() {
-        let (tee, f) = (Trust::Tee, tee_facts("dstack-gcp-tdx", 8));
-        assert!(step_of(tee, &f, &hw("tdx+h100-cc")).is_none());
+        let tee = Trust::Tee;
+        assert!(
+            receipt_trust_mismatch(tee, &v2(json!("tdx+h100-cc"), json!("hardware"))).is_none()
+        );
         // v1 receipts and older boxes carry no served block: unchanged for TEE boxes.
-        assert!(step_of(tee, &f, &json!({"v": 1})).is_none());
+        assert!(receipt_trust_mismatch(tee, &json!({"v": 1})).is_none());
         for bad in [
             v2(json!("none"), json!("operator_attested")),
             v2(json!("tdx+h100-cc"), json!("operator_attested")),
             v2(json!("none"), json!("hardware")),
         ] {
-            assert_eq!(step_of(tee, &f, &bad), Some(TRUST_MISMATCH_STEP), "{bad}");
+            assert!(receipt_trust_mismatch(tee, &bad).is_some(), "{bad}");
         }
-    }
-
-    /// VarKrishin's receipt: a Phala CPU box (0 GPUs proven) signed the legacy `tdx+h100-cc`.
-    #[test]
-    fn a_legacy_gpu_label_from_a_box_that_proved_no_gpu_is_refused() {
-        let m = receipt_trust_mismatch(Trust::Tee, &tee_facts("dstack-tdx", 0), &hw("tdx+h100-cc"))
-            .expect("refused");
-        assert_eq!(m.step, GPU_UNPROVEN_STEP);
-        assert_eq!(m.why, "The receipt claims a GPU, but the box proved none.");
-    }
-
-    #[test]
-    fn a_cpu_label_matching_a_cpu_only_box_passes() {
-        assert!(step_of(Trust::Tee, &tee_facts("dstack-tdx", 0), &hw("dstack-tdx")).is_none());
-        assert!(
-            step_of(
-                Trust::Tee,
-                &tee_facts("dstack-gcp-tdx", 0),
-                &hw("dstack-gcp-tdx")
-            )
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn a_gpu_label_matching_a_box_that_proved_gpus_passes() {
-        let f = tee_facts("dstack-gcp-tdx", 8);
-        assert!(step_of(Trust::Tee, &f, &hw("dstack-gcp-tdx+nvidia-cc")).is_none());
-    }
-
-    #[test]
-    fn a_label_that_hides_proven_gpus_is_refused() {
-        let f = tee_facts("dstack-gcp-tdx", 8);
-        let m = receipt_trust_mismatch(Trust::Tee, &f, &hw("dstack-gcp-tdx")).expect("refused");
-        assert_eq!(m.step, GPU_HIDDEN_STEP);
-        assert_eq!(m.why, "The receipt hides the box's GPUs.");
-        // Legacy bare `tdx` hides them too.
-        assert_eq!(step_of(Trust::Tee, &f, &hw("tdx")), Some(GPU_HIDDEN_STEP));
-    }
-
-    #[test]
-    fn a_label_naming_another_tee_variant_is_refused() {
-        for (proven, label) in [
-            ("dstack-tdx", "dstack-gcp-tdx"),
-            ("dstack-gcp-tdx", "dstack-tdx"),
-            ("dstack-gcp-tdx", "dstack-gcp-tdx-x"),
-            ("dstack-gcp-tdx", "sev-snp+nvidia-cc"),
-            ("dstack-gcp-tdx", "+nvidia-cc"),
-            ("dstack-gcp-tdx", ""),
-        ] {
-            let f = tee_facts(proven, 8);
-            let label = if label.contains('+') || label.is_empty() {
-                label.to_owned()
-            } else {
-                format!("{label}+nvidia-cc")
-            };
-            let m = receipt_trust_mismatch(Trust::Tee, &f, &hw(&label)).expect(&label);
-            assert_eq!(m.step, TEE_MISMATCH_STEP, "{proven} vs {label}");
-            assert!(m.why.contains(proven), "{}", m.why);
-        }
-        // The CPU check comes first: wrong variant and no GPUs reads as a TEE mismatch.
-        assert_eq!(
-            step_of(
-                Trust::Tee,
-                &tee_facts("dstack-tdx", 0),
-                &hw("dstack-gcp-tdx+nvidia-cc")
-            ),
-            Some(TEE_MISMATCH_STEP)
-        );
-    }
-
-    #[test]
-    fn a_tee_box_whose_proof_names_no_variant_fails_closed() {
-        let f = json!({"cpu_tee": "none", "gpus": "none", "gpu_count": 0, "tee": true});
-        assert_eq!(
-            step_of(Trust::Tee, &f, &hw("dstack-tdx")),
-            Some(TEE_MISMATCH_STEP)
-        );
-        assert_eq!(
-            step_of(Trust::Tee, &json!({}), &hw("tdx")),
-            Some(TEE_MISMATCH_STEP)
-        );
-    }
-
-    #[test]
-    fn a_legacy_label_matches_any_tdx_variant_when_gpus_were_proven() {
-        for variant in ["dstack-tdx", "dstack-gcp-tdx", "dstack-acme-tdx"] {
-            let f = tee_facts(variant, 1);
-            assert!(
-                step_of(Trust::Tee, &f, &hw("tdx+h100-cc")).is_none(),
-                "{variant}"
-            );
-        }
-        // ...but never a variant that isn't TDX.
-        let f = tee_facts("dstack-sev-snp", 1);
-        assert_eq!(
-            step_of(Trust::Tee, &f, &hw("tdx+h100-cc")),
-            Some(TEE_MISMATCH_STEP)
-        );
-    }
-
-    #[test]
-    fn any_gpu_proof_counts_as_proven_gpus() {
-        // gpus stated as a count, with no gpu_count field (older facts).
-        let f = json!({"cpu_tee": "dstack-tdx", "gpus": 2, "tee": true});
-        assert!(step_of(Trust::Tee, &f, &hw("dstack-tdx+nvidia-cc")).is_none());
-        assert_eq!(
-            step_of(Trust::Tee, &f, &hw("dstack-tdx")),
-            Some(GPU_HIDDEN_STEP)
-        );
-        // a GPU proof kind on its own.
-        let f = json!({"cpu_tee": "dstack-tdx", "gpu_proof": "nras", "tee": true});
-        assert_eq!(
-            step_of(Trust::Tee, &f, &hw("dstack-tdx")),
-            Some(GPU_HIDDEN_STEP)
-        );
     }
 
     #[test]
     fn a_mismatch_fails_the_steps_with_its_own_step() {
-        let passed = || {
-            vec![trishool_receipts::StepResult {
-                step: "format".into(),
-                title: "t".into(),
-                status: "passed".into(),
-                detail: "d".into(),
-            }]
-        };
+        let passed = vec![trishool_receipts::StepResult {
+            step: "format".into(),
+            title: "t".into(),
+            status: "passed".into(),
+            detail: "d".into(),
+        }];
         let steps = with_trust_check(
-            passed(),
+            passed,
             Trust::OperatorAttested,
-            &operator_facts(),
-            &hw("tdx+h100-cc"),
+            &v2(json!("tdx+h100-cc"), json!("hardware")),
         );
         assert!(!trishool_receipts::is_verified(&steps));
         let last = steps.last().unwrap();
         assert_eq!(last.step, TRUST_MISMATCH_STEP);
         assert_eq!(last.status, "failed");
-
-        let steps = with_trust_check(
-            passed(),
-            Trust::Tee,
-            &tee_facts("dstack-tdx", 0),
-            &hw("tdx+h100-cc"),
-        );
-        assert!(!trishool_receipts::is_verified(&steps));
-        let last = steps.last().unwrap();
-        assert_eq!(last.step, GPU_UNPROVEN_STEP);
-        assert_eq!(last.status, "failed");
-        assert_eq!(
-            last.detail,
-            "The receipt claims a GPU, but the box proved none."
-        );
-    }
-
-    #[test]
-    fn every_box_mismatch_step_is_known_as_one() {
-        for s in [
-            TRUST_MISMATCH_STEP,
-            TEE_MISMATCH_STEP,
-            GPU_UNPROVEN_STEP,
-            GPU_HIDDEN_STEP,
-        ] {
-            assert!(is_box_mismatch_step(s), "{s}");
-        }
-        assert!(!is_box_mismatch_step("signature"));
     }
 }
 
