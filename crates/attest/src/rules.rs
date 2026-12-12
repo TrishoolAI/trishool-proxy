@@ -505,7 +505,11 @@ mod tests {
 
     /// The real attestation with its quote's TD attributes byte set to `value`.
     fn real_with_attributes(value: u8) -> String {
-        let mut doc = attestation(REAL_ATTESTATION.trim()).expect("decodes");
+        with_attributes(REAL_ATTESTATION, value)
+    }
+
+    fn with_attributes(attestation_hex: &str, value: u8) -> String {
+        let mut doc = attestation(attestation_hex.trim()).expect("decodes");
         let rmpv::Value::Map(top) = &mut doc else {
             panic!("map")
         };
@@ -559,5 +563,103 @@ mod tests {
         );
         // Other attribute bits are not the debug bit.
         check_quote(&real_with_attributes(0x10), &real_report()).expect("not debug");
+    }
+
+    // VarKrishin's Phala CPU box 01a26a6d, 12 Dec 2026: its public evidence record on api-dev
+    // (attestation d6a5667b…). dstack-0.6.6, Phala bare-metal TDX, no GPU.
+    const PHALA_ATTESTATION: &str =
+        include_str!("../tests/fixtures/phala-tdx-cpu-12dec.attestation.hex");
+    const PHALA_REPORT: &str =
+        include_str!("../tests/fixtures/phala-tdx-cpu-12dec.report_data.hex");
+    const PHALA_VERIFIER: &str =
+        include_str!("../tests/fixtures/phala-tdx-cpu-12dec.verifier.json");
+
+    fn phala_report() -> [u8; 32] {
+        hex::decode(PHALA_REPORT.trim())
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes")
+    }
+
+    fn phala_answer() -> Value {
+        serde_json::from_str(PHALA_VERIFIER).expect("json")
+    }
+
+    /// The release the box ran, read from dstack-verifier's own answer.
+    fn phala_release() -> ApprovedRelease {
+        let details = &phala_answer()["details"];
+        let text = |v: &Value| v.as_str().expect("text").to_owned();
+        ApprovedRelease {
+            os_image_hash: text(&details["app_info"]["os_image_hash"]),
+            compose_hashes: vec![text(&details["app_info"]["compose_hash"])],
+            app_id: text(&details["app_info"]["app_id"]),
+            key_provider_id: text(&details["key_provider"]["id"]),
+            tee_variants: vec![],
+            tcb_statuses: vec!["UpToDate".into()],
+        }
+    }
+
+    #[test]
+    fn the_real_phala_cpu_box_passes_as_tdx_with_no_gpus() {
+        check_cpu(&phala_answer(), &phala_report(), &phala_release()).expect("cpu rules");
+        check_quote(PHALA_ATTESTATION.trim(), &phala_report()).expect("quote");
+        assert!(!gpus_measured(PHALA_ATTESTATION.trim()).expect("event log"));
+    }
+
+    #[test]
+    fn the_real_phala_box_is_refused_for_another_key() {
+        let other = [7u8; 32];
+
+        assert_eq!(
+            check_quote(PHALA_ATTESTATION.trim(), &other)
+                .unwrap_err()
+                .code,
+            "report_data_mismatch"
+        );
+        assert_eq!(
+            check_cpu(&phala_answer(), &other, &phala_release())
+                .unwrap_err()
+                .code,
+            "report_data_mismatch"
+        );
+    }
+
+    #[test]
+    fn the_real_phala_box_in_debug_mode_is_refused() {
+        let debug = with_attributes(PHALA_ATTESTATION, 0x01);
+
+        assert_eq!(
+            check_quote(&debug, &phala_report()).unwrap_err().code,
+            "debug_td"
+        );
+    }
+
+    #[test]
+    fn the_real_phala_box_on_a_release_not_allowed_is_refused() {
+        type Change = fn(&mut ApprovedRelease);
+        let cases: [(Change, &str); 5] = [
+            (
+                |r| r.compose_hashes = vec!["c0".repeat(32)],
+                "wrong_compose",
+            ),
+            (|r| r.os_image_hash = "00".repeat(32), "wrong_os_image"),
+            (|r| r.app_id = "a1".repeat(20), "wrong_app_id"),
+            (
+                |r| r.key_provider_id = "ee".repeat(33),
+                "wrong_key_provider",
+            ),
+            (
+                |r| r.tee_variants = vec!["dstack-gcp-tdx".into()],
+                "wrong_tee",
+            ),
+        ];
+        for (change, code) in cases {
+            let mut release = phala_release();
+            change(&mut release);
+
+            let refused = check_cpu(&phala_answer(), &phala_report(), &release).unwrap_err();
+
+            assert_eq!(refused.code, code);
+        }
     }
 }
