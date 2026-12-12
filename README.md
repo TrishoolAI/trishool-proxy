@@ -9,11 +9,12 @@ talk to a **Local API** on your computer. For every request the proxy:
  your tool ──► Local API (local token) ──► ask the Trishool gateway for a route
                                        ──► prove that hardware is genuine and runs the approved release
                                        ──► seal the request so only that hardware can open it
-                                       ──► send; open the sealed answer here; check its signed receipt
+                                       ──► send; open the sealed answer here; pass its signed receipt on
 ```
 
 Trishool's gateway carries the sealed bytes but can't read them. If anything can't be proven,
-nothing is sent: there is no fallback to plain requests.
+nothing is sent: there is no fallback to plain requests. The proxy doesn't check receipts: each
+answer carries its signed receipt and `x-receipt-id`, checked on the Trishool website or by you.
 
 Three ways to run it, one core:
 
@@ -40,7 +41,7 @@ trishool-proxy token show --reveal       # the local token your tools use
 | `token show [--reveal] [--agent ID]`, `token rotate` | The local token; rotating updates connected agents |
 | `models` | Models your key can use; only sealed ones work |
 | `usage`, `usage export [PATH] --format csv\|json`, `usage clear --yes` | History: counts only, never content |
-| `receipt ID` | One request's signed receipt and its checks |
+| `receipt ID` | One request's signed receipt, as the box signed it |
 | `agents list`, `agents connect ID [--model M] [--dry-run] [--revision R]`, `agents disconnect ID` | Point coding agents at the proxy, each with its own token |
 | `doctor` | Every step, and proves one box for a sealed model (sends nothing): fails if none can be proven |
 | `settings show`, `settings set KEY VALUE`, `settings reset` | Settings (`--json` everywhere) |

@@ -126,9 +126,7 @@ export function State({ tone, text }: { tone: "ok" | "wait" | "bad" | "off"; tex
   );
 }
 const RESULT: Record<Recent["result"], [tone: "ok" | "wait" | "bad", text: string]> = {
-  protected: ["ok", "Protected"],
-  checking: ["wait", "Checking"],
-  failed: ["bad", "Not verified"],
+  sealed: ["ok", "Sealed"],
   error: ["bad", "Failed"],
 };
 
@@ -283,7 +281,7 @@ function Session({ view }: { view: View }) {
       <div class="px-stats">
         <div class="px-stat"><span>Requests</span><b>{active ? s.requests.toLocaleString() : "—"}</b></div>
         <div class="px-stat"><span>Tokens</span><b>{active ? tokens(s.tokens) : "—"}</b></div>
-        <div class="px-stat"><span>Verified</span><b>{active && s.protected_pct !== null ? `${s.protected_pct}%` : "—"}</b></div>
+        <div class="px-stat"><span>Failed</span><b>{active ? s.errors.toLocaleString() : "—"}</b></div>
       </div>
     </Card>
   );
@@ -496,8 +494,6 @@ export function UsagePage({ view }: { view: View }) {
   const tin = rows.reduce((n, r) => n + r.in, 0);
   const tout = rows.reduce((n, r) => n + r.out, 0);
   const answered = rows.length - failed;
-  const verified = rows.filter((r) => r.result === "protected").length;
-  const pct = answered ? Math.floor((verified / answered) * 100) : null;
 
   // Chart buckets
   const bars = new Array<number>(sp.n).fill(0);
@@ -536,7 +532,7 @@ export function UsagePage({ view }: { view: View }) {
       <div class="px-stats4">
         <div class="px-card"><span>Requests</span><b>{rows.length.toLocaleString()}</b><small>{failed ? `${failed.toLocaleString()} failed` : "None failed"}</small></div>
         <div class="px-card"><span>Tokens</span><b>{tokens(tin + tout)}</b><small>{tokens(tin)} in · {tokens(tout)} out</small></div>
-        <div class="px-card"><span>Verified</span><b>{pct === null ? "—" : `${pct}%`}</b><small>{answered ? `${verified.toLocaleString()} of ${answered.toLocaleString()} responses` : "No responses yet"}</small></div>
+        <div class="px-card"><span>Answered</span><b>{answered.toLocaleString()}</b><small>Sealed to a proven box; receipts are checked on the website</small></div>
       </div>
       <Card title="Usage over time" act={<div class="px-seg"><button type="button" aria-pressed={metric === "tokens"} onClick={() => setMetric("tokens")}>Tokens</button><button type="button" aria-pressed={metric === "requests"} onClick={() => setMetric("requests")}>Requests</button></div>}>
         <div class="px-chart" role="img" aria-label={`${metric === "tokens" ? "Tokens" : "Requests"} ${sp.label}`}>
@@ -603,7 +599,7 @@ export function SettingsPage({ view, settings = SAMPLE_SETTINGS }: { view: View;
         <div class="px-group">
           <Item title="Open at login" text="Opens the app in the menu bar when you log in."><Switch on={s.open_at_login} label="Open at login" onClick={() => act.setSetting({ open_at_login: !s.open_at_login })} /></Item>
           <Item title="Protect on launch" text="Turns protection on whenever the app starts."><Switch on={s.connect_on_launch} label="Protect on launch" onClick={() => act.setSetting({ connect_on_launch: !s.connect_on_launch })} /></Item>
-          <Item title="Notifications" text="Tell me when protection stops or a response can't be verified."><Switch on={s.notifications} label="Notifications" onClick={() => act.setSetting({ notifications: !s.notifications })} /></Item>
+          <Item title="Notifications" text="Tell me when protection stops."><Switch on={s.notifications} label="Notifications" onClick={() => act.setSetting({ notifications: !s.notifications })} /></Item>
           <Item title="Appearance"><div class="px-seg">{appearance}</div></Item>
         </div>
       </section>
@@ -743,19 +739,16 @@ export function VerificationDialog({ v, failed, details, retry_at_ms, now_ms }: 
   );
 }
 
-const RECEIPT_VERDICT: Record<string, [title: string, sub: string]> = {
-  verified: ["Signed receipt verified", "This answer came from the verified hardware, unchanged."],
-  failed: ["Receipt did not verify", "Treat this answer as unverified. The app has stopped using that hardware and checks again."],
-  pending: ["Receipt still being checked", "The app is checking this answer's signed receipt."],
-  none: ["No signed receipt", "This answer came without a receipt, so it can't be checked. Treat it as unverified."],
-};
-
 /** One request's receipt, opened from a usage row. */
 export function ReceiptDialog({ r, failed }: { r?: ReceiptModel; failed?: boolean }) {
   const act = useActions();
   const data = r ?? sampleReceipt(failed);
   const errored = !!data.error_code;
-  const [title, sub] = errored ? ["Request failed", `It didn't complete (${data.error_code}). Nothing was answered, so there's no receipt.`] : RECEIPT_VERDICT[data.receipt] ?? RECEIPT_VERDICT.none;
+  // This app checks only that it sealed the request to a proven box. The signed receipt is checked
+  // on the Trishool website by its receipt ID, or by reading it yourself.
+  const [title, sub] = errored
+    ? ["Request failed", `It didn't complete (${data.error_code}). Nothing was answered, so there's no receipt.`]
+    : ["Sealed to a proven box", "This app doesn't check receipts. Check this one on the Trishool website with its receipt ID, or read the signed receipt below."];
   const json = data.signed ? JSON.stringify(data.signed, null, 2) : null;
   return (
     <Dialog
@@ -779,7 +772,6 @@ export function ReceiptDialog({ r, failed }: { r?: ReceiptModel; failed?: boolea
             : []),
         ]}
       />
-      {!errored && <CheckList checks={data.checks} />}
       {json && (
         <Disclosure title="Signed receipt" open={data.ok}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "12px" }}>

@@ -20,13 +20,9 @@ export interface SessionTotals {
   requests: number;
   prompt_tokens: number;
   completion_tokens: number;
-  receipts_verified: number;
-  receipts_failed: number;
   errors: number;
   since_ms: number;
 }
-
-export type ReceiptVerdict = "verified" | "failed" | "pending" | "none";
 
 export interface UsageRecord {
   id: string;
@@ -40,8 +36,6 @@ export interface UsageRecord {
   latency_ms: number;
   status: "ok" | "error" | string;
   error_code: string | null;
-  receipt: ReceiptVerdict | string;
-  receipt_failed_step: string | null;
   /** "tee" | "operator_attested" | null (no box reached) */
   trust?: string | null;
   /** The gateway's receipt id: checkable on the Trishool website. */
@@ -113,7 +107,6 @@ export interface Settings {
   prefix_hint: boolean;
   connect_on_launch: boolean;
   open_at_login: boolean;
-  strict_receipts: boolean;
   verifier_url: string;
   nras_url: string;
   nras_keys_url: string;
@@ -171,12 +164,11 @@ export interface Verification {
   trust: string;
 }
 
-/** One request's receipt panel (service.rs ReceiptView). */
+/** One request's receipt panel (service.rs ReceiptView): the receipt as signed, never checked here. */
 export interface ReceiptView {
   record: UsageRecord;
   /** false for an operator-attested box; null when no box was reached. */
   tee: boolean | null;
   trust: string | null;
-  checks: CheckView[];
   receipt: unknown | null;
 }

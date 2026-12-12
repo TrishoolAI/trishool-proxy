@@ -293,8 +293,6 @@ pub fn stream_response(
             event("message_stop", &json!({"type": "message_stop"})),
         ],
         Piece::Failed(code) => vec![event("error", &json!({"type": "error", "error": {"type": "api_error", "message": crate::server::plain(&code)}}))],
-        // The receipt check is kept and logged; this route carries only the x-receipt-id header.
-        Piece::Check { .. } => vec![],
     });
     sse_response(head.chain(body.flat_map(futures_util::stream::iter)))
 }

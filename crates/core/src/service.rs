@@ -64,7 +64,8 @@ pub struct Verification {
     pub trust: String,
 }
 
-/// One request's receipt panel.
+/// One request's receipt panel: the receipt as the box signed it. The app doesn't check it: the
+/// Trishool website does, or the customer reading it (VarKrishin, 12 Dec 2026).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReceiptView {
     pub record: UsageRecord,
@@ -72,11 +73,8 @@ pub struct ReceiptView {
     pub tee: Option<bool>,
     /// e.g. "operator-attested (proved by operator)".
     pub trust: Option<String>,
-    pub checks: Vec<CheckView>,
     pub receipt: Option<Value>,
 }
-
-const OLD_TRUST_MISMATCH_STEP: &str = "receipt_trust_mismatch";
 
 const CHECK_TITLES: [(&str, &str); 5] = [
     (
@@ -468,18 +466,6 @@ impl Inner {
             .unwrap_or_default();
         *lock(&self.models) = Some((list.clone(), Instant::now()));
         Ok(list)
-    }
-
-    /// A receipt failed: stop using that box until it proves itself again, and tell the window.
-    pub fn notice_receipt_failed(&self, proven: &ProvenBox, step: Option<&str>) {
-        tracing::warn!(
-            step = step.unwrap_or("unknown"),
-            "receipt failed; box will be proven again"
-        );
-        if let Some(e) = self.engine() {
-            e.forget_box(&proven.server_id);
-        }
-        self.bump();
     }
 }
 
@@ -965,7 +951,6 @@ impl Service {
             _ => None,
         };
         Some(ReceiptView {
-            checks: receipt_checks(&record),
             tee: trust.map(Trust::is_tee),
             trust: trust.map(|t| trust_label(t).to_owned()),
             record,
@@ -1084,117 +1069,9 @@ fn failed_verification(code: &str) -> Verification {
     }
 }
 
-fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
-    let operator_attested = r.trust.as_deref() == Some("operator_attested");
-    let signed = if operator_attested {
-        (
-            "Signed by the proven box",
-            "The signature comes from the same box the app proved (operator-attested, proved by operator; no secure hardware).",
-        )
-    } else {
-        (
-            "Signed by the verified hardware",
-            "The signature comes from the same hardware the app proved.",
-        )
-    };
-    let titles = [
-        signed,
-        (
-            "Matches what you sent",
-            "The fingerprint of your request matches the one in the receipt.",
-        ),
-        (
-            "Answer arrived unchanged",
-            "The fingerprint of the answer you got matches the signed one.",
-        ),
-        ("Token counts are signed", ""),
-    ];
-    let counts = format!(
-        "{} in · {} out, as counted on the {}.",
-        r.prompt_tokens,
-        r.completion_tokens,
-        if operator_attested { "box" } else { "hardware" }
-    );
-    // The receipt checker's step names, mapped to the four plain checks.
-    // Older builds judged the receipt's served label here and recorded this step; the platform and
-    // the verify page judge it now (VarKrishin, 12 Dec 2026). Old rows still read as they were.
-    let trust_mismatch = r.receipt_failed_step.as_deref() == Some(OLD_TRUST_MISMATCH_STEP);
-    let failed_at = r.receipt_failed_step.as_deref().map(|s| match s {
-        OLD_TRUST_MISMATCH_STEP => 0,
-        s if s.contains("sign") || s.contains("key") || s.contains("attest") => 0,
-        s if s.contains("request") || s.contains("nonce") => 1,
-        s if s.contains("response") || s.contains("answer") || s.contains("hash") => 2,
-        _ => 3,
-    });
-    let unchecked = r.receipt != "verified" && r.receipt != "failed";
-    titles
-        .iter()
-        .enumerate()
-        .map(|(i, (t, d))| {
-            let detail = if i == 3 {
-                counts.clone()
-            } else {
-                (*d).to_owned()
-            };
-            match failed_at {
-                Some(at) if i == at => CheckView {
-                    title: (*t).into(),
-                    detail: if trust_mismatch {
-                        "The receipt claims a different kind of box (secure hardware or operator-attested) than the one the app proved.".into()
-                    } else {
-                        failure_detail(i)
-                    },
-                    ok: Some(false),
-                },
-                Some(at) if i > at => CheckView {
-                    title: (*t).into(),
-                    detail: "Not checked: an earlier check failed.".into(),
-                    ok: None,
-                },
-                _ if unchecked => CheckView {
-                    title: (*t).into(),
-                    detail: "Not checked yet.".into(),
-                    ok: None,
-                },
-                _ => CheckView {
-                    title: (*t).into(),
-                    detail,
-                    ok: Some(true),
-                },
-            }
-        })
-        .collect()
-}
-
-fn failure_detail(i: usize) -> String {
-    match i {
-        0 => "The signature doesn't come from the hardware the app proved.",
-        1 => "The receipt is for a different request than the one you sent.",
-        2 => "The answer you got doesn't match the one the hardware signed.",
-        _ => "The token counts don't match the signed ones.",
-    }
-    .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_receipt_trust_mismatch_fails_the_signed_by_check_with_its_own_words() {
-        let r: UsageRecord = serde_json::from_value(serde_json::json!({
-            "id": "r1", "at_ms": 0, "agent": "a", "model": "m", "box_id": "b", "stream": false,
-            "prompt_tokens": 1, "completion_tokens": 1, "latency_ms": 1, "status": "ok",
-            "error_code": null, "receipt": "failed",
-            "receipt_failed_step": OLD_TRUST_MISMATCH_STEP,
-            "trust": "operator_attested"
-        }))
-        .expect("record");
-        let c = receipt_checks(&r);
-        assert_eq!(c[0].ok, Some(false));
-        assert!(c[0].detail.contains("kind of box"), "{}", c[0].detail);
-        assert_eq!(c[1].ok, None);
-    }
 
     fn tee_box(variant: &str, gpus: usize) -> ProvenBox {
         let gpus_fact = if gpus == 0 {

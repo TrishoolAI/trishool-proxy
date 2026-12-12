@@ -77,11 +77,6 @@ impl UsageLog {
         s.requests += 1;
         s.prompt_tokens += r.prompt_tokens;
         s.completion_tokens += r.completion_tokens;
-        match r.receipt.as_str() {
-            "verified" => s.receipts_verified += 1,
-            "failed" => s.receipts_failed += 1,
-            _ => {}
-        }
         if r.status != "ok" {
             s.errors += 1;
         }
@@ -91,8 +86,8 @@ impl UsageLog {
         }
     }
 
-    /// Keeps a request's receipt and its check steps for the detail panel.
-    pub fn keep_receipt(&self, id: &str, receipt: &Value, steps: &Value) {
+    /// Keeps a request's receipt as the box signed it, for the detail panel (never checked here).
+    pub fn keep_receipt(&self, id: &str, receipt: &Value) {
         if !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -100,7 +95,7 @@ impl UsageLog {
             return;
         }
         let _ = std::fs::create_dir_all(&self.receipts_dir);
-        let body = serde_json::json!({ "receipt": receipt, "steps": steps });
+        let body = serde_json::json!({ "receipt": receipt });
         let _ = std::fs::write(
             self.receipts_dir.join(format!("{id}.json")),
             body.to_string(),
@@ -182,7 +177,7 @@ fn csv_cell(text: &str) -> String {
 
 pub fn to_csv(records: &[UsageRecord]) -> String {
     let mut out = String::from(
-        "id,time_ms,agent,model,box,stream,prompt_tokens,completion_tokens,latency_ms,status,error,receipt,receipt_failed_step,trust,receipt_id\n",
+        "id,time_ms,agent,model,box,stream,prompt_tokens,completion_tokens,latency_ms,status,error,trust,receipt_id\n",
     );
     for r in records {
         let row = [
@@ -197,8 +192,6 @@ pub fn to_csv(records: &[UsageRecord]) -> String {
             r.latency_ms.to_string(),
             r.status.clone(),
             r.error_code.clone().unwrap_or_default(),
-            r.receipt.clone(),
-            r.receipt_failed_step.clone().unwrap_or_default(),
             r.trust.clone().unwrap_or_default(),
             r.receipt_id.clone().unwrap_or_default(),
         ];
@@ -230,8 +223,6 @@ mod tests {
             latency_ms: 10,
             status: "ok".into(),
             error_code: None,
-            receipt: "verified".into(),
-            receipt_failed_step: None,
             trust: None,
             receipt_id: None,
         }
@@ -286,7 +277,6 @@ mod tests {
             ["b", "a"]
         );
         assert_eq!(log.session().requests, 2);
-        assert_eq!(log.session().receipts_verified, 2);
         let again = UsageLog::open(dir.path());
         assert_eq!(again.list(10, None).len(), 2);
         assert_eq!(again.session().requests, 0, "session totals restart");

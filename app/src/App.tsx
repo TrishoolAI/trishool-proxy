@@ -176,7 +176,7 @@ export function App() {
     openReceipt: async (id) => {
       if (!inTauri) {
         const r = view?.history.find((x) => x.id === id);
-        return setDialog({ kind: "receipt", r: { ...sampleReceipt(r?.result === "failed"), id, ...(r ? { at_ms: r.at_ms, agent: r.agent, model: r.model, in: r.in, out: r.out } : {}) } });
+        return setDialog({ kind: "receipt", r: { ...sampleReceipt(r?.result === "error"), id, ...(r ? { at_ms: r.at_ms, agent: r.agent, model: r.model, in: r.in, out: r.out } : {}) } });
       }
       try {
         const v = await api.receipt(id);

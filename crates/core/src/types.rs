@@ -45,13 +45,12 @@ pub struct SessionTotals {
     pub requests: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
-    pub receipts_verified: u64,
-    pub receipts_failed: u64,
     pub errors: u64,
     pub since_ms: u64,
 }
 
-/// One request through the proxy. Ids, counts and verdicts only: never content.
+/// One request through the proxy. Ids and counts only: never content. (Rows written before 12 Dec
+/// 2026 also carry the proxy's old receipt verdict; it is ignored when read.)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsageRecord {
     pub id: String,
@@ -68,10 +67,6 @@ pub struct UsageRecord {
     /// "ok" | "error"
     pub status: String,
     pub error_code: Option<String>,
-    /// "verified" | "failed" | "pending" | "none"
-    pub receipt: String,
-    /// First failed receipt step, if any.
-    pub receipt_failed_step: Option<String>,
     /// The box's trust when it answered: `tee` | `operator_attested`; None when no box was reached.
     #[serde(default)]
     pub trust: Option<String>,
@@ -199,8 +194,6 @@ pub struct Settings {
     /// Start protection when the app opens.
     pub connect_on_launch: bool,
     pub open_at_login: bool,
-    /// Hold back a whole answer whose receipt fails (streams can't be held: alert + drop the box).
-    pub strict_receipts: bool,
     /// dstack-verifier base URL for the TDX check (empty = built-in check when available).
     pub verifier_url: String,
     pub nras_url: String,
@@ -238,7 +231,6 @@ impl Default for Settings {
             prefix_hint: true,
             connect_on_launch: true,
             open_at_login: false,
-            strict_receipts: true,
             verifier_url: "http://localhost:8080".into(),
             nras_url: "https://nras.attestation.nvidia.com/v3/attest/gpu".into(),
             nras_keys_url: "https://nras.attestation.nvidia.com/.well-known/jwks.json".into(),
