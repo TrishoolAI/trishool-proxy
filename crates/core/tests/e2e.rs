@@ -81,6 +81,10 @@ struct Gw {
     reroute_on_open_failed: AtomicBool,
     /// Operator-attested (non-TEE) boxes: they answer with the box key's signature, not a quote.
     operator_boxes: Mutex<HashSet<String>>,
+    /// Phala CPU-only boxes (dstack-tdx, no GPU): no GPU evidence, the CPU check names dstack-tdx.
+    phala_cpu_boxes: Mutex<HashSet<String>>,
+    /// A Phala CPU box leaves out dstack's runtime event log.
+    drop_event_log: AtomicBool,
     /// Operator cards served.
     cards: AtomicUsize,
     /// Sign operator cards with this seed instead of the vectors' operator seed.
@@ -188,7 +192,27 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
         }))
         .into_response();
     }
-    let attestation = fake_attestation(nonce, &digest, lock(&gw.bad).contains(&id));
+    let phala_cpu = lock(&gw.phala_cpu_boxes).contains(&id);
+    let event_log = !gw.drop_event_log.load(Ordering::SeqCst);
+    let attestation = fake_attestation(
+        nonce,
+        &digest,
+        lock(&gw.bad).contains(&id),
+        phala_cpu && event_log,
+    );
+    if phala_cpu {
+        return axum::Json(json!({
+            "server_id": id,
+            "attest_result": {
+                "attestation": json!({"attestation": attestation}).to_string(),
+                "info": json!({"app_id": release().app_id}).to_string(),
+                "gpu": "",
+                "keyset_digest": digest,
+                "card": card,
+            }
+        }))
+        .into_response();
+    }
     let evidence = json!([{"arch": "HOPPER", "certificate": "c", "evidence": "e"}]);
     let bundle = json!({"vendor": "nvidia", "format": "nvidia-nvattest-collect-evidence-json-v1",
         "evidence": hex::encode(serde_json::to_vec(&evidence).unwrap())});
@@ -456,13 +480,19 @@ async fn gateway() -> (Arc<Gw>, String) {
 
 /// A dstack attestation (MessagePack, hex) with an honest version 4 TDX quote for this nonce, plus
 /// a `fake` entry carrying what the fake checker needs to answer like dstack-verifier would.
-fn fake_attestation(nonce: &str, keyset_digest: &str, bad: bool) -> String {
+fn fake_attestation(nonce: &str, keyset_digest: &str, bad: bool, phala_cpu: bool) -> String {
     use rmpv::Value as M;
     let mut quote = vec![0u8; 632];
     quote[0..2].copy_from_slice(&4u16.to_le_bytes());
     quote[4..8].copy_from_slice(&0x81u32.to_le_bytes());
     quote[568..600].copy_from_slice(&binding(&statement(keyset_digest, nonce)));
-    let fake = json!({"nonce": nonce, "kd": keyset_digest, "bad": bad}).to_string();
+    let variant = if phala_cpu {
+        "dstack-tdx"
+    } else {
+        "dstack-gcp-tdx"
+    };
+    let fake =
+        json!({"nonce": nonce, "kd": keyset_digest, "bad": bad, "variant": variant}).to_string();
     let doc = M::Map(vec![
         (
             M::from("platform"),
@@ -473,6 +503,20 @@ fn fake_attestation(nonce: &str, keyset_digest: &str, bad: bool) -> String {
         ),
         (M::from("fake"), M::from(fake.as_str())),
     ]);
+    let doc = match (phala_cpu, doc) {
+        // dstack's runtime event log, with no gpu-attestation event: no GPU was measured at boot.
+        (true, M::Map(mut entries)) => {
+            entries.push((
+                M::from("stack"),
+                M::Map(vec![(
+                    M::from("data"),
+                    M::Map(vec![(M::from("runtime_events"), M::Array(vec![]))]),
+                )]),
+            ));
+            M::Map(entries)
+        }
+        (_, doc) => doc,
+    };
     let mut out = vec![];
     rmpv::encode::write_value(&mut out, &doc).unwrap();
     hex::encode(out)
@@ -502,7 +546,7 @@ impl CpuVerifier for FakeCpu {
         };
         let answer = json!({"is_valid": true, "details": {
             "quote_verified": true, "event_log_verified": true, "os_image_hash_verified": true,
-            "tee_variant": "dstack-gcp-tdx",
+            "tee_variant": quote["variant"],
             "report_data": format!("{}{}", hex::encode(report), "00".repeat(32)),
             "tcb_status": "UpToDate",
             "key_provider": {"name": "kms", "id": release().key_provider_id},
@@ -647,6 +691,45 @@ fn lenient(s: &mut Settings) {
 }
 
 // ---------------------------------------------------------------- the sealed path
+
+// VarKrishin's next Phala CPU run (12 Dec 2026): a dstack-tdx box with no GPU is proven, the
+// request is sealed to its key, and the answer opens here. The gateway carries sealed bytes only.
+#[tokio::test]
+async fn a_phala_cpu_box_is_proven_sealed_to_and_its_answer_opens_here() {
+    let (gw, url) = gateway().await;
+    lock(&gw.phala_cpu_boxes).extend(["box-a1".to_owned(), "box-b2".to_owned()]);
+    let p = protected(&url, lenient).await;
+
+    let r = p.chat(false).await;
+
+    let status = r.status();
+    let answer: Value = r.json().await.unwrap();
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["choices"][0]["message"]["content"], ANSWER);
+    assert_eq!(lock(&gw.opened)[0]["messages"][0]["content"], PROMPT);
+    assert!(lock(&gw.carried).iter().all(|b| !b.contains(PROMPT)));
+    let v = p.svc.verification().expect("a proof");
+    assert!(v.ok, "{v:?}");
+    assert!(v.summary.starts_with("TEE"), "{}", v.summary);
+    assert_eq!(lock(&gw.sends)[0].0, "box-a1");
+}
+
+// A box that sends no GPU proof must send dstack's event log, so "no GPU" is proven from its
+// measured boot, never just claimed. Without it the box is refused and nothing is sent. (A boot
+// log that did measure a GPU is refused in crates/attest's customer_proof tests.)
+#[tokio::test]
+async fn a_cpu_box_must_send_a_readable_event_log() {
+    let (gw, url) = gateway().await;
+    lock(&gw.phala_cpu_boxes).insert("box-a1".to_owned());
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    gw.drop_event_log.store(true, Ordering::SeqCst);
+    let p = protected(&url, lenient).await;
+
+    let r = p.chat(false).await;
+
+    assert_eq!(r.status(), 502);
+    assert!(lock(&gw.sends).is_empty());
+}
 
 #[tokio::test]
 async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
@@ -1968,6 +2051,50 @@ async fn probe_passes_only_when_a_box_is_proven() {
     let off = proxy(&url, lenient).await;
     assert_eq!(off.svc.probe().await.unwrap_err().code, "not_protected");
     assert!(lock(&gw.sends).is_empty());
+}
+
+// Encrypted or refuse (VarKrishin, 12 Dec 2026): once protection is turned off, a request is
+// refused and nothing reaches the gateway, sealed or plain.
+#[tokio::test]
+async fn after_stop_a_request_is_refused_and_nothing_is_sent() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, lenient).await;
+    p.svc.stop();
+    let sent_before = lock(&gw.sends).len();
+
+    let r = p.chat(false).await;
+
+    assert_eq!(r.status(), 503);
+    assert!(r.text().await.unwrap().contains("not_protected"));
+    assert_eq!(lock(&gw.sends).len(), sent_before);
+}
+
+// A restart that fails leaves the last proven engine in memory: the state alone must stop it
+// being used. Failed (no approved release) and Offline (gateway unreachable) both refuse, and the
+// gateway the old engine knows sees nothing more.
+#[tokio::test]
+async fn a_failed_or_offline_restart_never_uses_the_last_proven_box() {
+    let dead = format!("http://127.0.0.1:{}", free_port());
+    type Change = Box<dyn Fn(&mut Settings)>;
+    let changes: [(&str, Change); 2] = [
+        ("failed", Box::new(|s| s.release.os_image_hash.clear())),
+        ("offline", Box::new(move |s| s.gateway_url = dead.clone())),
+    ];
+    for (name, change) in changes {
+        let (gw, url) = gateway().await;
+        let p = protected(&url, lenient).await;
+        assert_eq!(p.chat(false).await.status(), 200, "{name}: first request");
+        let mut next = p.svc.settings();
+        change(&mut next);
+        let snap = p.svc.save_settings(next).await.unwrap();
+        assert_ne!(snap.protection, Protection::Protected, "{name}");
+        let sent_before = lock(&gw.sends).len();
+
+        let r = p.chat(false).await;
+
+        assert_eq!(r.status(), 503, "{name}");
+        assert_eq!(lock(&gw.sends).len(), sent_before, "{name}");
+    }
 }
 
 #[test]
