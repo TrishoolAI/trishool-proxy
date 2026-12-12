@@ -41,6 +41,8 @@ default = ["keychain"]
 keychain = ["dep:keyring"]
 
 [dev-dependencies]
+# The fake box's dstack attestation is MessagePack, as a real one (already used by trishool-attest).
+rmpv = "1.3"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }

@@ -5,7 +5,7 @@
 //! `{keyset_digest, nonce, purpose}`: report_data is its SHA-256 then 32 zero bytes, and the GPU
 //! nonce is the same SHA-256. The CPU proof goes through dstack-verifier ([`CpuVerifier`]) with
 //! the platform's join-check rules (OS image, compose, app id, our dstack-kms, TCB), on any TDX
-//! host. The GPUs: a box built after 7 Dec 2026 sends `gpu` as "" and is proven by dstack's boot
+//! host; the TDX quote inside that attestation is then read here, refusing a debug TD. The GPUs: a box built after 7 Dec 2026 sends `gpu` as "" and is proven by dstack's boot
 //! record inside the `attestation` body, checked against the measured RTMR3 event; an older
 //! box's GPU evidence goes through NVIDIA NRAS ([`GpuVerifier`]). A box with no GPU (no evidence
 //! sent and none measured at boot) passes and says "GPUs: none"; GPUs that are there must pass. With the card's bytes, its hash must
@@ -36,7 +36,9 @@ pub use operator_attested::{
     OPERATOR_CARD_PURPOSE, OPERATOR_FORMAT, OPERATOR_TRUST_LABEL, OperatorCard, canonical,
     check_operator_attested, check_operator_card, is_operator_attested, verify_box_signature,
 };
-use rules::{boot_gpu_claims, check_cpu, gpu_passed, gpus_measured, refused, same_bytes};
+use rules::{
+    boot_gpu_claims, check_cpu, check_quote, gpu_passed, gpus_measured, refused, same_bytes,
+};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -213,6 +215,7 @@ pub async fn check(
 
     let cpu_answer = cpu.verify(&attestation_hex).await?;
     check_cpu(&cpu_answer, &report, release)?;
+    check_quote(&attestation_hex, &report)?;
     let boot_record = attest_body.get("boottime_gpu_evidence").filter(|sent| {
         !matches!(sent, Value::Null) && sent.as_array().is_none_or(|l| !l.is_empty())
     });

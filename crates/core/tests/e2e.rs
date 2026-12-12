@@ -186,15 +186,14 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
         }))
         .into_response();
     }
-    // The "quote" carries what the fake checker needs to answer like dstack-verifier would.
-    let quote = json!({"nonce": nonce, "kd": digest, "bad": lock(&gw.bad).contains(&id)});
+    let attestation = fake_attestation(nonce, &digest, lock(&gw.bad).contains(&id));
     let evidence = json!([{"arch": "HOPPER", "certificate": "c", "evidence": "e"}]);
     let bundle = json!({"vendor": "nvidia", "format": "nvidia-nvattest-collect-evidence-json-v1",
         "evidence": hex::encode(serde_json::to_vec(&evidence).unwrap())});
     axum::Json(json!({
         "server_id": id,
         "attest_result": {
-            "attestation": json!({"attestation": hex::encode(quote.to_string())}).to_string(),
+            "attestation": json!({"attestation": attestation}).to_string(),
             "info": json!({"app_id": release().app_id}).to_string(),
             "gpu": json!({"bundles": [bundle]}).to_string(),
             "keyset_digest": digest,
@@ -442,11 +441,43 @@ async fn gateway() -> (Arc<Gw>, String) {
 
 // ---------------------------------------------------------------- fake hardware checkers
 
+/// A dstack attestation (MessagePack, hex) with an honest version 4 TDX quote for this nonce, plus
+/// a `fake` entry carrying what the fake checker needs to answer like dstack-verifier would.
+fn fake_attestation(nonce: &str, keyset_digest: &str, bad: bool) -> String {
+    use rmpv::Value as M;
+    let mut quote = vec![0u8; 632];
+    quote[0..2].copy_from_slice(&4u16.to_le_bytes());
+    quote[4..8].copy_from_slice(&0x81u32.to_le_bytes());
+    quote[568..600].copy_from_slice(&binding(&statement(keyset_digest, nonce)));
+    let fake = json!({"nonce": nonce, "kd": keyset_digest, "bad": bad}).to_string();
+    let doc = M::Map(vec![
+        (
+            M::from("platform"),
+            M::Map(vec![(
+                M::from("data"),
+                M::Map(vec![(M::from("quote"), M::Binary(quote))]),
+            )]),
+        ),
+        (M::from("fake"), M::from(fake.as_str())),
+    ]);
+    let mut out = vec![];
+    rmpv::encode::write_value(&mut out, &doc).unwrap();
+    hex::encode(out)
+}
+
 struct FakeCpu;
 
 impl CpuVerifier for FakeCpu {
     fn verify<'a>(&'a self, attestation_hex: &'a str) -> BoxFut<'a, Result<Value, Refused>> {
-        let quote: Value = serde_json::from_slice(&hex::decode(attestation_hex).unwrap()).unwrap();
+        let doc = rmpv::decode::read_value(&mut hex::decode(attestation_hex).unwrap().as_slice())
+            .unwrap();
+        let fake = doc
+            .as_map()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("fake"))
+            .unwrap();
+        let quote: Value = serde_json::from_str(fake.1.as_str().unwrap()).unwrap();
         let report = binding(&statement(
             quote["kd"].as_str().unwrap(),
             quote["nonce"].as_str().unwrap(),

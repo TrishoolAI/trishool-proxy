@@ -170,6 +170,67 @@ pub(crate) fn check_cpu(
     Ok(())
 }
 
+/// Intel's TEE type for TDX in a quote header.
+const TDX_TEE_TYPE: u32 = 0x81;
+/// Offsets inside the TD report body (TDX 1.0 and 1.5 share them).
+const TD_ATTRIBUTES_AT: usize = 120;
+const REPORT_DATA_AT: usize = 520;
+const REPORT_DATA_END: usize = 584;
+/// TD_ATTRIBUTES bit 0: the TD runs in debug mode and its host can read its memory.
+const DEBUG_BIT: u8 = 0x01;
+
+/// The TDX quote inside the attestation dstack-verifier verified, read by us: dstack-verifier
+/// doesn't read the TD attributes. Refused unless it is a TDX quote (version 4, or 5 with a TD
+/// report body), carries this request's report_data, and its TD is not in debug mode.
+pub(crate) fn check_quote(attestation_hex: &str, report: &[u8; 32]) -> Result<(), Refused> {
+    let bad = || refused("quote_not_attested");
+    let attestation = attestation(attestation_hex)?;
+    let found = map_get(&attestation, "platform")
+        .and_then(|platform| map_get(platform, "data"))
+        .and_then(|data| map_get(data, "quote"));
+    let quote: Vec<u8> = match found {
+        Some(rmpv::Value::Binary(bytes)) => bytes.clone(),
+        Some(rmpv::Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                rmpv::Value::Integer(i) => i.as_u64().and_then(|u| u8::try_from(u).ok()),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(bad)?,
+        _ => return Err(bad()),
+    };
+    let word = |at: usize| {
+        quote
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let tee_type = quote
+        .get(4..8)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let body = match (word(0), word(48)) {
+        (Some(4), _) => 48,
+        // Version 5: a body type (2: TD report 1.0, 3: TD report 1.5) and size before the body.
+        (Some(5), Some(2 | 3)) => 54,
+        _ => return Err(bad()),
+    };
+    if tee_type != Some(TDX_TEE_TYPE) || quote.len() < body + REPORT_DATA_END {
+        return Err(bad());
+    }
+    let mut expected = report.to_vec();
+    expected.extend([0u8; 32]);
+    if !same_bytes(
+        &quote[body + REPORT_DATA_AT..body + REPORT_DATA_END],
+        &expected,
+    ) {
+        return Err(refused("report_data_mismatch"));
+    }
+    if quote[body + TD_ATTRIBUTES_AT] & DEBUG_BIT != 0 {
+        return Err(refused("debug_td"));
+    }
+    Ok(())
+}
+
 /// A dstack-verifier variant for Intel TDX on any host: `dstack-tdx`, `dstack-gcp-tdx`, and
 /// whatever `dstack-<host>-tdx` comes next.
 fn is_tdx_variant(variant: &str) -> bool {
@@ -429,5 +490,74 @@ mod tests {
             &json!({"measres": "fail", "x-nvidia-gpu-attestation-report-nonce-match": true})
         ));
         assert!(!gpu_passed(&json!("success")));
+    }
+
+    const REAL_ATTESTATION: &str =
+        include_str!("../tests/fixtures/gcp-tdx-h100-6dec.attestation.hex");
+    const REAL_REPORT: &str = include_str!("../tests/fixtures/gcp-tdx-h100-6dec.report_data.hex");
+
+    fn real_report() -> [u8; 32] {
+        hex::decode(REAL_REPORT.trim())
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes")
+    }
+
+    /// The real attestation with its quote's TD attributes byte set to `value`.
+    fn real_with_attributes(value: u8) -> String {
+        let mut doc = attestation(REAL_ATTESTATION.trim()).expect("decodes");
+        let rmpv::Value::Map(top) = &mut doc else {
+            panic!("map")
+        };
+        let platform = top
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some("platform"))
+            .map(|(_, v)| v)
+            .expect("platform");
+        let rmpv::Value::Map(platform) = platform else {
+            panic!("map")
+        };
+        let data = platform
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some("data"))
+            .map(|(_, v)| v)
+            .expect("data");
+        let rmpv::Value::Map(data) = data else {
+            panic!("map")
+        };
+        let quote = data
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some("quote"))
+            .map(|(_, v)| v)
+            .expect("quote");
+        let rmpv::Value::Array(bytes) = quote else {
+            panic!("list")
+        };
+        bytes[168] = rmpv::Value::from(value);
+        let mut out = vec![];
+        rmpv::encode::write_value(&mut out, &doc).expect("msgpack");
+        hex::encode(out)
+    }
+
+    #[test]
+    fn a_real_google_tdx_quote_reads_as_not_debug_and_bound_to_its_report() {
+        check_quote(REAL_ATTESTATION.trim(), &real_report()).expect("the real box passes");
+        assert_eq!(
+            check_quote(REAL_ATTESTATION.trim(), &[0u8; 32])
+                .unwrap_err()
+                .code,
+            "report_data_mismatch"
+        );
+    }
+
+    #[test]
+    fn the_real_quote_with_its_debug_bit_set_is_refused() {
+        let debug = real_with_attributes(0x01);
+        assert_eq!(
+            check_quote(&debug, &real_report()).unwrap_err().code,
+            "debug_td"
+        );
+        // Other attribute bits are not the debug bit.
+        check_quote(&real_with_attributes(0x10), &real_report()).expect("not debug");
     }
 }

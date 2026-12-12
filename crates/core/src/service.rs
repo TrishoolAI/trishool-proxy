@@ -157,6 +157,10 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
         | "operator_card_wrong_box"
         | "box_key_mismatch"
         | "operator_attested_box" => (0, "Trishool's operator card for this box didn't check out."),
+        "debug_td" => (
+            0,
+            "The hardware says this box runs in debug mode, so its memory could be read.",
+        ),
         "bad_box_signature" => (
             1,
             "The box's signature didn't answer this app's challenge, so it could be a replay.",
@@ -1286,6 +1290,15 @@ mod tests {
             p.to_view().hardware,
             "CPU TEE: dstack-gcp-tdx · GPUs: 8 · TEE · trust: tee"
         );
+    }
+
+    #[test]
+    fn a_debug_box_is_refused_under_genuine_hardware_in_plain_words() {
+        let c = checks_for(Some("box_proof_refused:debug_td"));
+
+        assert_eq!(c[0].ok, Some(false));
+        assert!(c[0].detail.contains("debug mode"), "{}", c[0].detail);
+        assert!(c[0].detail.contains("Nothing was sent"), "{}", c[0].detail);
     }
 
     #[test]
