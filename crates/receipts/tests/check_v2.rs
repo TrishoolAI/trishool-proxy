@@ -904,7 +904,7 @@ fn an_operator_box_that_somehow_has_gpu_evidence_is_still_checked() {
 // N64: a non-TEE box's GPU proof is its own signed NVML self-report, checked by the platform.
 // The customer must never read it as NVIDIA NRAS; the wording matches the platform's check.
 
-const SELF_REPORT_LABEL: &str = "self-reported by box, checked by platform (not hardware-signed)";
+const SELF_REPORT_LABEL: &str = "operator-attested, checked by platform (not hardware-signed)";
 
 fn self_reported(passed: Option<bool>) -> Attested {
     Attested {
@@ -935,6 +935,8 @@ fn n64_a_passed_self_report_says_self_reported_never_nras() {
     assert_eq!(status, "passed");
     assert_eq!(detail, format!("1\u{d7} H100, {SELF_REPORT_LABEL}."));
     assert!(!detail.contains("NRAS"), "{detail}");
+    // VarKrishin, 12 Dec: an operator box's GPUs are "operator-attested", never "self-reported".
+    assert!(!detail.contains("self-report"), "{detail}");
 }
 
 #[test]
@@ -945,7 +947,7 @@ fn n64_a_failed_or_missing_self_report_fails_and_says_so() {
         assert_eq!(status, "failed", "{passed:?}");
         assert_eq!(
             detail,
-            format!("The box's GPU self-report did not pass ({SELF_REPORT_LABEL})."),
+            format!("The box's GPU report did not pass ({SELF_REPORT_LABEL})."),
             "{passed:?}"
         );
     }
