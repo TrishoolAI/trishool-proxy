@@ -629,12 +629,11 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
         if !j {
             for b in &proven {
                 println!(
-                    "  {} {} · {} · TEE {} · {} GPU · TCB {} · card valid until {}",
+                    "  {} {} · {} · {} · TCB {} · card valid until {}",
                     b.short,
                     b.model,
                     b.trust_label,
-                    if b.tee { "yes" } else { "no" },
-                    b.gpu_count,
+                    b.hardware,
                     b.tcb_status
                         .as_deref()
                         .unwrap_or(if b.tee { "?" } else { "n/a" }),

@@ -52,9 +52,9 @@ pub struct Verification {
     pub checked_at_ms: u64,
     pub valid_until_ms: Option<u64>,
     pub checks: Vec<CheckView>,
-    /// Label → value, e.g. "Hardware" → "Intel TDX confidential VM · 1 NVIDIA GPU".
+    /// Label → value, e.g. "Hardware" → "Intel TDX confidential VM (dstack-tdx) · GPUs: none".
     pub details: Vec<(String, String)>,
-    /// Short one-liner for the protection card ("Intel TDX + NVIDIA GPU").
+    /// Short one-liner for the protection card ("TEE · Intel TDX (dstack-tdx) · GPUs: none").
     pub summary: String,
     /// `false` when the proven box is operator-attested (no TEE).
     #[serde(default)]
@@ -253,10 +253,14 @@ fn verification_from(p: &ProvenBox) -> Verification {
     } else {
         "Confidential VM"
     };
+    let host = if tee.is_empty() {
+        String::new()
+    } else {
+        format!(" ({tee})")
+    };
     let gpus = match p.gpu_count {
-        0 => String::new(),
-        1 => " · 1 NVIDIA GPU, confidential computing on".into(),
-        n => format!(" · {n} NVIDIA GPUs, confidential computing on"),
+        0 => "GPUs: none".to_owned(),
+        n => format!("GPUs: {n} NVIDIA, confidential computing on"),
     };
     let release = p
         .subject
@@ -266,7 +270,7 @@ fn verification_from(p: &ProvenBox) -> Verification {
         .unwrap_or_else(|| fact("app_id"));
     let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
     let mut details = vec![
-        ("Hardware".to_owned(), format!("{hw}{gpus}")),
+        ("Hardware".to_owned(), format!("{hw}{host} · {gpus}")),
         (
             "Security firmware".to_owned(),
             if p.tcb_status.as_deref() == Some("UpToDate") {
@@ -290,11 +294,19 @@ fn verification_from(p: &ProvenBox) -> Verification {
         valid_until_ms: Some(p.not_after_ms),
         checks: checks_for(None),
         details,
-        summary: if p.gpu_count > 0 {
-            "Intel TDX + NVIDIA GPU".into()
-        } else {
-            "Intel TDX".into()
-        },
+        summary: format!(
+            "TEE · {}{host} · GPUs: {}",
+            if hw.starts_with("Intel TDX") {
+                "Intel TDX"
+            } else {
+                "Confidential VM"
+            },
+            if p.gpu_count == 0 {
+                "none".to_owned()
+            } else {
+                p.gpu_count.to_string()
+            }
+        ),
         tee: true,
         trust: trust_label(p.trust).into(),
     }
@@ -1203,6 +1215,77 @@ mod tests {
         assert_eq!(c[0].ok, Some(false));
         assert!(c[0].detail.contains("kind of box"), "{}", c[0].detail);
         assert_eq!(c[1].ok, None);
+    }
+
+    fn tee_box(variant: &str, gpus: usize) -> ProvenBox {
+        let gpus_fact = if gpus == 0 {
+            serde_json::json!("none")
+        } else {
+            serde_json::json!(gpus)
+        };
+        ProvenBox {
+            server_id: "srv-1234".into(),
+            model: "m".into(),
+            e2e_key: "k".into(),
+            not_after_ms: 1,
+            gpu_count: gpus,
+            tcb_status: Some("UpToDate".into()),
+            subject: serde_json::json!({}),
+            facts: serde_json::json!({
+                "tee_variant": variant, "cpu_tee": variant, "gpus": gpus_fact,
+                "tee": true, "trust": "tee",
+            }),
+            proven_at_ms: 1,
+            trust: Trust::Tee,
+        }
+    }
+
+    #[test]
+    fn a_cpu_only_tee_box_states_its_tdx_host_and_no_gpu() {
+        let p = tee_box("dstack-tdx", 0);
+
+        let v = verification_from(&p);
+        let view = p.to_view();
+
+        assert_eq!(v.summary, "TEE · Intel TDX (dstack-tdx) · GPUs: none");
+        let hardware = &v
+            .details
+            .iter()
+            .find(|(k, _)| k == "Hardware")
+            .expect("row")
+            .1;
+        assert_eq!(
+            hardware,
+            "Intel TDX confidential VM (dstack-tdx) · GPUs: none"
+        );
+        assert_eq!(
+            view.hardware,
+            "CPU TEE: dstack-tdx · GPUs: none · TEE · trust: tee"
+        );
+        assert_eq!(view.cpu_tee.as_deref(), Some("dstack-tdx"));
+    }
+
+    #[test]
+    fn a_gpu_tee_box_states_its_tdx_host_and_gpu_count() {
+        let p = tee_box("dstack-gcp-tdx", 8);
+
+        let v = verification_from(&p);
+
+        assert_eq!(v.summary, "TEE · Intel TDX (dstack-gcp-tdx) · GPUs: 8");
+        let hardware = &v
+            .details
+            .iter()
+            .find(|(k, _)| k == "Hardware")
+            .expect("row")
+            .1;
+        assert_eq!(
+            hardware,
+            "Intel TDX confidential VM (dstack-gcp-tdx) · GPUs: 8 NVIDIA, confidential computing on"
+        );
+        assert_eq!(
+            p.to_view().hardware,
+            "CPU TEE: dstack-gcp-tdx · GPUs: 8 · TEE · trust: tee"
+        );
     }
 
     #[test]

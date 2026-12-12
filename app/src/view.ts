@@ -46,7 +46,7 @@ export type View = {
   note_action: string | null;
   /** When the app next retries a failed proof on its own. */
   retry_at_ms: number | null;
-  /** The last passed proof, for the "Verified 14:31 · Intel TDX + NVIDIA GPU" line. */
+  /** The last passed proof, for the "Verified 14:31 · TEE · Intel TDX (dstack-gcp-tdx) · GPUs: 8" line. */
   verified: { at_ms: number; summary: string } | null;
   account: Account | null;
   endpoint: string;
@@ -217,7 +217,7 @@ export function sample(phase: Phase, opts: { firstRun?: boolean } = {}): View {
     note: notes[phase],
     note_action: null,
     retry_at_ms: phase === "failed" ? NOW + 30_000 : null,
-    verified: on ? { at_ms: NOW - MIN, summary: "Intel TDX + NVIDIA GPU" } : null,
+    verified: on ? { at_ms: NOW - MIN, summary: "TEE · Intel TDX (dstack-gcp-tdx) · GPUs: 8" } : null,
     account: opts.firstRun ? null : { name: "Trishool", key_last4: "9f2a" },
     endpoint: "http://127.0.0.1:8787",
     listening: true,
@@ -267,13 +267,13 @@ export function sampleVerification(failed?: boolean): VerificationView {
     details: failed
       ? []
       : [
-          ["Hardware", "Intel TDX confidential VM · 1 NVIDIA GPU, confidential computing on"],
+          ["Hardware", "Intel TDX confidential VM (dstack-gcp-tdx) · GPUs: 8 NVIDIA, confidential computing on"],
           ["Security firmware", "Up to date"],
           ["Software release", "trishool-gateway 2026.12.1 · approved"],
           ["Release fingerprint", "a3f9c07d…5e1c90d2"],
           ["Sealing key", "9f3ac1e0…61b7a3e4"],
         ],
-    summary: failed ? "" : "Intel TDX + NVIDIA GPU",
+    summary: failed ? "" : "TEE · Intel TDX (dstack-gcp-tdx) · GPUs: 8",
     tee: !failed,
     trust: failed ? "" : "secure hardware (TEE)",
   };

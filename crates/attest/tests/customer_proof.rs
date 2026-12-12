@@ -362,7 +362,7 @@ async fn every_refusal() {
             "cpu_proof_invalid",
         ),
         (
-            Box::new(|c| c.cpu = FakeCpu::with(&[("tee_variant", json!("dstack-tdx"))])),
+            Box::new(|c| c.cpu = FakeCpu::with(&[("tee_variant", json!("dstack-nitro-enclave"))])),
             "wrong_tee",
         ),
         (
@@ -455,18 +455,44 @@ async fn hex_is_compared_without_case_or_0x() {
 }
 
 #[tokio::test]
-async fn empty_release_lists_mean_google_tdx_only_and_any_tcb_status() {
+async fn empty_release_lists_mean_any_tdx_host_and_any_tcb_status() {
     let mut case = Case::new();
     case.release.tcb_statuses = vec![];
     case.cpu = FakeCpu::with(&[("tcb_status", json!("OutOfDate"))]);
     let verdict = case.run().await.expect("any tcb status passes");
     assert_eq!(verdict.tcb_status.as_deref(), Some("OutOfDate"));
 
+    for variant in ["dstack-gcp-tdx", "dstack-tdx", "dstack-acme-tdx"] {
+        let mut case = Case::new();
+        case.cpu = FakeCpu::with(&[("tee_variant", json!(variant))]);
+        let verdict = case.run().await.expect("any TDX host passes");
+        assert_eq!(verdict.facts["cpu_tee"], json!(variant));
+    }
+}
+
+#[tokio::test]
+async fn without_a_release_list_a_variant_that_is_not_tdx_is_refused() {
+    for variant in [
+        json!("dstack-nitro-enclave"),
+        json!(""),
+        json!("tdx-ish"),
+        Value::Null,
+    ] {
+        let mut case = Case::new();
+        case.cpu = FakeCpu::with(&[("tee_variant", variant.clone())]);
+        assert_eq!(case.refused().await, "wrong_tee", "{variant}");
+    }
+}
+
+#[tokio::test]
+async fn a_release_that_lists_tee_variants_is_honoured() {
     let mut case = Case::new();
+    case.release.tee_variants = vec!["dstack-gcp-tdx".into()];
     case.cpu = FakeCpu::with(&[("tee_variant", json!("dstack-tdx"))]);
     assert_eq!(case.refused().await, "wrong_tee");
+
     case.release.tee_variants = vec!["dstack-tdx".into()];
-    case.run().await.expect("bare-metal TDX named");
+    case.run().await.expect("the listed host passes");
 }
 
 #[tokio::test]
@@ -785,4 +811,133 @@ async fn a_boot_bundle_of_the_wrong_format_is_missing() {
     answer["attestation"] = json!(body.to_string());
 
     assert_eq!(boot_case(answer).refused().await, "gpu_proof_missing");
+}
+
+// The four facts every verdict states plainly: the CPU TEE, the GPUs (or none), TEE or not, and
+// how the box earned trust. A box with no GPU passes and says so; GPUs that are there must pass.
+
+/// A CPU-only box: `gpu` is "", no boot record, and no `gpu-attestation` event measured.
+fn cpu_only_answer(boot_field: Option<Value>) -> Value {
+    let mut body = json!({"attestation": attestation_with(vec![])});
+    if let Some(field) = boot_field {
+        body["boottime_gpu_evidence"] = field;
+    }
+    result_with(&[("attestation", json!(body.to_string())), ("gpu", json!(""))])
+}
+
+#[tokio::test]
+async fn google_tdx_with_a_gpu_states_its_four_facts() {
+    let record = boot_record();
+    let verdict = boot_case(boot_result(&record, &record))
+        .run()
+        .await
+        .expect("passes");
+
+    assert_eq!(verdict.facts["cpu_tee"], json!("dstack-gcp-tdx"));
+    assert_eq!(verdict.facts["gpus"], json!(1));
+    assert_eq!(verdict.facts["tee"], json!(true));
+    assert_eq!(verdict.facts["trust"], json!("tee"));
+    assert_eq!(
+        verdict.hardware_line(),
+        "CPU TEE: dstack-gcp-tdx · GPUs: 1 · TEE · trust: tee"
+    );
+}
+
+#[tokio::test]
+async fn a_phala_tdx_cpu_only_box_passes_with_no_gpus() {
+    for boot_field in [None, Some(Value::Null), Some(json!([]))] {
+        let mut case = boot_case(cpu_only_answer(boot_field.clone()));
+        case.cpu = FakeCpu::with(&[("tee_variant", json!("dstack-tdx"))]);
+
+        let verdict = case.run().await.expect("a CPU-only box passes");
+
+        assert_eq!(verdict.gpu_count, 0, "{boot_field:?}");
+        assert!(verdict.e2e_key.is_some());
+        assert_eq!(verdict.facts["cpu_tee"], json!("dstack-tdx"));
+        assert_eq!(verdict.facts["gpus"], json!("none"));
+        assert_eq!(verdict.facts["gpu_proof"], json!("none"));
+        assert_eq!(verdict.facts["tee"], json!(true));
+        assert!(case.gpu.seen.lock().expect("lock").is_empty());
+        assert_eq!(
+            verdict.hardware_line(),
+            "CPU TEE: dstack-tdx · GPUs: none · TEE · trust: tee"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unknown_vendors_tdx_cpu_only_box_passes() {
+    let mut case = boot_case(cpu_only_answer(None));
+    case.cpu = FakeCpu::with(&[("tee_variant", json!("dstack-acme-tdx"))]);
+
+    let verdict = case.run().await.expect("any TDX host passes");
+
+    assert_eq!(verdict.facts["cpu_tee"], json!("dstack-acme-tdx"));
+    assert_eq!(verdict.facts["gpus"], json!("none"));
+}
+
+#[tokio::test]
+async fn a_box_whose_measured_boot_saw_gpus_but_sends_no_proof_is_refused() {
+    let record = boot_record();
+    let measured = attestation_with(vec![gpu_event(event_bin(&boot_event(&record)))]);
+    for boot_field in [None, Some(Value::Null), Some(json!([]))] {
+        let mut body = json!({"attestation": measured});
+        if let Some(field) = boot_field {
+            body["boottime_gpu_evidence"] = field;
+        }
+        let answer = result_with(&[("attestation", json!(body.to_string())), ("gpu", json!(""))]);
+
+        assert_eq!(boot_case(answer).refused().await, "gpu_proof_missing");
+    }
+}
+
+#[tokio::test]
+async fn a_cpu_only_claim_needs_a_readable_attestation() {
+    let body = json!({"attestation": "zz"});
+    let answer = result_with(&[("attestation", json!(body.to_string())), ("gpu", json!(""))]);
+
+    assert_eq!(boot_case(answer).refused().await, "quote_not_attested");
+}
+
+#[tokio::test]
+async fn a_failing_gpu_claim_is_still_refused() {
+    let mut failed = boot_claim();
+    failed["measres"] = json!("fail");
+    let record = serde_json::to_vec(&json!({"claims": [failed]})).expect("json");
+    assert_eq!(
+        boot_case(boot_result(&record, &record)).refused().await,
+        "gpu_proof_invalid"
+    );
+
+    let mut case = Case::new();
+    case.gpu = FakeGpu::new(false);
+    assert_eq!(case.refused().await, "gpu_proof_invalid");
+}
+
+#[tokio::test]
+async fn nras_evidence_that_gives_no_claims_is_refused() {
+    struct NoClaims;
+    impl GpuVerifier for NoClaims {
+        fn verify<'a>(
+            &'a self,
+            _: &'a [Value],
+            _: &'a str,
+        ) -> BoxFut<'a, Result<Vec<Value>, Refused>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+    }
+    let case = Case::new();
+    let refused = check(
+        &case.answer,
+        &case.nonce,
+        case.card.as_deref(),
+        &case.release,
+        &case.cpu,
+        &NoClaims,
+        case.now_ms,
+    )
+    .await
+    .expect_err("no claims from GPU evidence is a refusal");
+
+    assert_eq!(refused.code, "gpu_proof_invalid");
 }

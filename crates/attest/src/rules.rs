@@ -10,8 +10,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{ApprovedRelease, Refused};
 
-/// dstack-verifier's name for Google Cloud's TDX: the only platform admitted by default.
-pub const GOOGLE_TDX: &str = "dstack-gcp-tdx";
 pub(crate) const BOOT_GPU_FORMAT: &str = "nvidia-nvattest-boottime-json-v1";
 const GPU_ATTESTATION_EVENT: &str = "gpu-attestation";
 /// Each GPU's claim in the boot record: NVIDIA's local verifier checked these at boot.
@@ -121,8 +119,10 @@ pub(crate) fn check_cpu(
         return Err(refused("cpu_proof_invalid"));
     }
     let variant = details.get("tee_variant").and_then(Value::as_str);
+    // No vendor is preferred: any TDX host dstack-verifier proved passes unless the release
+    // names its own list.
     let admitted = if release.tee_variants.is_empty() {
-        variant == Some(GOOGLE_TDX)
+        variant.is_some_and(is_tdx_variant)
     } else {
         variant.is_some_and(|v| release.tee_variants.iter().any(|t| t == v))
     };
@@ -168,6 +168,28 @@ pub(crate) fn check_cpu(
     let tcb_status = details.get("tcb_status").and_then(|s| s.as_str());
     tracing::info!(tcb_status = ?tcb_status, "attest.cpu_passed");
     Ok(())
+}
+
+/// A dstack-verifier variant for Intel TDX on any host: `dstack-tdx`, `dstack-gcp-tdx`, and
+/// whatever `dstack-<host>-tdx` comes next.
+fn is_tdx_variant(variant: &str) -> bool {
+    variant.split('-').next_back() == Some("tdx") && variant.contains('-')
+}
+
+/// Whether dstack's measured boot recorded GPUs: a `gpu-attestation` RTMR3 event in the
+/// attestation dstack-verifier just verified. A box that sends no GPU proof passes as having no
+/// GPU only when this is false.
+pub(crate) fn gpus_measured(attestation_hex: &str) -> Result<bool, Refused> {
+    let attestation = attestation(attestation_hex)?;
+    let events = map_get(&attestation, "stack")
+        .and_then(|stack| map_get(stack, "data"))
+        .and_then(|data| map_get(data, "runtime_events"));
+    let Some(rmpv::Value::Array(events)) = events else {
+        return Err(refused("quote_not_attested"));
+    };
+    Ok(events.iter().any(|event| {
+        map_get(event, "event").and_then(rmpv::Value::as_str) == Some(GPU_ATTESTATION_EVENT)
+    }))
 }
 
 /// A GPU claim passes when NVIDIA measured success and the nonce matched.
