@@ -79,7 +79,7 @@ pub struct ReceiptView {
 const CHECK_TITLES: [(&str, &str); 5] = [
     (
         "Genuine secure hardware",
-        "The hardware proof is signed by Intel and NVIDIA, and it checks out.",
+        "The box's TEE proof is genuine, and it checks out.",
     ),
     (
         "Fresh proof, made for you",
@@ -251,21 +251,6 @@ fn verification_from(p: &ProvenBox) -> Verification {
             .unwrap_or_default()
             .to_owned()
     };
-    let tee = fact("tee_variant");
-    let hw = if tee.contains("tdx") || tee.is_empty() {
-        "Intel TDX confidential VM"
-    } else {
-        "Confidential VM"
-    };
-    let host = if tee.is_empty() {
-        String::new()
-    } else {
-        format!(" ({tee})")
-    };
-    let gpus = match p.gpu_count {
-        0 => "GPUs: none".to_owned(),
-        n => format!("GPUs: {n} NVIDIA, confidential computing on"),
-    };
     let release = p
         .subject
         .get("release")
@@ -273,17 +258,16 @@ fn verification_from(p: &ProvenBox) -> Verification {
         .map(str::to_owned)
         .unwrap_or_else(|| fact("app_id"));
     let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
-    let mut details = vec![
-        ("Hardware".to_owned(), format!("{hw}{host} · {gpus}")),
-        (
-            "Security firmware".to_owned(),
-            if p.tcb_status.as_deref() == Some("UpToDate") {
-                "Up to date".into()
-            } else {
-                p.tcb_status.clone().unwrap_or_else(|| "Unknown".into())
-            },
-        ),
-    ];
+    // No hardware line (VarKrishin, 12 Dec 2026): what the box is made of is the platform's verify
+    // page's to state; this app checks only that its sealing key belongs to a proven box.
+    let mut details = vec![(
+        "Security firmware".to_owned(),
+        if p.tcb_status.as_deref() == Some("UpToDate") {
+            "Up to date".into()
+        } else {
+            p.tcb_status.clone().unwrap_or_else(|| "Unknown".into())
+        },
+    )];
     if !release.is_empty() {
         details.push(("Software release".into(), format!("{release} · approved")));
     }
@@ -298,19 +282,7 @@ fn verification_from(p: &ProvenBox) -> Verification {
         valid_until_ms: Some(p.not_after_ms),
         checks: checks_for(None),
         details,
-        summary: format!(
-            "TEE · {}{host} · GPUs: {}",
-            if hw.starts_with("Intel TDX") {
-                "Intel TDX"
-            } else {
-                "Confidential VM"
-            },
-            if p.gpu_count == 0 {
-                "none".to_owned()
-            } else {
-                p.gpu_count.to_string()
-            }
-        ),
+        summary: "TEE · sealing key bound to a proven box".into(),
         tee: true,
         trust: trust_label(p.trust).into(),
     }
@@ -1244,52 +1216,22 @@ mod tests {
         }
     }
 
+    // VarKrishin, 12 Dec 2026: the proxy shows no hardware line. It checks only that the key it
+    // seals to belongs to a proven box; hardware facts are for the platform's verify page.
     #[test]
-    fn a_cpu_only_tee_box_states_its_tdx_host_and_no_gpu() {
-        let p = tee_box("dstack-tdx", 0);
+    fn a_tee_box_view_states_no_hardware() {
+        for (variant, gpus) in [("dstack-tdx", 0), ("dstack-gcp-tdx", 8)] {
+            let p = tee_box(variant, gpus);
 
-        let v = verification_from(&p);
-        let view = p.to_view();
+            let v = verification_from(&p);
 
-        assert_eq!(v.summary, "TEE · Intel TDX (dstack-tdx) · GPUs: none");
-        let hardware = &v
-            .details
-            .iter()
-            .find(|(k, _)| k == "Hardware")
-            .expect("row")
-            .1;
-        assert_eq!(
-            hardware,
-            "Intel TDX confidential VM (dstack-tdx) · GPUs: none"
-        );
-        assert_eq!(
-            view.hardware,
-            "CPU TEE: dstack-tdx · GPUs: none · TEE · trust: tee"
-        );
-        assert_eq!(view.cpu_tee.as_deref(), Some("dstack-tdx"));
-    }
-
-    #[test]
-    fn a_gpu_tee_box_states_its_tdx_host_and_gpu_count() {
-        let p = tee_box("dstack-gcp-tdx", 8);
-
-        let v = verification_from(&p);
-
-        assert_eq!(v.summary, "TEE · Intel TDX (dstack-gcp-tdx) · GPUs: 8");
-        let hardware = &v
-            .details
-            .iter()
-            .find(|(k, _)| k == "Hardware")
-            .expect("row")
-            .1;
-        assert_eq!(
-            hardware,
-            "Intel TDX confidential VM (dstack-gcp-tdx) · GPUs: 8 NVIDIA, confidential computing on"
-        );
-        assert_eq!(
-            p.to_view().hardware,
-            "CPU TEE: dstack-gcp-tdx · GPUs: 8 · TEE · trust: tee"
-        );
+            assert_eq!(v.summary, "TEE · sealing key bound to a proven box");
+            assert!(v.details.iter().all(|(k, _)| k != "Hardware"), "{variant}");
+            let shown = serde_json::to_string(&(&v.details, &v.checks, &p.to_view())).unwrap();
+            for word in ["GPU", "NVIDIA", "H100", "hardware\":", "cpu_tee"] {
+                assert!(!shown.contains(word), "{variant}: {word} in {shown}");
+            }
+        }
     }
 
     #[test]

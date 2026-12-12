@@ -623,17 +623,16 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
                 }
             }
         }
-        // Diagnostics only: the hardware this run proved. The window never shows these.
+        // Diagnostics only: the boxes this run proved. The window never shows these.
         let proven = svc.snapshot().boxes;
         boxes = json!(proven);
         if !j {
             for b in &proven {
                 println!(
-                    "  {} {} · {} · {} · TCB {} · card valid until {}",
+                    "  {} {} · {} · TCB {} · card valid until {}",
                     b.short,
                     b.model,
                     b.trust_label,
-                    b.hardware,
                     b.tcb_status
                         .as_deref()
                         .unwrap_or(if b.tee { "?" } else { "n/a" }),

@@ -135,8 +135,6 @@ impl ProvenBox {
             tee: self.trust.is_tee(),
             trust: trust_word(self.trust).to_owned(),
             trust_label: trust_label(self.trust).to_owned(),
-            cpu_tee: fact("cpu_tee").filter(|tee| tee != "none"),
-            hardware: trishool_attest::hardware_line(&self.facts),
         }
     }
 }

@@ -67,10 +67,6 @@ export interface BoxProof {
   trust: string;
   /** e.g. "operator-attested (proved by operator)" */
   trust_label: string;
-  /** The CPU TEE dstack-verifier named, e.g. "dstack-tdx"; null for a non-TEE box. */
-  cpu_tee: string | null;
-  /** "CPU TEE: dstack-tdx · GPUs: none · TEE · trust: tee" */
-  hardware: string;
 }
 
 export interface AgentInfo {
@@ -166,7 +162,7 @@ export interface Verification {
   checked_at_ms: number;
   valid_until_ms: number | null;
   checks: CheckView[];
-  /** [label, value] pairs, e.g. ["Hardware", "Intel TDX confidential VM (dstack-tdx) · GPUs: none"]. */
+  /** [label, value] pairs, e.g. ["Security firmware", "Up to date"]. */
   details: [string, string][];
   summary: string;
   /** false when the proven box is operator-attested (no TEE). */

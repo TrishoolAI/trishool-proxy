@@ -112,35 +112,6 @@ pub struct Verdict {
     pub trust: Trust,
 }
 
-impl Verdict {
-    /// The four facts in one line, e.g. `CPU TEE: dstack-tdx · GPUs: none · TEE · trust: tee`.
-    pub fn hardware_line(&self) -> String {
-        hardware_line(&self.facts)
-    }
-}
-
-/// The four facts from a verdict's `facts`, in one line (for the CLI and logs).
-pub fn hardware_line(facts: &Value) -> String {
-    let cpu = facts
-        .get("cpu_tee")
-        .and_then(Value::as_str)
-        .unwrap_or("none");
-    let gpus = match facts.get("gpus") {
-        Some(Value::Number(n)) => n.to_string(),
-        _ => "none".into(),
-    };
-    let tee = if facts.get("tee") == Some(&Value::Bool(true)) {
-        "TEE"
-    } else {
-        "non-TEE"
-    };
-    let trust = facts
-        .get("trust")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    format!("CPU TEE: {cpu} · GPUs: {gpus} · {tee} · trust: {trust}")
-}
-
 /// `gpus` as the verdict states it: a count, or "none".
 pub(crate) fn gpus_fact(count: usize) -> Value {
     if count == 0 {

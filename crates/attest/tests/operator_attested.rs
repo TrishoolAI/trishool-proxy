@@ -533,8 +533,4 @@ fn a_good_operator_attested_box_passes_as_operator_attested_never_as_tee() {
     assert_eq!(v.facts["cpu_tee"], json!("none"));
     assert_eq!(v.facts["gpus"], json!(1));
     assert_eq!(v.facts["trust"], json!("operator_attested"));
-    assert_eq!(
-        v.hardware_line(),
-        "CPU TEE: none · GPUs: 1 · non-TEE · trust: operator_attested"
-    );
 }

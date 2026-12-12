@@ -105,12 +105,6 @@ pub struct BoxProof {
     /// e.g. "operator-attested (proved by operator)".
     #[serde(default)]
     pub trust_label: String,
-    /// The CPU TEE dstack-verifier named (e.g. `dstack-tdx`); None for a non-TEE box.
-    #[serde(default)]
-    pub cpu_tee: Option<String>,
-    /// The four facts in one line: `CPU TEE: dstack-tdx · GPUs: none · TEE · trust: tee`.
-    #[serde(default)]
-    pub hardware: String,
 }
 
 fn yes() -> bool {

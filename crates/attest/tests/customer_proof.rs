@@ -877,10 +877,6 @@ async fn google_tdx_with_a_gpu_states_its_four_facts() {
     assert_eq!(verdict.facts["gpus"], json!(1));
     assert_eq!(verdict.facts["tee"], json!(true));
     assert_eq!(verdict.facts["trust"], json!("tee"));
-    assert_eq!(
-        verdict.hardware_line(),
-        "CPU TEE: dstack-gcp-tdx · GPUs: 1 · TEE · trust: tee"
-    );
 }
 
 #[tokio::test]
@@ -898,10 +894,6 @@ async fn a_phala_tdx_cpu_only_box_passes_with_no_gpus() {
         assert_eq!(verdict.facts["gpu_proof"], json!("none"));
         assert_eq!(verdict.facts["tee"], json!(true));
         assert!(case.gpu.seen.lock().expect("lock").is_empty());
-        assert_eq!(
-            verdict.hardware_line(),
-            "CPU TEE: dstack-tdx · GPUs: none · TEE · trust: tee"
-        );
     }
 }
 
