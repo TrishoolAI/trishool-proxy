@@ -871,35 +871,6 @@ impl Engine {
             response,
         })
     }
-
-    /// The compose hashes this proxy's approved release allows, for the receipt's compose step.
-    pub fn allowed_compose(&self) -> Vec<String> {
-        self.cfg.release.compose_hashes.clone()
-    }
-
-    /// The box's kept proof from the public route, for the receipt check.
-    pub async fn attested(&self, attestation_id: &str) -> Option<trishool_receipts::Attested> {
-        if !attestation_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return None;
-        }
-        let answer = self
-            .client
-            .get(format!(
-                "{}/v1/attestations/{attestation_id}",
-                self.cfg.gateway
-            ))
-            .send()
-            .await
-            .ok()?;
-        if !answer.status().is_success() {
-            return None;
-        }
-        let body: Value = answer.json().await.ok()?;
-        trishool_receipts::Attested::from_public(&body).ok()
-    }
 }
 
 /// The events inside one hub `chunk` line: bare JSON objects one a line, or `data: {...}` lines.

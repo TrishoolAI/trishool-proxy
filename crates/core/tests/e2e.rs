@@ -74,13 +74,14 @@ struct Gw {
     never_opens: Mutex<HashSet<String>>,
     /// The next send answers 400 e2e_model_mismatch (a pool update moved the box).
     moved_once: AtomicBool,
-    /// The next proved box is rebuilt right after its proof: the proof the proxy holds is stale.
-    /// (Answers here carry no receipt, so the proxy re-proves after each one anyway.)
-    rebuild_after_proof_once: AtomicBool,
     /// After an e2e_open_failed, the gateway offers the failing box last (it routes elsewhere).
     reroute_on_open_failed: AtomicBool,
     /// Operator-attested (non-TEE) boxes: they answer with the box key's signature, not a quote.
     operator_boxes: Mutex<HashSet<String>>,
+    /// Phala CPU-only boxes (dstack-tdx, no GPU): no GPU evidence, the CPU check names dstack-tdx.
+    phala_cpu_boxes: Mutex<HashSet<String>>,
+    /// A Phala CPU box leaves out dstack's runtime event log.
+    drop_event_log: AtomicBool,
     /// Operator cards served.
     cards: AtomicUsize,
     /// Sign operator cards with this seed instead of the vectors' operator seed.
@@ -170,9 +171,6 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
     let nonce = asked["nonce"].as_str().unwrap();
     let not_after = trishool_proxy_core::usage::now_ms() / 1000 + 3600;
     let card = json!({"e2e_key": gw.test_box(&id).e2e_key(), "not_after": not_after, "subject": {"model_release_id": "rel-1"}}).to_string();
-    if gw.rebuild_after_proof_once.swap(false, Ordering::SeqCst) {
-        gw.rebuild(&id);
-    }
     let digest = format!("sha256:{}", hex::encode(Sha256::digest(card.as_bytes())));
     if lock(&gw.operator_boxes).contains(&id) {
         let sig = vector_seed("box_private_seed_hex").sign(&statement(&digest, nonce));
@@ -186,15 +184,34 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
         }))
         .into_response();
     }
-    // The "quote" carries what the fake checker needs to answer like dstack-verifier would.
-    let quote = json!({"nonce": nonce, "kd": digest, "bad": lock(&gw.bad).contains(&id)});
+    let phala_cpu = lock(&gw.phala_cpu_boxes).contains(&id);
+    let event_log = !gw.drop_event_log.load(Ordering::SeqCst);
+    let attestation = fake_attestation(
+        nonce,
+        &digest,
+        lock(&gw.bad).contains(&id),
+        phala_cpu && event_log,
+    );
+    if phala_cpu {
+        return axum::Json(json!({
+            "server_id": id,
+            "attest_result": {
+                "attestation": json!({"attestation": attestation}).to_string(),
+                "info": json!({"app_id": release().app_id}).to_string(),
+                "gpu": "",
+                "keyset_digest": digest,
+                "card": card,
+            }
+        }))
+        .into_response();
+    }
     let evidence = json!([{"arch": "HOPPER", "certificate": "c", "evidence": "e"}]);
     let bundle = json!({"vendor": "nvidia", "format": "nvidia-nvattest-collect-evidence-json-v1",
         "evidence": hex::encode(serde_json::to_vec(&evidence).unwrap())});
     axum::Json(json!({
         "server_id": id,
         "attest_result": {
-            "attestation": json!({"attestation": hex::encode(quote.to_string())}).to_string(),
+            "attestation": json!({"attestation": attestation}).to_string(),
             "info": json!({"app_id": release().app_id}).to_string(),
             "gpu": json!({"bundles": [bundle]}).to_string(),
             "keyset_digest": digest,
@@ -293,7 +310,9 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
             } else {
                 ANSWER
             };
-            signed_receipt(&id, &plaintext, &blob, text)
+            let served =
+                json!({"zdr": true, "tee": "tdx+h100-cc", "trust": "hardware", "sealed": true});
+            signed_receipt(&id, &plaintext, &blob, text, served)
         } else {
             Value::Null
         };
@@ -337,7 +356,13 @@ async fn gw_attestation(Path(id): Path<String>) -> Response {
 }
 
 /// A box-signed v2 receipt for this sealed request and an answer with `text`.
-fn signed_receipt(server_id: &str, plaintext: &[u8], blob: &[u8], text: &str) -> Value {
+fn signed_receipt(
+    server_id: &str,
+    plaintext: &[u8],
+    blob: &[u8],
+    text: &str,
+    served: Value,
+) -> Value {
     let sha = |b: &[u8]| hex::encode(Sha256::digest(b));
     let opened: Value = serde_json::from_slice(plaintext).unwrap();
     let response_pk = STANDARD
@@ -356,7 +381,7 @@ fn signed_receipt(server_id: &str, plaintext: &[u8], blob: &[u8], text: &str) ->
         "req_sha256": sha(plaintext),
         "resp_sha256": trishool_receipts::answer_sha256(text, None).unwrap(),
         "caller": null,
-        "served": {"zdr": true, "tee": "tdx+h100-cc", "trust": "hardware", "sealed": true},
+        "served": served,
         "box": {"server_id": server_id, "box_release_id": "r1", "attestation_id": proof_id()},
         "session_id": format!("sha256:{}", proof_id()),
         "workload_keyset_digest": null,
@@ -442,11 +467,63 @@ async fn gateway() -> (Arc<Gw>, String) {
 
 // ---------------------------------------------------------------- fake hardware checkers
 
+/// A dstack attestation (MessagePack, hex) with an honest version 4 TDX quote for this nonce, plus
+/// a `fake` entry carrying what the fake checker needs to answer like dstack-verifier would.
+fn fake_attestation(nonce: &str, keyset_digest: &str, bad: bool, phala_cpu: bool) -> String {
+    use rmpv::Value as M;
+    let mut quote = vec![0u8; 632];
+    quote[0..2].copy_from_slice(&4u16.to_le_bytes());
+    quote[4..8].copy_from_slice(&0x81u32.to_le_bytes());
+    quote[568..600].copy_from_slice(&binding(&statement(keyset_digest, nonce)));
+    let variant = if phala_cpu {
+        "dstack-tdx"
+    } else {
+        "dstack-gcp-tdx"
+    };
+    let fake =
+        json!({"nonce": nonce, "kd": keyset_digest, "bad": bad, "variant": variant}).to_string();
+    let doc = M::Map(vec![
+        (
+            M::from("platform"),
+            M::Map(vec![(
+                M::from("data"),
+                M::Map(vec![(M::from("quote"), M::Binary(quote))]),
+            )]),
+        ),
+        (M::from("fake"), M::from(fake.as_str())),
+    ]);
+    let doc = match (phala_cpu, doc) {
+        // dstack's runtime event log, with no gpu-attestation event: no GPU was measured at boot.
+        (true, M::Map(mut entries)) => {
+            entries.push((
+                M::from("stack"),
+                M::Map(vec![(
+                    M::from("data"),
+                    M::Map(vec![(M::from("runtime_events"), M::Array(vec![]))]),
+                )]),
+            ));
+            M::Map(entries)
+        }
+        (_, doc) => doc,
+    };
+    let mut out = vec![];
+    rmpv::encode::write_value(&mut out, &doc).unwrap();
+    hex::encode(out)
+}
+
 struct FakeCpu;
 
 impl CpuVerifier for FakeCpu {
     fn verify<'a>(&'a self, attestation_hex: &'a str) -> BoxFut<'a, Result<Value, Refused>> {
-        let quote: Value = serde_json::from_slice(&hex::decode(attestation_hex).unwrap()).unwrap();
+        let doc = rmpv::decode::read_value(&mut hex::decode(attestation_hex).unwrap().as_slice())
+            .unwrap();
+        let fake = doc
+            .as_map()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("fake"))
+            .unwrap();
+        let quote: Value = serde_json::from_str(fake.1.as_str().unwrap()).unwrap();
         let report = binding(&statement(
             quote["kd"].as_str().unwrap(),
             quote["nonce"].as_str().unwrap(),
@@ -458,7 +535,7 @@ impl CpuVerifier for FakeCpu {
         };
         let answer = json!({"is_valid": true, "details": {
             "quote_verified": true, "event_log_verified": true, "os_image_hash_verified": true,
-            "tee_variant": "dstack-gcp-tdx",
+            "tee_variant": quote["variant"],
             "report_data": format!("{}{}", hex::encode(report), "00".repeat(32)),
             "tcb_status": "UpToDate",
             "key_provider": {"name": "kms", "id": release().key_provider_id},
@@ -598,16 +675,51 @@ async fn refused_with(r: reqwest::Response, status: u16, code: &str) -> String {
     body
 }
 
-fn lenient(s: &mut Settings) {
-    s.strict_receipts = false;
+// ---------------------------------------------------------------- the sealed path
+
+// VarKrishin's next Phala CPU run (12 Dec 2026): a dstack-tdx box with no GPU is proven, the
+// request is sealed to its key, and the answer opens here. The gateway carries sealed bytes only.
+#[tokio::test]
+async fn a_phala_cpu_box_is_proven_sealed_to_and_its_answer_opens_here() {
+    let (gw, url) = gateway().await;
+    lock(&gw.phala_cpu_boxes).extend(["box-a1".to_owned(), "box-b2".to_owned()]);
+    let p = protected(&url, |_| {}).await;
+
+    let r = p.chat(false).await;
+
+    let status = r.status();
+    let answer: Value = r.json().await.unwrap();
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(answer["choices"][0]["message"]["content"], ANSWER);
+    assert_eq!(lock(&gw.opened)[0]["messages"][0]["content"], PROMPT);
+    assert!(lock(&gw.carried).iter().all(|b| !b.contains(PROMPT)));
+    let v = p.svc.verification().expect("a proof");
+    assert!(v.ok, "{v:?}");
+    assert!(v.summary.starts_with("TEE"), "{}", v.summary);
+    assert_eq!(lock(&gw.sends)[0].0, "box-a1");
 }
 
-// ---------------------------------------------------------------- the sealed path
+// A box that sends no GPU proof must send dstack's event log, so "no GPU" is proven from its
+// measured boot, never just claimed. Without it the box is refused and nothing is sent. (A boot
+// log that did measure a GPU is refused in crates/attest's customer_proof tests.)
+#[tokio::test]
+async fn a_cpu_box_must_send_a_readable_event_log() {
+    let (gw, url) = gateway().await;
+    lock(&gw.phala_cpu_boxes).insert("box-a1".to_owned());
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    gw.drop_event_log.store(true, Ordering::SeqCst);
+    let p = protected(&url, |_| {}).await;
+
+    let r = p.chat(false).await;
+
+    assert_eq!(r.status(), 502);
+    assert!(lock(&gw.sends).is_empty());
+}
 
 #[tokio::test]
 async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
 
     let r = p.chat(false).await;
     assert_eq!(r.status(), 200);
@@ -616,7 +728,6 @@ async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
     assert!(v.checks.iter().all(|c| c.ok == Some(true)));
     // The window never names boxes.
     assert!(!serde_json::to_string(&v).unwrap().contains("box-a1"));
-    assert_eq!(r.headers()["x-trishool-receipt-verified"], "false");
     let answer: Value = r.json().await.unwrap();
     assert_eq!(answer["choices"][0]["message"]["content"], ANSWER);
 
@@ -653,7 +764,7 @@ async fn turning_on_is_not_tied_to_any_model_or_box() {
     let (gw, url) = gateway().await;
     lock(&gw.offer).clear();
 
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
 
     // No route asked, no box proven at start: each request proves its own box.
     assert_eq!(gw.routes.load(Ordering::SeqCst), 0);
@@ -667,129 +778,116 @@ async fn turning_on_is_not_tied_to_any_model_or_box() {
 #[tokio::test]
 async fn a_streamed_answer_opens_piece_by_piece() {
     let (_gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     let r = p.chat(true).await;
     assert_eq!(r.status(), 200);
     let text = r.text().await.unwrap();
     assert!(text.contains("\"content\":\"Hello from \""), "{text}");
     assert!(text.contains("\"content\":\"the sealed box\""));
     assert!(text.contains("\"total_tokens\":14"));
-    // The data events end with [DONE]; only the receipt-check comment follows it.
-    let (data, _) = split_check(&text);
-    assert!(data.ends_with("data: [DONE]\n\n"), "{text}");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
 }
 
-// ---------------------------------------------------------------- stream receipts
+// ---------------------------------------------------------------- receipts pass through
 
-const CHECK_PREFIX: &str = ": trishool-receipt-check ";
-
-/// The stream split at its one receipt-check comment: (bytes before it, the check JSON).
-fn split_check(body: &str) -> (&str, Value) {
-    let at = body.find(CHECK_PREFIX).expect("a receipt-check comment");
-    let (before, line) = body.split_at(at);
-    assert!(line.ends_with("\n\n"), "{line:?}");
-    assert_eq!(line.matches(CHECK_PREFIX).count(), 1);
-    let json = line[CHECK_PREFIX.len()..].trim_end_matches('\n');
-    (before, serde_json::from_str(json).unwrap())
-}
-
-fn sha_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
+// VarKrishin, 12 Dec 2026: the proxy does none of the receipt checking. Receipts are verified on
+// the Trishool website, or by the customer reading the returned JSON. The proxy passes the
+// receipt and its id through unchanged, holds nothing back and judges nothing.
 
 #[tokio::test]
-async fn a_stream_ends_with_the_receipt_check_after_done_and_hashes_what_was_sent() {
+async fn a_whole_answer_carries_the_receipt_unchanged_and_no_verdict() {
     let (gw, url) = gateway().await;
     gw.sign_receipts.store(true, Ordering::SeqCst);
-    let p = protected(&url, lenient).await;
-    let r = p.chat(true).await;
+    // A receipt that names another answer: a check would fail it. The proxy doesn't check.
+    gw.receipt_for_other_answer.store(true, Ordering::SeqCst);
+    let p = protected(&url, |_| {}).await;
+
+    let r = p.chat(false).await;
+
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID);
-    let body = r.text().await.unwrap();
-    let (before, check) = split_check(&body);
-    // The data events are untouched and end with [DONE]; the comment is the only thing after it.
-    assert!(before.ends_with("data: [DONE]\n\n"), "{before}");
-    assert!(before.contains("\"content\":\"Hello from \""));
-    assert!(!before.contains(CHECK_PREFIX));
-    assert_eq!(check["receipt_id"], RECEIPT_ID);
-    assert_eq!(check["verified"], true, "{check}");
-    assert_eq!(check["status"], "verified");
-    assert_eq!(check["failed_step"], Value::Null);
-    assert!(check["steps"].as_array().is_some_and(|s| !s.is_empty()));
-    // stream_sha256 = SHA-256 of every byte before the comment; one changed byte changes it.
-    assert_eq!(check["stream_sha256"], sha_hex(before.as_bytes()));
-    let mut changed = before.as_bytes().to_vec();
-    changed[10] ^= 1;
-    assert_ne!(check["stream_sha256"], sha_hex(&changed));
+    assert!(r.headers().get("x-trishool-receipt-verified").is_none());
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], ANSWER);
+    assert_eq!(body["trishool_receipt"]["receipt_id"], RECEIPT_ID);
+    assert!(body.get("trishool_receipt_check").is_none(), "{body}");
 }
 
 #[tokio::test]
-async fn a_stream_whose_receipt_fails_says_which_step_failed() {
+async fn a_stream_ends_at_done_with_no_check_line() {
     let (gw, url) = gateway().await;
     gw.sign_receipts.store(true, Ordering::SeqCst);
     gw.receipt_for_other_answer.store(true, Ordering::SeqCst);
-    let p = protected(&url, lenient).await;
-    let body = p.chat(true).await.text().await.unwrap();
-    let (before, check) = split_check(&body);
-    assert!(before.ends_with("data: [DONE]\n\n"));
-    assert_eq!(check["verified"], false);
-    assert_eq!(check["status"], "failed");
-    assert_eq!(check["failed_step"], "hashes", "{check}");
-    assert_eq!(check["stream_sha256"], sha_hex(before.as_bytes()));
-}
+    let p = protected(&url, |_| {}).await;
 
-#[tokio::test]
-async fn a_stream_without_a_receipt_says_none() {
-    let (_gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
-    let body = p.chat(true).await.text().await.unwrap();
-    let (_, check) = split_check(&body);
-    assert_eq!(check["verified"], false);
-    assert_eq!(check["status"], "none");
-    assert_eq!(check["failed_step"], "receipt_missing");
-}
-
-#[tokio::test]
-async fn a_failed_stream_sends_its_error_event_then_a_none_check() {
-    let (gw, url) = gateway().await;
-    *lock(&gw.stream_fails_with) = Some("box_crashed".into());
-    let p = protected(&url, lenient).await;
     let r = p.chat(true).await;
+
+    assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID);
     let body = r.text().await.unwrap();
-    let (before, check) = split_check(&body);
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    assert!(!body.contains("trishool-receipt-check"), "{body}");
+}
+
+#[tokio::test]
+async fn an_answer_without_a_receipt_is_delivered() {
+    let (_gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+
+    let r = p.chat(false).await;
+
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], ANSWER);
+}
+
+#[tokio::test]
+async fn a_receipt_the_box_signed_for_another_answer_does_not_drop_the_box() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    gw.receipt_for_other_answer.store(true, Ordering::SeqCst);
+    let p = protected(&url, |_| {}).await;
+    assert_eq!(p.chat(false).await.status(), 200);
+    let attests = gw.attests.load(Ordering::SeqCst);
+
+    assert_eq!(p.chat(false).await.status(), 200);
+
+    assert_eq!(gw.attests.load(Ordering::SeqCst), attests, "no new proof");
+}
+
+#[tokio::test]
+async fn a_failed_stream_ends_with_its_error_event() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.stream_fails_with) = Some("box_crashed".into());
+    let p = protected(&url, |_| {}).await;
+
+    let r = p.chat(true).await;
+
+    assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID);
+    let body = r.text().await.unwrap();
     assert!(
-        before.ends_with(
+        body.ends_with(
             "data: {\"error\":{\"code\":\"box_crashed\",\"message\":\"The request failed.\"}}\n\n"
         ),
-        "{before}"
+        "{body}"
     );
-    assert_eq!(check["receipt_id"], RECEIPT_ID);
-    assert_eq!(check["verified"], false);
-    assert_eq!(check["status"], "none");
-    assert_eq!(check["failed_step"], "box_crashed");
-    assert_eq!(check["steps"], json!([]));
-    assert_eq!(check["stream_sha256"], sha_hex(before.as_bytes()));
 }
 
 #[tokio::test]
 async fn a_whole_answer_passes_the_receipt_id_through() {
     let (gw, url) = gateway().await;
     gw.sign_receipts.store(true, Ordering::SeqCst);
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     let r = p.chat(false).await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID);
-    assert_eq!(r.headers()["x-trishool-receipt-verified"], "true");
-    let body = r.text().await.unwrap();
-    assert!(!body.contains(CHECK_PREFIX));
 }
 
 #[tokio::test]
-async fn anthropic_messages_pass_the_receipt_id_through_and_add_no_comment() {
+async fn anthropic_messages_pass_the_receipt_id_through() {
     let (gw, url) = gateway().await;
     gw.sign_receipts.store(true, Ordering::SeqCst);
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     for stream in [false, true] {
         let r = p
             .http
@@ -805,7 +903,7 @@ async fn anthropic_messages_pass_the_receipt_id_through_and_add_no_comment() {
         assert_eq!(r.status(), 200);
         assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID, "stream={stream}");
         let body = r.text().await.unwrap();
-        assert!(!body.contains(CHECK_PREFIX), "{body}");
+        assert!(!body.contains("trishool-receipt-check"), "{body}");
         // The usage row keeps the receipt id, so it can be checked on the website.
         let row = p.svc.usage(1, None).remove(0);
         assert_eq!(
@@ -817,20 +915,9 @@ async fn anthropic_messages_pass_the_receipt_id_through_and_add_no_comment() {
 }
 
 #[tokio::test]
-async fn strict_receipts_hold_back_an_answer_without_a_good_receipt() {
-    let (_gw, url) = gateway().await;
-    let p = protected(&url, |_| {}).await;
-    let r = p.chat(false).await;
-    assert_eq!(r.status(), 502);
-    let body = r.text().await.unwrap();
-    assert!(body.contains("receipt_failed"));
-    assert!(!body.contains(ANSWER));
-}
-
-#[tokio::test]
 async fn a_full_box_moves_to_the_gateways_next_choice_with_its_new_token() {
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     lock(&gw.full).insert("box-a1".into());
     let r = p.chat(false).await;
     assert_eq!(r.status(), 200);
@@ -848,7 +935,7 @@ async fn a_full_box_moves_to_the_gateways_next_choice_with_its_new_token() {
 #[tokio::test]
 async fn a_refused_route_token_is_retried_once_on_a_fresh_route() {
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     let routes = gw.routes.load(Ordering::SeqCst);
     gw.refuse_token_once.store(true, Ordering::SeqCst);
     let r = p.chat(false).await;
@@ -868,19 +955,19 @@ async fn a_refused_route_token_is_retried_once_on_a_fresh_route() {
 #[tokio::test]
 async fn a_rebuilt_box_is_proven_again_and_the_first_request_still_served() {
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     assert_eq!(p.chat(false).await.status(), 200);
     let attests = gw.attests.load(Ordering::SeqCst);
     let sends = lock(&gw.sends).len();
-    gw.rebuild_after_proof_once.store(true, Ordering::SeqCst);
+    gw.rebuild("box-a1");
 
     let r = p.chat(false).await;
 
     assert_eq!(r.status(), 200);
     assert_eq!(
         gw.attests.load(Ordering::SeqCst),
-        attests + 2,
-        "the stale proof, then one new one"
+        attests + 1,
+        "the kept proof was stale: one new one"
     );
     let sends = lock(&gw.sends)[sends..].to_vec();
     assert_eq!(
@@ -896,9 +983,7 @@ async fn a_rebuilt_box_is_proven_again_and_the_first_request_still_served() {
 #[tokio::test]
 async fn n67_two_rebuilt_boxes_are_each_proven_again_and_the_request_still_served() {
     let (gw, url) = gateway().await;
-    // Answers carry receipts, so the proxy keeps each proof (as with the real gateway).
-    gw.sign_receipts.store(true, Ordering::SeqCst);
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     for id in ["box-b2", "box-a1"] {
         *lock(&gw.offer) = vec![id.into()];
         assert_eq!(p.chat_in(false, id).await.status(), 200, "{id} proven");
@@ -925,7 +1010,7 @@ async fn n67_two_rebuilt_boxes_are_each_proven_again_and_the_request_still_serve
 #[tokio::test]
 async fn n67_resends_after_changed_boxes_stop_at_box_tries() {
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     let ids = ["box-a1", "box-b2", "box-c3", "box-d4"];
     *lock(&gw.offer) = ids.iter().map(|b| b.to_string()).collect();
     lock(&gw.never_opens).extend(ids.iter().map(|b| b.to_string()));
@@ -950,7 +1035,7 @@ async fn n67_resends_after_changed_boxes_stop_at_box_tries() {
 #[tokio::test]
 async fn a_box_moved_to_another_model_is_proven_again_and_the_request_still_served() {
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     assert_eq!(p.chat(false).await.status(), 200);
     let attests = gw.attests.load(Ordering::SeqCst);
     let sends = lock(&gw.sends).len();
@@ -961,8 +1046,8 @@ async fn a_box_moved_to_another_model_is_proven_again_and_the_request_still_serv
     assert_eq!(r.status(), 200);
     assert_eq!(
         gw.attests.load(Ordering::SeqCst),
-        attests + 2,
-        "its moved proof dropped, proven again"
+        attests + 1,
+        "its moved proof dropped, proven again once"
     );
     assert_eq!(lock(&gw.sends).len() - sends, 2);
 }
@@ -970,7 +1055,7 @@ async fn a_box_moved_to_another_model_is_proven_again_and_the_request_still_serv
 #[tokio::test]
 async fn a_box_still_refusing_after_its_new_proof_is_returned_as_is_without_a_loop() {
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     assert_eq!(p.chat(false).await.status(), 200);
     let sends = lock(&gw.sends).len();
     lock(&gw.never_opens).insert("box-a1".into());
@@ -992,7 +1077,7 @@ async fn a_box_still_refusing_after_its_new_proof_is_returned_as_is_without_a_lo
 #[tokio::test]
 async fn a_token_older_than_six_seconds_is_renewed_before_sending() {
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     // A box not yet proven, whose proof takes longer than the token's safe age.
     *lock(&gw.offer) = vec!["box-c3".into()];
     *lock(&gw.attest_delay) = Duration::from_millis(6_300);
@@ -1025,7 +1110,7 @@ async fn a_token_older_than_six_seconds_is_renewed_before_sending() {
 async fn a_box_with_the_wrong_software_is_never_sent_anything() {
     let (gw, url) = gateway().await;
     lock(&gw.bad).insert("box-a1".into());
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
     let v = p.svc.verification().unwrap();
     assert!(!v.ok);
@@ -1042,7 +1127,7 @@ async fn a_box_with_the_wrong_software_is_never_sent_anything() {
 #[tokio::test]
 async fn an_unreachable_gateway_is_offline_and_nothing_is_sent() {
     let dead = format!("http://127.0.0.1:{}", free_port());
-    let p = proxy(&dead, lenient).await;
+    let p = proxy(&dead, |_| {}).await;
     let snap = p.svc.start().await;
     assert_eq!(snap.protection, Protection::Offline);
     assert_eq!(p.chat(false).await.status(), 503);
@@ -1063,7 +1148,7 @@ async fn without_an_approved_release_protection_does_not_start() {
 #[tokio::test]
 async fn the_local_api_needs_a_local_token() {
     let (_gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     let body = Proxy::chat_body(false);
     let none = p
         .http
@@ -1115,7 +1200,7 @@ async fn the_local_api_needs_a_local_token() {
 #[tokio::test]
 async fn browser_pages_and_strange_hosts_are_refused() {
     let (_gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     let page = p
         .http
         .post(format!("{}/v1/chat/completions", p.url))
@@ -1159,7 +1244,6 @@ async fn browser_pages_and_strange_hosts_are_refused() {
 async fn an_allowed_client_host_is_accepted() {
     let (_gw, url) = gateway().await;
     let p = protected(&url, |s| {
-        s.strict_receipts = false;
         s.client_hosts = vec!["proxy.internal".into()];
     })
     .await;
@@ -1190,7 +1274,7 @@ async fn the_local_api_listens_on_this_machine_only_by_default() {
 #[tokio::test]
 async fn before_protection_every_inference_is_refused() {
     let (gw, url) = gateway().await;
-    let p = proxy(&url, lenient).await;
+    let p = proxy(&url, |_| {}).await;
     let r = p.chat(false).await;
     assert_eq!(r.status(), 503);
     let anthropic = p.http.post(format!("{}/v1/messages", p.url)).header("x-api-key", &p.token)
@@ -1203,7 +1287,7 @@ async fn before_protection_every_inference_is_refused() {
 #[tokio::test]
 async fn a_refused_api_key_is_not_kept() {
     let (_gw, url) = gateway().await;
-    let p = proxy(&url, lenient).await;
+    let p = proxy(&url, |_| {}).await;
     let refused = p
         .svc
         .sign_in("tri-wrong-key-0123456789abcdef")
@@ -1224,7 +1308,6 @@ fn operator_box(gw: &Gw) {
 }
 
 fn pinned(s: &mut Settings) {
-    s.strict_receipts = false;
     s.operator_key = operator_key();
 }
 
@@ -1260,7 +1343,6 @@ async fn a_operator_attested_box_is_proven_by_its_operator_card_and_shown_as_not
         view.trust.as_deref(),
         Some("operator-attested (proved by operator)")
     );
-    assert_eq!(view.checks[0].title, "Signed by the proven box");
 }
 
 #[tokio::test]
@@ -1304,7 +1386,7 @@ async fn tee_only_still_accepts_a_tee_box() {
 async fn without_a_pinned_operator_key_a_operator_attested_box_is_refused() {
     let (gw, url) = gateway().await;
     operator_box(&gw);
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     refused_with(
         p.chat(false).await,
         502,
@@ -1778,10 +1860,10 @@ async fn n34_a_box_passed_over_once_is_not_proved_again() {
 }
 
 #[tokio::test]
-async fn a_client_that_hangs_up_at_done_still_gets_its_receipt_checked_and_recorded() {
+async fn a_client_that_hangs_up_at_done_still_gets_its_request_recorded() {
     let (gw, url) = gateway().await;
     gw.sign_receipts.store(true, Ordering::SeqCst);
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     let mut r = p.chat(true).await;
     let mut read = String::new();
     while !read.contains("data: [DONE]\n\n") {
@@ -1794,7 +1876,7 @@ async fn a_client_that_hangs_up_at_done_still_gets_its_receipt_checked_and_recor
     }
     drop(r);
 
-    // The check outlives the response: the request is recorded with its verdict.
+    // The request is recorded even though the client stopped reading at [DONE].
     let mut recent = p.svc.snapshot().recent;
     for _ in 0..100 {
         if !recent.is_empty() {
@@ -1804,7 +1886,7 @@ async fn a_client_that_hangs_up_at_done_still_gets_its_receipt_checked_and_recor
         recent = p.svc.snapshot().recent;
     }
     assert_eq!(recent.len(), 1);
-    assert_eq!(recent[0].receipt, "verified");
+    assert_eq!(recent[0].receipt_id.as_deref(), Some(RECEIPT_ID));
 }
 
 // ---------------------------------------------------------------- what the privacy panel shows
@@ -1816,7 +1898,7 @@ async fn the_panel_shows_each_requests_own_proof_not_a_passed_over_boxs_refusal(
     let (gw, url) = gateway().await;
     lock(&gw.operator_boxes).insert("opr-c3".into());
     *lock(&gw.offer) = vec!["opr-c3".into(), "box-a1".into()];
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     for _ in 0..3 {
         assert_eq!(p.chat(false).await.status(), 200);
         let v = p.svc.verification().unwrap();
@@ -1830,7 +1912,7 @@ async fn the_panel_shows_each_requests_own_proof_not_a_passed_over_boxs_refusal(
 async fn a_refused_requests_panel_keeps_the_time_it_was_refused() {
     let (gw, url) = gateway().await;
     lock(&gw.bad).insert("box-a1".into());
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
     let first = p.svc.verification().unwrap();
     assert!(!first.ok);
@@ -1846,7 +1928,7 @@ async fn a_refused_requests_panel_keeps_the_time_it_was_refused() {
 async fn a_request_with_no_box_offered_proves_nothing_and_leaves_the_panel_alone() {
     let (gw, url) = gateway().await;
     lock(&gw.offer).clear();
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     refused_with(p.chat(false).await, 503, "no_sealed_box").await;
     assert!(
         p.svc.verification().is_none(),
@@ -1857,7 +1939,7 @@ async fn a_request_with_no_box_offered_proves_nothing_and_leaves_the_panel_alone
 #[tokio::test]
 async fn verify_again_proves_one_box_and_sends_nothing() {
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     assert!(p.svc.verification().is_none());
     let snap = p.svc.verify_again().await;
     assert_eq!(snap.protection, Protection::Protected);
@@ -1870,7 +1952,7 @@ async fn verify_again_proves_one_box_and_sends_nothing() {
 async fn verify_again_shows_a_refused_box_as_failed() {
     let (gw, url) = gateway().await;
     lock(&gw.bad).extend(["box-a1".into(), "box-b2".into()]);
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     p.svc.verify_again().await;
     assert!(!p.svc.verification().unwrap().ok);
     assert!(lock(&gw.sends).is_empty());
@@ -1880,12 +1962,12 @@ async fn verify_again_shows_a_refused_box_as_failed() {
 async fn probe_passes_only_when_a_box_is_proven() {
     // It proves the first box this proxy may use that passes (both offered boxes bad = a fail).
     let (gw, url) = gateway().await;
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     assert!(p.svc.probe().await.is_ok());
 
     let (gw2, url2) = gateway().await;
     lock(&gw2.offer).clear();
-    let empty = protected(&url2, lenient).await;
+    let empty = protected(&url2, |_| {}).await;
     assert!(
         empty.svc.probe().await.is_err(),
         "no box offered is not a pass"
@@ -1893,16 +1975,60 @@ async fn probe_passes_only_when_a_box_is_proven() {
 
     let (gw3, url3) = gateway().await;
     lock(&gw3.bad).extend(["box-a1".into(), "box-b2".into()]);
-    let bad = protected(&url3, lenient).await;
+    let bad = protected(&url3, |_| {}).await;
     assert!(
         bad.svc.probe().await.is_err(),
         "wrong software is not a pass"
     );
     assert!(lock(&gw3.sends).is_empty());
 
-    let off = proxy(&url, lenient).await;
+    let off = proxy(&url, |_| {}).await;
     assert_eq!(off.svc.probe().await.unwrap_err().code, "not_protected");
     assert!(lock(&gw.sends).is_empty());
+}
+
+// Encrypted or refuse (VarKrishin, 12 Dec 2026): once protection is turned off, a request is
+// refused and nothing reaches the gateway, sealed or plain.
+#[tokio::test]
+async fn after_stop_a_request_is_refused_and_nothing_is_sent() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+    p.svc.stop();
+    let sent_before = lock(&gw.sends).len();
+
+    let r = p.chat(false).await;
+
+    assert_eq!(r.status(), 503);
+    assert!(r.text().await.unwrap().contains("not_protected"));
+    assert_eq!(lock(&gw.sends).len(), sent_before);
+}
+
+// A restart that fails leaves the last proven engine in memory: the state alone must stop it
+// being used. Failed (no approved release) and Offline (gateway unreachable) both refuse, and the
+// gateway the old engine knows sees nothing more.
+#[tokio::test]
+async fn a_failed_or_offline_restart_never_uses_the_last_proven_box() {
+    let dead = format!("http://127.0.0.1:{}", free_port());
+    type Change = Box<dyn Fn(&mut Settings)>;
+    let changes: [(&str, Change); 2] = [
+        ("failed", Box::new(|s| s.release.os_image_hash.clear())),
+        ("offline", Box::new(move |s| s.gateway_url = dead.clone())),
+    ];
+    for (name, change) in changes {
+        let (gw, url) = gateway().await;
+        let p = protected(&url, |_| {}).await;
+        assert_eq!(p.chat(false).await.status(), 200, "{name}: first request");
+        let mut next = p.svc.settings();
+        change(&mut next);
+        let snap = p.svc.save_settings(next).await.unwrap();
+        assert_ne!(snap.protection, Protection::Protected, "{name}");
+        let sent_before = lock(&gw.sends).len();
+
+        let r = p.chat(false).await;
+
+        assert_eq!(r.status(), 503, "{name}");
+        assert_eq!(lock(&gw.sends).len(), sent_before, "{name}");
+    }
 }
 
 #[test]
@@ -1919,7 +2045,7 @@ fn a_receipt_id_is_kept_only_when_it_looks_like_one() {
 async fn openai_chat_keeps_the_receipt_id_on_the_usage_row_whole_and_streamed() {
     let (gw, url) = gateway().await;
     gw.sign_receipts.store(true, Ordering::SeqCst);
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     for stream in [false, true] {
         let r = p.chat(stream).await;
         assert_eq!(r.status(), 200);
@@ -1938,7 +2064,7 @@ async fn openai_chat_keeps_the_receipt_id_on_the_usage_row_whole_and_streamed() 
 async fn an_answer_without_a_receipt_id_leaves_it_empty() {
     let (gw, url) = gateway().await;
     gw.no_receipt_id.store(true, Ordering::SeqCst);
-    let p = protected(&url, lenient).await;
+    let p = protected(&url, |_| {}).await;
     for stream in [false, true] {
         let r = p.chat(stream).await;
         assert_eq!(r.status(), 200);

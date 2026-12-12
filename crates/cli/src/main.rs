@@ -65,7 +65,7 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
-    /// One request's signed receipt and its checks.
+    /// One request's signed receipt, as the box signed it (checked on the website, not here).
     Receipt { id: String },
     /// Connect coding agents to the proxy.
     #[command(subcommand)]
@@ -275,7 +275,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                         r.prompt_tokens,
                         r.completion_tokens,
                         r.status,
-                        r.receipt
+                        r.receipt_id.as_deref().unwrap_or("none")
                     );
                 }
             });
@@ -319,14 +319,9 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                     let tee = view.tee.unwrap_or(false);
                     println!("Box: {trust} · TEE: {}", if tee { "yes" } else { "no" });
                 }
-                for c in &view.checks {
-                    let mark = match c.ok {
-                        Some(true) => "✓",
-                        Some(false) => "✗",
-                        None => "–",
-                    };
-                    println!("{mark} {}: {}", c.title, c.detail);
-                }
+                println!(
+                    "Not checked here: check it on the Trishool website, or read it yourself."
+                );
                 match &view.receipt {
                     Some(r) => {
                         println!("\n{}", serde_json::to_string_pretty(r).unwrap_or_default())
@@ -623,18 +618,16 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
                 }
             }
         }
-        // Diagnostics only: the hardware this run proved. The window never shows these.
+        // Diagnostics only: the boxes this run proved. The window never shows these.
         let proven = svc.snapshot().boxes;
         boxes = json!(proven);
         if !j {
             for b in &proven {
                 println!(
-                    "  {} {} · {} · TEE {} · {} GPU · TCB {} · card valid until {}",
+                    "  {} {} · {} · TCB {} · card valid until {}",
                     b.short,
                     b.model,
                     b.trust_label,
-                    if b.tee { "yes" } else { "no" },
-                    b.gpu_count,
                     b.tcb_status
                         .as_deref()
                         .unwrap_or(if b.tee { "?" } else { "n/a" }),

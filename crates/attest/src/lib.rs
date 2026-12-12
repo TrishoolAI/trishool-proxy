@@ -4,10 +4,11 @@
 //! The box answers `/attest` for the customer's own nonce. The binding is the ACI statement
 //! `{keyset_digest, nonce, purpose}`: report_data is its SHA-256 then 32 zero bytes, and the GPU
 //! nonce is the same SHA-256. The CPU proof goes through dstack-verifier ([`CpuVerifier`]) with
-//! the platform's join-check rules (OS image, compose, app id, our dstack-kms, TCB). The GPUs:
-//! a box built after 7 Dec 2026 sends `gpu` as "" and is proven by dstack's boot record inside
-//! the `attestation` body, checked against the measured RTMR3 event; an older box's GPU
-//! evidence goes through NVIDIA NRAS ([`GpuVerifier`]). With the card's bytes, its hash must
+//! the platform's join-check rules (OS image, compose, app id, our dstack-kms, TCB), on any TDX
+//! host; the TDX quote inside that attestation is then read here, refusing a debug TD. The GPUs: a box built after 7 Dec 2026 sends `gpu` as "" and is proven by dstack's boot
+//! record inside the `attestation` body, checked against the measured RTMR3 event; an older
+//! box's GPU evidence goes through NVIDIA NRAS ([`GpuVerifier`]). A box with no GPU (no evidence
+//! sent and none measured at boot) passes and says "GPUs: none"; GPUs that are there must pass. With the card's bytes, its hash must
 //! equal `keyset_digest` and its keys are returned.
 //!
 //! Ready-made verifiers: [`DstackVerifierHttp`] (a dstack-verifier service) and [`NrasClient`].
@@ -35,9 +36,9 @@ pub use operator_attested::{
     OPERATOR_CARD_PURPOSE, OPERATOR_FORMAT, OPERATOR_TRUST_LABEL, OperatorCard, canonical,
     check_operator_attested, check_operator_card, is_operator_attested, verify_box_signature,
 };
-pub use rules::GOOGLE_TDX;
-
-use rules::{boot_gpu_claims, check_cpu, gpu_passed, refused, same_bytes};
+use rules::{
+    boot_gpu_claims, check_cpu, check_quote, gpu_passed, gpus_measured, refused, same_bytes,
+};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -52,7 +53,7 @@ pub struct ApprovedRelease {
     pub compose_hashes: Vec<String>,
     pub app_id: String,
     pub key_provider_id: String,
-    /// dstack-verifier `tee_variant`s accepted. Empty = Google TDX only.
+    /// dstack-verifier `tee_variant`s accepted. Empty = any TDX host (`dstack-…tdx`).
     #[serde(default)]
     pub tee_variants: Vec<String>,
     /// TCB statuses accepted. Empty = any (still shown). The platform's default is
@@ -109,6 +110,15 @@ pub struct Verdict {
     /// TEE for [`check`], operator-attested for [`check_operator_attested`].
     #[serde(default)]
     pub trust: Trust,
+}
+
+/// `gpus` as the verdict states it: a count, or "none".
+pub(crate) fn gpus_fact(count: usize) -> Value {
+    if count == 0 {
+        json!("none")
+    } else {
+        json!(count)
+    }
 }
 
 /// Checks the CPU (TDX) proof: answers dstack-verifier's `/verify` JSON shape.
@@ -176,11 +186,24 @@ pub async fn check(
 
     let cpu_answer = cpu.verify(&attestation_hex).await?;
     check_cpu(&cpu_answer, &report, release)?;
-    let claims = match &evidences {
-        None => boot_gpu_claims(attest_body.get("boottime_gpu_evidence"), &attestation_hex)?,
-        Some(evidences) => gpu.verify(evidences, &hex::encode(report)).await?,
+    check_quote(&attestation_hex, &report)?;
+    let boot_record = attest_body.get("boottime_gpu_evidence").filter(|sent| {
+        !matches!(sent, Value::Null) && sent.as_array().is_none_or(|l| !l.is_empty())
+    });
+    let (claims, proof) = match (&evidences, boot_record) {
+        (Some(evidences), _) => (gpu.verify(evidences, &hex::encode(report)).await?, "nras"),
+        (None, Some(sent)) => (
+            boot_gpu_claims(Some(sent), &attestation_hex)?,
+            "boot_record",
+        ),
+        // No GPU proof sent: a CPU-only box, unless its measured boot saw GPUs.
+        (None, None) if gpus_measured(&attestation_hex)? => {
+            return Err(refused("gpu_proof_missing"));
+        }
+        (None, None) => (vec![], "none"),
     };
-    if claims.is_empty() || !claims.iter().all(gpu_passed) {
+    let has_no_gpu = proof == "none";
+    if (claims.is_empty() && !has_no_gpu) || !claims.iter().all(gpu_passed) {
         return Err(refused("gpu_proof_invalid"));
     }
 
@@ -205,11 +228,6 @@ pub async fn check(
                 .unwrap_or_else(|| json!({}))
         })
         .unwrap_or_else(|| json!({}));
-    let proof = if evidences.is_some() {
-        "nras"
-    } else {
-        "boot_record"
-    };
     let facts = facts(
         &details,
         keyset_digest,
@@ -357,5 +375,9 @@ fn facts(
         "gpu_count": gpu_count,
         "gpu_proof": proof,
         "card_checked": card_checked,
+        "cpu_tee": text(details.get("tee_variant")),
+        "gpus": gpus_fact(gpu_count),
+        "tee": true,
+        "trust": "tee",
     })
 }

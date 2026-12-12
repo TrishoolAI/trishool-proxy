@@ -10,8 +10,6 @@ use sha2::{Digest, Sha256};
 
 use crate::{ApprovedRelease, Refused};
 
-/// dstack-verifier's name for Google Cloud's TDX: the only platform admitted by default.
-pub const GOOGLE_TDX: &str = "dstack-gcp-tdx";
 pub(crate) const BOOT_GPU_FORMAT: &str = "nvidia-nvattest-boottime-json-v1";
 const GPU_ATTESTATION_EVENT: &str = "gpu-attestation";
 /// Each GPU's claim in the boot record: NVIDIA's local verifier checked these at boot.
@@ -121,8 +119,10 @@ pub(crate) fn check_cpu(
         return Err(refused("cpu_proof_invalid"));
     }
     let variant = details.get("tee_variant").and_then(Value::as_str);
+    // No vendor is preferred: any TDX host dstack-verifier proved passes unless the release
+    // names its own list.
     let admitted = if release.tee_variants.is_empty() {
-        variant == Some(GOOGLE_TDX)
+        variant.is_some_and(is_tdx_variant)
     } else {
         variant.is_some_and(|v| release.tee_variants.iter().any(|t| t == v))
     };
@@ -168,6 +168,89 @@ pub(crate) fn check_cpu(
     let tcb_status = details.get("tcb_status").and_then(|s| s.as_str());
     tracing::info!(tcb_status = ?tcb_status, "attest.cpu_passed");
     Ok(())
+}
+
+/// Intel's TEE type for TDX in a quote header.
+const TDX_TEE_TYPE: u32 = 0x81;
+/// Offsets inside the TD report body (TDX 1.0 and 1.5 share them).
+const TD_ATTRIBUTES_AT: usize = 120;
+const REPORT_DATA_AT: usize = 520;
+const REPORT_DATA_END: usize = 584;
+/// TD_ATTRIBUTES bit 0: the TD runs in debug mode and its host can read its memory.
+const DEBUG_BIT: u8 = 0x01;
+
+/// The TDX quote inside the attestation dstack-verifier verified, read by us: dstack-verifier
+/// doesn't read the TD attributes. Refused unless it is a TDX quote (version 4, or 5 with a TD
+/// report body), carries this request's report_data, and its TD is not in debug mode.
+pub(crate) fn check_quote(attestation_hex: &str, report: &[u8; 32]) -> Result<(), Refused> {
+    let bad = || refused("quote_not_attested");
+    let attestation = attestation(attestation_hex)?;
+    let found = map_get(&attestation, "platform")
+        .and_then(|platform| map_get(platform, "data"))
+        .and_then(|data| map_get(data, "quote"));
+    let quote: Vec<u8> = match found {
+        Some(rmpv::Value::Binary(bytes)) => bytes.clone(),
+        Some(rmpv::Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                rmpv::Value::Integer(i) => i.as_u64().and_then(|u| u8::try_from(u).ok()),
+                _ => None,
+            })
+            .collect::<Option<_>>()
+            .ok_or_else(bad)?,
+        _ => return Err(bad()),
+    };
+    let word = |at: usize| {
+        quote
+            .get(at..at + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let tee_type = quote
+        .get(4..8)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let body = match (word(0), word(48)) {
+        (Some(4), _) => 48,
+        // Version 5: a body type (2: TD report 1.0, 3: TD report 1.5) and size before the body.
+        (Some(5), Some(2 | 3)) => 54,
+        _ => return Err(bad()),
+    };
+    if tee_type != Some(TDX_TEE_TYPE) || quote.len() < body + REPORT_DATA_END {
+        return Err(bad());
+    }
+    let mut expected = report.to_vec();
+    expected.extend([0u8; 32]);
+    if !same_bytes(
+        &quote[body + REPORT_DATA_AT..body + REPORT_DATA_END],
+        &expected,
+    ) {
+        return Err(refused("report_data_mismatch"));
+    }
+    if quote[body + TD_ATTRIBUTES_AT] & DEBUG_BIT != 0 {
+        return Err(refused("debug_td"));
+    }
+    Ok(())
+}
+
+/// A dstack-verifier variant for Intel TDX on any host: `dstack-tdx`, `dstack-gcp-tdx`, and
+/// whatever `dstack-<host>-tdx` comes next.
+fn is_tdx_variant(variant: &str) -> bool {
+    variant.split('-').next_back() == Some("tdx") && variant.contains('-')
+}
+
+/// Whether dstack's measured boot recorded GPUs: a `gpu-attestation` RTMR3 event in the
+/// attestation dstack-verifier just verified. A box that sends no GPU proof passes as having no
+/// GPU only when this is false.
+pub(crate) fn gpus_measured(attestation_hex: &str) -> Result<bool, Refused> {
+    let attestation = attestation(attestation_hex)?;
+    let events = map_get(&attestation, "stack")
+        .and_then(|stack| map_get(stack, "data"))
+        .and_then(|data| map_get(data, "runtime_events"));
+    let Some(rmpv::Value::Array(events)) = events else {
+        return Err(refused("quote_not_attested"));
+    };
+    Ok(events.iter().any(|event| {
+        map_get(event, "event").and_then(rmpv::Value::as_str) == Some(GPU_ATTESTATION_EVENT)
+    }))
 }
 
 /// A GPU claim passes when NVIDIA measured success and the nonce matched.
@@ -407,5 +490,176 @@ mod tests {
             &json!({"measres": "fail", "x-nvidia-gpu-attestation-report-nonce-match": true})
         ));
         assert!(!gpu_passed(&json!("success")));
+    }
+
+    const REAL_ATTESTATION: &str =
+        include_str!("../tests/fixtures/gcp-tdx-h100-6dec.attestation.hex");
+    const REAL_REPORT: &str = include_str!("../tests/fixtures/gcp-tdx-h100-6dec.report_data.hex");
+
+    fn real_report() -> [u8; 32] {
+        hex::decode(REAL_REPORT.trim())
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes")
+    }
+
+    /// The real attestation with its quote's TD attributes byte set to `value`.
+    fn real_with_attributes(value: u8) -> String {
+        with_attributes(REAL_ATTESTATION, value)
+    }
+
+    fn with_attributes(attestation_hex: &str, value: u8) -> String {
+        let mut doc = attestation(attestation_hex.trim()).expect("decodes");
+        let rmpv::Value::Map(top) = &mut doc else {
+            panic!("map")
+        };
+        let platform = top
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some("platform"))
+            .map(|(_, v)| v)
+            .expect("platform");
+        let rmpv::Value::Map(platform) = platform else {
+            panic!("map")
+        };
+        let data = platform
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some("data"))
+            .map(|(_, v)| v)
+            .expect("data");
+        let rmpv::Value::Map(data) = data else {
+            panic!("map")
+        };
+        let quote = data
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some("quote"))
+            .map(|(_, v)| v)
+            .expect("quote");
+        let rmpv::Value::Array(bytes) = quote else {
+            panic!("list")
+        };
+        bytes[168] = rmpv::Value::from(value);
+        let mut out = vec![];
+        rmpv::encode::write_value(&mut out, &doc).expect("msgpack");
+        hex::encode(out)
+    }
+
+    #[test]
+    fn a_real_google_tdx_quote_reads_as_not_debug_and_bound_to_its_report() {
+        check_quote(REAL_ATTESTATION.trim(), &real_report()).expect("the real box passes");
+        assert_eq!(
+            check_quote(REAL_ATTESTATION.trim(), &[0u8; 32])
+                .unwrap_err()
+                .code,
+            "report_data_mismatch"
+        );
+    }
+
+    #[test]
+    fn the_real_quote_with_its_debug_bit_set_is_refused() {
+        let debug = real_with_attributes(0x01);
+        assert_eq!(
+            check_quote(&debug, &real_report()).unwrap_err().code,
+            "debug_td"
+        );
+        // Other attribute bits are not the debug bit.
+        check_quote(&real_with_attributes(0x10), &real_report()).expect("not debug");
+    }
+
+    // VarKrishin's Phala CPU box 01a26a6d, 12 Dec 2026: its public evidence record on api-dev
+    // (attestation d6a5667b…). dstack-0.6.6, Phala bare-metal TDX, no GPU.
+    const PHALA_ATTESTATION: &str =
+        include_str!("../tests/fixtures/phala-tdx-cpu-12dec.attestation.hex");
+    const PHALA_REPORT: &str =
+        include_str!("../tests/fixtures/phala-tdx-cpu-12dec.report_data.hex");
+    const PHALA_VERIFIER: &str =
+        include_str!("../tests/fixtures/phala-tdx-cpu-12dec.verifier.json");
+
+    fn phala_report() -> [u8; 32] {
+        hex::decode(PHALA_REPORT.trim())
+            .expect("hex")
+            .try_into()
+            .expect("32 bytes")
+    }
+
+    fn phala_answer() -> Value {
+        serde_json::from_str(PHALA_VERIFIER).expect("json")
+    }
+
+    /// The release the box ran, read from dstack-verifier's own answer.
+    fn phala_release() -> ApprovedRelease {
+        let details = &phala_answer()["details"];
+        let text = |v: &Value| v.as_str().expect("text").to_owned();
+        ApprovedRelease {
+            os_image_hash: text(&details["app_info"]["os_image_hash"]),
+            compose_hashes: vec![text(&details["app_info"]["compose_hash"])],
+            app_id: text(&details["app_info"]["app_id"]),
+            key_provider_id: text(&details["key_provider"]["id"]),
+            tee_variants: vec![],
+            tcb_statuses: vec!["UpToDate".into()],
+        }
+    }
+
+    #[test]
+    fn the_real_phala_cpu_box_passes_as_tdx_with_no_gpus() {
+        check_cpu(&phala_answer(), &phala_report(), &phala_release()).expect("cpu rules");
+        check_quote(PHALA_ATTESTATION.trim(), &phala_report()).expect("quote");
+        assert!(!gpus_measured(PHALA_ATTESTATION.trim()).expect("event log"));
+    }
+
+    #[test]
+    fn the_real_phala_box_is_refused_for_another_key() {
+        let other = [7u8; 32];
+
+        assert_eq!(
+            check_quote(PHALA_ATTESTATION.trim(), &other)
+                .unwrap_err()
+                .code,
+            "report_data_mismatch"
+        );
+        assert_eq!(
+            check_cpu(&phala_answer(), &other, &phala_release())
+                .unwrap_err()
+                .code,
+            "report_data_mismatch"
+        );
+    }
+
+    #[test]
+    fn the_real_phala_box_in_debug_mode_is_refused() {
+        let debug = with_attributes(PHALA_ATTESTATION, 0x01);
+
+        assert_eq!(
+            check_quote(&debug, &phala_report()).unwrap_err().code,
+            "debug_td"
+        );
+    }
+
+    #[test]
+    fn the_real_phala_box_on_a_release_not_allowed_is_refused() {
+        type Change = fn(&mut ApprovedRelease);
+        let cases: [(Change, &str); 5] = [
+            (
+                |r| r.compose_hashes = vec!["c0".repeat(32)],
+                "wrong_compose",
+            ),
+            (|r| r.os_image_hash = "00".repeat(32), "wrong_os_image"),
+            (|r| r.app_id = "a1".repeat(20), "wrong_app_id"),
+            (
+                |r| r.key_provider_id = "ee".repeat(33),
+                "wrong_key_provider",
+            ),
+            (
+                |r| r.tee_variants = vec!["dstack-gcp-tdx".into()],
+                "wrong_tee",
+            ),
+        ];
+        for (change, code) in cases {
+            let mut release = phala_release();
+            change(&mut release);
+
+            let refused = check_cpu(&phala_answer(), &phala_report(), &release).unwrap_err();
+
+            assert_eq!(refused.code, code);
+        }
     }
 }

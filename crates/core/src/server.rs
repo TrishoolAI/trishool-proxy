@@ -27,11 +27,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::anthropic;
 use crate::engine::{self, Engine, ProvenBox, ProxyError};
-use crate::seal::SealedRequest;
 use crate::service::Inner;
 use crate::types::{Protection, UsageRecord};
 use crate::usage::now_ms;
@@ -212,20 +210,10 @@ pub enum Piece {
     Usage(Value),
     /// The stream ended with this code (already logged).
     Failed(String),
-    /// The proxy's own receipt check, after the last answer byte (or after `Failed`, as "none"
-    /// with the code as the failed step). Sent as one SSE comment line on the OpenAI route.
-    Check {
-        status: String,
-        failed_step: Option<String>,
-        steps: Value,
-    },
 }
 
 /// The gateway's receipt id header, passed through to the client on every answer.
 pub const RECEIPT_ID_HEADER: &str = "x-receipt-id";
-
-/// The comment line that ends a stream: `: trishool-receipt-check {json}\n\n`.
-pub const RECEIPT_CHECK_PREFIX: &str = ": trishool-receipt-check ";
 
 /// The gateway's `x-receipt-id`, read before the answer body is consumed. Kept only when it looks
 /// like an id (at most 128 of `A-Z a-z 0-9 _ -`); anything else is dropped, never stored.
@@ -253,26 +241,6 @@ fn with_receipt_id(mut r: Response, receipt_id: Option<&str>) -> Response {
     r
 }
 
-/// The receipt-check comment: what this proxy found, and the SHA-256 (hex) of every SSE byte it
-/// sent before this line (through `data: [DONE]\n\n`, or through the error event).
-pub fn receipt_check_line(
-    receipt_id: Option<&str>,
-    status: &str,
-    failed_step: Option<&str>,
-    steps: &Value,
-    stream_sha256: &str,
-) -> Bytes {
-    let check = json!({
-        "receipt_id": receipt_id,
-        "verified": status == "verified",
-        "status": status,
-        "failed_step": failed_step,
-        "stream_sha256": stream_sha256,
-        "steps": steps,
-    });
-    Bytes::from(format!("{RECEIPT_CHECK_PREFIX}{check}\n\n"))
-}
-
 struct Started {
     id: String,
     agent: String,
@@ -291,7 +259,6 @@ impl Started {
         proven: Option<&ProvenBox>,
         usage: Option<&Value>,
         error: Option<&str>,
-        receipt: (&str, Option<String>),
     ) {
         let n = |k: &str| {
             usage
@@ -315,15 +282,13 @@ impl Started {
                 "ok".into()
             },
             error_code: error.map(str::to_owned),
-            receipt: receipt.0.to_owned(),
-            receipt_failed_step: receipt.1,
             trust: proven.map(|p| crate::engine::trust_word(p.trust).to_owned()),
             receipt_id: self.receipt_id.clone(),
         });
         state.bump();
         tracing::info!(id = %self.id, agent = %self.agent, model = %self.model,
             box_id = %proven.map(|p| p.server_id.as_str()).unwrap_or(""), error = ?error,
-            receipt = receipt.0, ms = self.at.elapsed().as_millis() as u64, "request");
+            ms = self.at.elapsed().as_millis() as u64, "request");
     }
 }
 
@@ -381,166 +346,14 @@ fn lines(response: reqwest::Response) -> impl Stream<Item = Result<Value, String
     }
 }
 
-/// The receipt step added when the receipt's `served.trust` / `served.tee` disagree with how this
-/// proxy proved the box. A non-TEE box never passes as TEE, and the other way round.
-pub const TRUST_MISMATCH_STEP: &str = "receipt_trust_mismatch";
-
-/// Why the receipt's claimed trust disagrees with the proof, if it does. An operator-proven box
-/// must sign `trust` "operator_attested" and `tee` "none" (missing or unknown = mismatch); a
-/// TEE-proven box must not sign either (a receipt with no `served` block is left as it was).
-pub(crate) fn receipt_trust_mismatch(
-    proven: trishool_attest::Trust,
-    receipt: &Value,
-) -> Option<&'static str> {
-    let served = |k: &str| {
-        receipt
-            .pointer(&format!("/served/{k}"))
-            .and_then(Value::as_str)
-    };
-    let (tee, trust) = (served("tee"), served("trust"));
-    if proven.is_tee() {
-        (trust == Some("operator_attested") || tee == Some("none")).then_some(
-            "The receipt says an operator-attested box (no TEE) answered, but the app proved secure hardware.",
-        )
-    } else {
-        (trust != Some("operator_attested") || tee != Some("none")).then_some(
-            "The receipt doesn't say operator-attested with no TEE, but the app proved an operator-attested box.",
-        )
-    }
-}
-
-/// Adds a failed trust step when the receipt's trust disagrees with the proof (an earlier failure
-/// stays the first one).
-pub(crate) fn with_trust_check(
-    mut steps: Vec<trishool_receipts::StepResult>,
-    proven: trishool_attest::Trust,
-    receipt: &Value,
-) -> Vec<trishool_receipts::StepResult> {
-    if let Some(why) = receipt_trust_mismatch(proven, receipt) {
-        let status = if steps.iter().any(|s| s.status == "failed") {
-            "not_run"
-        } else {
-            "failed"
-        };
-        steps.push(trishool_receipts::StepResult {
-            step: TRUST_MISMATCH_STEP.into(),
-            title: "Same kind of box as the one proved".into(),
-            status: status.into(),
-            detail: if status == "failed" {
-                why.into()
-            } else {
-                "Not checked: an earlier check failed.".into()
-            },
-        });
-    }
-    steps
-}
-
-/// A receipt check: ("verified"|"failed"|"none", first failed step, steps JSON).
-type Checked = (String, Option<String>, Value);
-
-/// N46: a box that moved to another release since it was proven fails `release` against the old
-/// card, though nothing is wrong. Only then: prove the box once more and check the same receipt
-/// against the fresh card (every step again). The prompt is never sent twice; any other failure,
-/// a proof that fails, or a fresh card that still disagrees keeps the receipt failed.
-async fn with_fresh_card<C, CF, P, PF>(
-    proven: ProvenBox,
-    check: C,
-    prove_again: P,
-) -> (ProvenBox, Checked)
-where
-    C: Fn(ProvenBox) -> CF,
-    CF: std::future::Future<Output = Checked>,
-    P: FnOnce(&ProvenBox) -> PF,
-    PF: std::future::Future<Output = Result<ProvenBox, ProxyError>>,
-{
-    let first = check(proven.clone()).await;
-    if first.1.as_deref() != Some("release") {
-        return (proven, first);
-    }
-    match prove_again(&proven).await {
-        Ok(fresh) => {
-            let again = check(fresh.clone()).await;
-            tracing::info!(
-                verdict = again.0.as_str(),
-                "box proven again after a release change"
-            );
-            (fresh, again)
-        }
-        Err(_) => (proven, first),
-    }
-}
-
-/// Drops the box's card and proves it again (shared with any request proving it at the same time).
-async fn prove_again(
-    engine: &Arc<Engine>,
-    model: String,
-    server_id: String,
-) -> Result<ProvenBox, ProxyError> {
-    engine.forget_box(&server_id);
-    engine.box_for(&model, &server_id).await
-}
-
-/// Checks the receipt and returns ("verified"|"failed"|"none", first failed step, steps JSON).
-async fn check_receipt(
-    engine: &Engine,
-    proven: &ProvenBox,
-    sealed: &SealedRequest,
-    receipt: Option<&Value>,
-    answer: Value,
-) -> (String, Option<String>, Value) {
-    let Some(receipt) = receipt.filter(|r| !r.is_null()) else {
-        return ("none".into(), Some("receipt_missing".into()), json!([]));
-    };
-    let v2 = trishool_receipts::is_v2(receipt);
-    let attestation_id = if v2 {
-        receipt.pointer("/box/attestation_id")
-    } else {
-        receipt.get("attestation_id")
-    }
-    .and_then(Value::as_str);
-    let attested = match attestation_id {
-        Some(id) => engine.attested(id).await,
-        None => None,
-    };
-    let sent = trishool_receipts::Sent {
-        request_blob_b64: Some(sealed.blob_b64()),
-        plaintext: Some(sealed.plaintext.clone()),
-        response_key: Some(sealed.response_public_bytes()),
-        answer: Some(answer),
-    };
-    let steps = trishool_receipts::check_for_customer_with_compose(
-        receipt,
-        attested.as_ref(),
-        &proven.subject,
-        &proven.server_id,
-        Some(&sent),
-        &engine.allowed_compose(),
-    );
-    let steps = with_trust_check(steps, proven.trust, receipt);
-    let failed = steps
-        .iter()
-        .find(|s| s.status == "failed")
-        .map(|s| s.step.clone());
-    let verdict = if trishool_receipts::is_verified(&steps) {
-        "verified"
-    } else {
-        "failed"
-    };
-    (
-        verdict.into(),
-        failed,
-        serde_json::to_value(&steps).unwrap_or_default(),
-    )
-}
-
-/// A whole (non-stream) answer: exactly one sealed event, opened, receipt checked.
+/// A whole (non-stream) answer: exactly one sealed event, opened. The box's receipt comes back
+/// unchanged in `trishool_receipt`: receipts are checked on the Trishool website or by the
+/// customer, never here (VarKrishin, 12 Dec 2026).
 async fn whole(
     state: &AppState,
-    engine: &Arc<Engine>,
     started: &Started,
     sent: engine::Sent,
-) -> Result<(Value, String), ProxyError> {
+) -> Result<Value, ProxyError> {
     let engine::Sent {
         proven,
         sealed,
@@ -564,81 +377,38 @@ async fn whole(
                     .and_then(Value::as_str)
                     .unwrap_or("failed")
                     .to_owned();
-                started.record(state, Some(&proven), None, Some(&code), ("none", None));
+                started.record(state, Some(&proven), None, Some(&code));
                 return Err(ProxyError::new(502, code));
             }
             _ => {}
         }
     }
     if sealed_events.len() != 1 {
-        started.record(
-            state,
-            Some(&proven),
-            None,
-            Some("no_sealed_answer"),
-            ("none", None),
-        );
+        started.record(state, Some(&proven), None, Some("no_sealed_answer"));
         return Err(ProxyError::new(502, "no_sealed_answer"));
     }
     let opened = sealed.open_answer(&sealed_events[0]).map_err(|_| {
-        started.record(
-            state,
-            Some(&proven),
-            None,
-            Some("e2e_open_failed"),
-            ("none", None),
-        );
+        started.record(state, Some(&proven), None, Some("e2e_open_failed"));
         ProxyError::new(502, "answer_does_not_open")
     })?;
-    let (proven, (verdict, failed, steps)) = with_fresh_card(
-        proven,
-        |card| {
-            let (sealed, receipt, opened) = (&sealed, receipt.as_ref(), opened.clone());
-            async move { check_receipt(engine, &card, sealed, receipt, opened).await }
-        },
-        |stale| prove_again(engine, stale.model.clone(), stale.server_id.clone()),
-    )
-    .await;
     if let Some(r) = &receipt {
-        state.usage.keep_receipt(&started.id, r, &steps);
+        state.usage.keep_receipt(&started.id, r);
     }
-    let strict = state.settings().strict_receipts;
-    let failed_receipt = verdict != "verified";
-    started.record(
-        state,
-        Some(&proven),
-        opened.get("usage"),
-        failed_receipt
-            .then_some("receipt_failed")
-            .filter(|_| strict),
-        (&verdict, failed.clone()),
-    );
-    if failed_receipt {
-        engine.forget_box(&proven.server_id);
-        state.notice_receipt_failed(&proven, failed.as_deref());
-        if strict {
-            return Err(ProxyError::new(
-                502,
-                format!("receipt_failed:{}", failed.unwrap_or_default()),
-            ));
-        }
-    }
+    started.record(state, Some(&proven), opened.get("usage"), None);
     let mut answer = opened;
     if let Some(obj) = answer.as_object_mut() {
         obj.insert("trishool_receipt".into(), receipt.unwrap_or(Value::Null));
-        obj.insert("trishool_receipt_check".into(), steps);
         obj.insert(
             "trishool_request_id".into(),
             Value::String(started.id.clone()),
         );
     }
-    Ok((answer, verdict))
+    Ok(answer)
 }
 
-/// A streamed answer, piece by piece; the receipt is checked at the end (after delivery).
+/// A streamed answer, piece by piece. The box's receipt is kept as it came, never checked.
 fn stream_pieces(
     state: AppState,
-    engine: Arc<Engine>,
     started: Started,
     sent: engine::Sent,
 ) -> impl Stream<Item = Piece> {
@@ -674,63 +444,19 @@ fn stream_pieces(
             failure = Some("sealed_stream_broken".into());
         }
         if let Some(code) = failure {
-            started.record(&state, Some(&proven), None, Some(&code), ("none", None));
-            yield Piece::Failed(code.clone());
-            yield Piece::Check { status: "none".into(), failed_step: Some(code), steps: json!([]) };
+            started.record(&state, Some(&proven), None, Some(&code));
+            yield Piece::Failed(code);
             return;
         }
         let usage = opener.usage.clone();
-        // The check runs as its own task, started before [DONE]: a client that hangs up at
-        // [DONE] (OpenAI SDKs stop reading there) still gets its receipt checked and recorded.
-        let answer = json!({"choices": [{"message": {"content": text}}]});
-        let check = tokio::spawn(check_and_record(state, engine, started, proven, sealed, receipt, usage.clone(), answer));
+        // Recorded before [DONE] is sent: a client that hangs up there (OpenAI SDKs stop reading
+        // at it) still leaves its request recorded.
+        if let Some(r) = &receipt {
+            state.usage.keep_receipt(&started.id, r);
+        }
+        started.record(&state, Some(&proven), usage.as_ref(), None);
         if let Some(u) = usage { yield Piece::Usage(u); }
-        yield match check.await {
-            Ok((status, failed_step, steps)) => Piece::Check { status, failed_step, steps },
-            Err(_) => Piece::Check { status: "none".into(), failed_step: Some("receipt_check_crashed".into()), steps: json!([]) },
-        };
     }
-}
-
-/// The end of a stream's receipt check: checked, kept, acted on and recorded.
-#[allow(clippy::too_many_arguments)]
-async fn check_and_record(
-    state: AppState,
-    engine: Arc<Engine>,
-    started: Started,
-    proven: ProvenBox,
-    sealed: SealedRequest,
-    receipt: Option<Value>,
-    usage: Option<Value>,
-    answer: Value,
-) -> (String, Option<String>, Value) {
-    // N46: a box that moved release is proven again and the receipt checked on the fresh card.
-    let (proven, (verdict, failed, steps)) = with_fresh_card(
-        proven,
-        |card| {
-            let (engine, sealed, receipt, answer) =
-                (&engine, &sealed, receipt.as_ref(), answer.clone());
-            async move { check_receipt(engine, &card, sealed, receipt, answer).await }
-        },
-        |stale| prove_again(&engine, stale.model.clone(), stale.server_id.clone()),
-    )
-    .await;
-    if let Some(r) = &receipt {
-        state.usage.keep_receipt(&started.id, r, &steps);
-    }
-    if verdict != "verified" {
-        // Already delivered: alert, stop using this box, prove again next time.
-        engine.forget_box(&proven.server_id);
-        state.notice_receipt_failed(&proven, failed.as_deref());
-    }
-    started.record(
-        &state,
-        Some(&proven),
-        usage.as_ref(),
-        None,
-        (&verdict, failed.clone()),
-    );
-    (verdict, failed, steps)
 }
 
 fn sse(value: &Value) -> Bytes {
@@ -772,39 +498,23 @@ async fn chat(
     let sent = match send_chat(&state, &engine, body, conversation).await {
         Ok(s) => s,
         Err(e) => {
-            started.record(&state, None, None, Some(&e.code), ("none", None));
+            started.record(&state, None, None, Some(&e.code));
             return proxy_error(&e);
         }
     };
     let receipt_id = receipt_id_of(&sent);
     started.receipt_id = receipt_id.clone();
     if !stream {
-        let r = match whole(&state, &engine, &started, sent).await {
-            Ok((answer, verdict)) => {
-                let mut r = axum::Json(answer).into_response();
-                r.headers_mut().insert(
-                    "X-Trishool-Receipt-Verified",
-                    if verdict == "verified" {
-                        "true"
-                    } else {
-                        "false"
-                    }
-                    .parse()
-                    .unwrap_or_else(|_| unreachable!()),
-                );
-                r
-            }
+        let r = match whole(&state, &started, sent).await {
+            Ok(answer) => axum::Json(answer).into_response(),
             Err(e) => proxy_error(&e),
         };
         return with_receipt_id(r, receipt_id.as_deref());
     }
     let chunk_id = format!("chatcmpl-e2e-{}", &started.id[4..]);
     let created = now_ms() / 1000;
-    let receipt_id_after = receipt_id.clone();
-    let pieces = stream_pieces(state.clone(), engine, started, sent);
+    let pieces = stream_pieces(state.clone(), started, sent);
     let body = async_stream::stream! {
-        // Every byte sent goes through the hash until the check line, which is not covered.
-        let mut sent_bytes = Sha256::new();
         let mut pieces = Box::pin(pieces);
         while let Some(piece) = pieces.next().await {
             let chunk = |delta: Value, finish: Value| json!({"id": chunk_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
@@ -816,17 +526,9 @@ async fn chat(
                     Bytes::from_static(b"data: [DONE]\n\n"),
                 ],
                 Piece::Failed(code) => vec![sse(&json!({"error": {"code": code, "message": plain(&code)}}))],
-                Piece::Check { status, failed_step, steps } => {
-                    let hash = hex::encode(sent_bytes.clone().finalize());
-                    yield Ok::<_, std::convert::Infallible>(receipt_check_line(
-                        receipt_id.as_deref(), &status, failed_step.as_deref(), &steps, &hash,
-                    ));
-                    continue;
-                }
             };
             for b in out {
-                sent_bytes.update(&b);
-                yield Ok(b);
+                yield Ok::<_, std::convert::Infallible>(b);
             }
         }
     };
@@ -835,7 +537,7 @@ async fn chat(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body))
         .unwrap_or_else(|_| error(500, "internal"));
-    with_receipt_id(response, receipt_id_after.as_deref())
+    with_receipt_id(response, receipt_id.as_deref())
 }
 
 async fn count_tokens(bytes: Bytes) -> Response {
@@ -883,18 +585,17 @@ async fn messages(
     let sent = match send_chat(&state, &engine, body, None).await {
         Ok(s) => s,
         Err(e) => {
-            started.record(&state, None, None, Some(&e.code), ("none", None));
+            started.record(&state, None, None, Some(&e.code));
             return anthropic::error(e.status, "api_error", &plain(&e.code));
         }
     };
-    // Header only on this route: the Anthropic stream gets no receipt-check comment (it has no
-    // `data: [DONE]` to hash up to, and Anthropic clients have no use for it).
+    // The receipt id travels as a header, as on the OpenAI route.
     let receipt_id = receipt_id_of(&sent);
     started.receipt_id = receipt_id.clone();
     if !upstream_stream {
         let msg_id = format!("msg_{}", &started.id[4..]);
-        let r = match whole(&state, &engine, &started, sent).await {
-            Ok((answer, _)) => {
+        let r = match whole(&state, &started, sent).await {
+            Ok(answer) => {
                 let message = anthropic::from_chat(&answer, &model, &msg_id);
                 if wants_stream {
                     anthropic::replay_as_stream(&message)
@@ -907,7 +608,7 @@ async fn messages(
         return with_receipt_id(r, receipt_id.as_deref());
     }
     let msg_id = format!("msg_{}", &started.id[4..]);
-    let pieces = stream_pieces(state.clone(), engine, started, sent);
+    let pieces = stream_pieces(state, started, sent);
     with_receipt_id(
         anthropic::stream_response(pieces, model, msg_id),
         receipt_id.as_deref(),
@@ -948,185 +649,4 @@ pub async fn bind(
             })?;
     let local = listener.local_addr().unwrap_or(addr);
     Ok((listener, local))
-}
-
-#[cfg(test)]
-mod trust_tests {
-    use super::*;
-    use trishool_attest::Trust;
-
-    fn v2(tee: Value, trust: Value) -> Value {
-        json!({"v": 2, "served": {"zdr": true, "sealed": true, "tee": tee, "trust": trust}})
-    }
-
-    #[test]
-    fn an_operator_proven_box_must_sign_operator_attested_and_no_tee() {
-        let op = Trust::OperatorAttested;
-        assert!(
-            receipt_trust_mismatch(op, &v2(json!("none"), json!("operator_attested"))).is_none()
-        );
-        for bad in [
-            v2(json!("tdx+h100-cc"), json!("hardware")),
-            v2(json!("none"), json!("hardware")),
-            v2(json!("tdx+h100-cc"), json!("operator_attested")),
-            v2(json!("none"), json!("something_new")),
-            v2(Value::Null, Value::Null),
-            json!({"v": 2}),
-            json!({"v": 1, "attestation_id": "a"}),
-        ] {
-            assert!(receipt_trust_mismatch(op, &bad).is_some(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_tee_proven_box_must_not_sign_operator_attested_or_no_tee() {
-        let tee = Trust::Tee;
-        assert!(
-            receipt_trust_mismatch(tee, &v2(json!("tdx+h100-cc"), json!("hardware"))).is_none()
-        );
-        // v1 receipts and older boxes carry no served block: unchanged for TEE boxes.
-        assert!(receipt_trust_mismatch(tee, &json!({"v": 1})).is_none());
-        for bad in [
-            v2(json!("none"), json!("operator_attested")),
-            v2(json!("tdx+h100-cc"), json!("operator_attested")),
-            v2(json!("none"), json!("hardware")),
-        ] {
-            assert!(receipt_trust_mismatch(tee, &bad).is_some(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_mismatch_fails_the_steps_with_its_own_step() {
-        let passed = vec![trishool_receipts::StepResult {
-            step: "format".into(),
-            title: "t".into(),
-            status: "passed".into(),
-            detail: "d".into(),
-        }];
-        let steps = with_trust_check(
-            passed,
-            Trust::OperatorAttested,
-            &v2(json!("tdx+h100-cc"), json!("hardware")),
-        );
-        assert!(!trishool_receipts::is_verified(&steps));
-        let last = steps.last().unwrap();
-        assert_eq!(last.step, TRUST_MISMATCH_STEP);
-        assert_eq!(last.status, "failed");
-    }
-}
-
-#[cfg(test)]
-mod fresh_card_tests {
-    //! N46: a box that moved release since it was proven fails the receipt's release step against
-    //! the old card. One fresh proof, then the same receipt is checked again; nothing else retries.
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn proven(release: &str) -> ProvenBox {
-        ProvenBox {
-            server_id: "box-1".into(),
-            model: "m".into(),
-            e2e_key: String::new(),
-            not_after_ms: 0,
-            gpu_count: 1,
-            tcb_status: None,
-            subject: json!({ "model_release_id": release }),
-            facts: json!({}),
-            proven_at_ms: 0,
-            trust: trishool_attest::Trust::OperatorAttested,
-        }
-    }
-
-    /// The receipt names release "r4": a card for r4 verifies it, any other fails at `release`.
-    async fn check(card: ProvenBox) -> Checked {
-        if card.subject["model_release_id"] == "r4" {
-            ("verified".into(), None, json!([]))
-        } else {
-            ("failed".into(), Some("release".into()), json!([]))
-        }
-    }
-
-    #[tokio::test]
-    async fn a_stale_card_is_proven_again_once_and_the_same_receipt_then_verifies() {
-        let proofs = AtomicUsize::new(0);
-
-        let (card, (verdict, failed, _)) = with_fresh_card(proven("r3"), check, |_| {
-            proofs.fetch_add(1, Ordering::SeqCst);
-            async { Ok(proven("r4")) }
-        })
-        .await;
-
-        assert_eq!((verdict.as_str(), failed), ("verified", None));
-        assert_eq!(card.subject["model_release_id"], "r4");
-        assert_eq!(proofs.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn a_fresh_card_that_still_disagrees_fails_without_another_proof() {
-        let proofs = AtomicUsize::new(0);
-
-        let (_, (verdict, failed, _)) = with_fresh_card(proven("r3"), check, |_| {
-            proofs.fetch_add(1, Ordering::SeqCst);
-            async { Ok(proven("r5")) }
-        })
-        .await;
-
-        assert_eq!(
-            (verdict.as_str(), failed.as_deref()),
-            ("failed", Some("release"))
-        );
-        assert_eq!(proofs.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn any_other_failed_step_is_never_proven_again() {
-        let proofs = AtomicUsize::new(0);
-        let bad_signature = |_: ProvenBox| async {
-            (
-                "failed".to_string(),
-                Some("signature".to_string()),
-                json!([]),
-            )
-        };
-
-        let (_, (verdict, failed, _)) = with_fresh_card(proven("r3"), bad_signature, |_| {
-            proofs.fetch_add(1, Ordering::SeqCst);
-            async { Ok(proven("r4")) }
-        })
-        .await;
-
-        assert_eq!(
-            (verdict.as_str(), failed.as_deref()),
-            ("failed", Some("signature"))
-        );
-        assert_eq!(proofs.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn a_box_that_cannot_be_proven_again_keeps_the_first_failure() {
-        let (card, (verdict, failed, _)) = with_fresh_card(proven("r3"), check, |_| async {
-            Err(ProxyError::new(502, "box_proof_failed"))
-        })
-        .await;
-
-        assert_eq!(
-            (verdict.as_str(), failed.as_deref()),
-            ("failed", Some("release"))
-        );
-        assert_eq!(card.subject["model_release_id"], "r3");
-    }
-
-    #[tokio::test]
-    async fn a_verified_receipt_is_not_proven_again() {
-        let proofs = AtomicUsize::new(0);
-
-        let (_, (verdict, _, _)) = with_fresh_card(proven("r4"), check, |_| {
-            proofs.fetch_add(1, Ordering::SeqCst);
-            async { Ok(proven("r4")) }
-        })
-        .await;
-
-        assert_eq!(verdict, "verified");
-        assert_eq!(proofs.load(Ordering::SeqCst), 0);
-    }
 }

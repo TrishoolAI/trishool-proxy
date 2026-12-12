@@ -18,8 +18,8 @@ export type Recent = {
   /** Prompt (in) and completion (out) tokens. */
   in: number;
   out: number;
-  /** "protected": receipt verified. "checking": receipt still being checked. "failed": receipt did not verify. "error": request failed. */
-  result: "protected" | "checking" | "failed" | "error";
+  /** "sealed": answered over the sealed path. "error": the request failed. Receipts are checked on the website, not here. */
+  result: "sealed" | "error";
   /** The gateway's receipt id, when one came: checkable on the Trishool website. */
   receipt_id?: string | null;
 };
@@ -46,7 +46,7 @@ export type View = {
   note_action: string | null;
   /** When the app next retries a failed proof on its own. */
   retry_at_ms: number | null;
-  /** The last passed proof, for the "Verified 14:31 · Intel TDX + NVIDIA GPU" line. */
+  /** The last passed proof, for the "Verified 14:31 · TEE · sealing key bound to a proven box" line. */
   verified: { at_ms: number; summary: string } | null;
   account: Account | null;
   endpoint: string;
@@ -54,7 +54,7 @@ export type View = {
   listening: boolean;
   network_access: boolean;
   token_masked: string;
-  session: { requests: number; tokens: number; protected_pct: number | null };
+  session: { requests: number; tokens: number; errors: number };
   recent: Recent[];
   /** Every request kept on this computer (newest first), for the Usage page. */
   history: Recent[];
@@ -73,8 +73,6 @@ export type VerificationView = Verification;
 /** One request's receipt panel. */
 export type ReceiptModel = {
   id: string;
-  /** "verified" | "failed" | "pending" | "none" */
-  receipt: string;
   ok: boolean;
   at_ms: number;
   agent: string;
@@ -82,7 +80,6 @@ export type ReceiptModel = {
   in: number;
   out: number;
   error_code: string | null;
-  checks: Check[];
   signed: unknown | null;
   receipt_id?: string | null;
 };
@@ -92,15 +89,13 @@ export type ReceiptModel = {
 const PHASES: Record<Snapshot["protection"], Phase> = { off: "off", starting: "verifying", protected: "protected", failed: "failed", offline: "offline" };
 
 export function toRecent(r: UsageRecord): Recent {
-  const result: Recent["result"] =
-    r.status !== "ok" ? "error" : r.receipt === "verified" ? "protected" : r.receipt === "pending" ? "checking" : "failed";
+  const result: Recent["result"] = r.status !== "ok" ? "error" : "sealed";
   return { id: r.id, at_ms: r.at_ms, agent: r.agent, model: r.model, in: r.prompt_tokens, out: r.completion_tokens, tokens: r.prompt_tokens + r.completion_tokens, result, receipt_id: r.receipt_id ?? null };
 }
 
 export function fromLive(snap: Snapshot, verification: Verification | null, usage: UsageRecord[], retry_at_ms: number | null, now_ms: number): View {
   const phase = PHASES[snap.protection];
   const s = snap.session;
-  const checked = s.receipts_verified + s.receipts_failed;
   return {
     phase,
     since_ms: snap.protected_since_ms,
@@ -114,7 +109,7 @@ export function fromLive(snap: Snapshot, verification: Verification | null, usag
     listening: snap.local_api.listening,
     network_access: snap.local_api.network_access,
     token_masked: snap.token_hint || "—",
-    session: { requests: s.requests, tokens: s.prompt_tokens + s.completion_tokens, protected_pct: checked ? Math.round((s.receipts_verified / checked) * 100) : null },
+    session: { requests: s.requests, tokens: s.prompt_tokens + s.completion_tokens, errors: s.errors },
     recent: snap.recent.map(toRecent),
     history: usage.map(toRecent),
     agents: snap.agents.map((a) => ({ id: a.id, name: a.name, installed: a.installed, connected: a.connected, after: a.after_connect, config_path: a.config_path })),
@@ -126,15 +121,13 @@ export function toReceipt(v: ReceiptView): ReceiptModel {
   const r = v.record;
   return {
     id: r.id,
-    receipt: r.receipt,
-    ok: r.status === "ok" && r.receipt === "verified",
+    ok: r.status === "ok",
     at_ms: r.at_ms,
     agent: r.agent,
     model: r.model,
     in: r.prompt_tokens,
     out: r.completion_tokens,
     error_code: r.error_code,
-    checks: v.checks,
     signed: v.receipt,
     receipt_id: r.receipt_id ?? null,
   };
@@ -147,16 +140,16 @@ const HOUR = 60 * MIN;
 const NOW = Date.UTC(2026, 11, 8, 9, 2, 0); // 8 Dec 2026, 14:32 IST
 
 const ROWS: [string, string, number, Recent["result"]][] = [
-  ["claude-code", "trishool/qwen3-coder-30b", 5300, "protected"],
-  ["claude-code", "trishool/qwen3-coder-30b", 5200, "protected"],
-  ["codex", "trishool/qwen3-27b", 11300, "protected"],
-  ["claude-code", "trishool/qwen3-coder-30b", 4800, "checking"],
-  ["opencode", "trishool/qwen3-27b", 7300, "protected"],
-  ["codex", "trishool/qwen3-27b", 11000, "failed"],
-  ["claude-code", "trishool/qwen3-coder-30b", 3900, "protected"],
-  ["codex", "trishool/qwen3-27b", 6400, "protected"],
+  ["claude-code", "trishool/qwen3-coder-30b", 5300, "sealed"],
+  ["claude-code", "trishool/qwen3-coder-30b", 5200, "sealed"],
+  ["codex", "trishool/qwen3-27b", 11300, "sealed"],
+  ["claude-code", "trishool/qwen3-coder-30b", 4800, "sealed"],
+  ["opencode", "trishool/qwen3-27b", 7300, "sealed"],
+  ["codex", "trishool/qwen3-27b", 11000, "sealed"],
+  ["claude-code", "trishool/qwen3-coder-30b", 3900, "sealed"],
+  ["codex", "trishool/qwen3-27b", 6400, "sealed"],
   ["opencode", "trishool/qwen3-27b", 2100, "error"],
-  ["claude-code", "trishool/qwen3-coder-30b", 4400, "protected"],
+  ["claude-code", "trishool/qwen3-coder-30b", 4400, "sealed"],
 ];
 
 const split = (tokens: number) => ({ in: Math.round(tokens * 0.72), out: tokens - Math.round(tokens * 0.72) });
@@ -187,7 +180,7 @@ function sampleHistory(): Recent[] {
     const [agent, model] = ROWS[Math.floor(rnd() * ROWS.length)];
     const tokens = Math.round(1500 + rnd() * 10000);
     const r = rnd();
-    out.push({ id: `req-${990 - i++}`, at_ms: t, agent, model, tokens, ...split(tokens), result: r < 0.002 ? "failed" : r < 0.004 ? "error" : "protected" });
+    out.push({ id: `req-${990 - i++}`, at_ms: t, agent, model, tokens, ...split(tokens), result: r < 0.004 ? "error" : "sealed" });
   }
   return out;
 }
@@ -217,13 +210,13 @@ export function sample(phase: Phase, opts: { firstRun?: boolean } = {}): View {
     note: notes[phase],
     note_action: null,
     retry_at_ms: phase === "failed" ? NOW + 30_000 : null,
-    verified: on ? { at_ms: NOW - MIN, summary: "Intel TDX + NVIDIA GPU" } : null,
+    verified: on ? { at_ms: NOW - MIN, summary: "TEE · sealing key bound to a proven box" } : null,
     account: opts.firstRun ? null : { name: "Trishool", key_last4: "9f2a" },
     endpoint: "http://127.0.0.1:8787",
     listening: true,
     network_access: false,
     token_masked: "sk-tri-local-••••••••••••",
-    session: on || phase === "offline" ? { requests: 269, tokens: 435_000, protected_pct: 99 } : { requests: 0, tokens: 0, protected_pct: null },
+    session: on || phase === "offline" ? { requests: 269, tokens: 435_000, errors: 1 } : { requests: 0, tokens: 0, errors: 0 },
     recent: on || phase === "offline" ? sampleRecent : [],
     history: opts.firstRun ? [] : HISTORY,
     agents: opts.firstRun ? AGENTS.map((a) => ({ ...a, connected: false })) : AGENTS,
@@ -242,7 +235,7 @@ export const SAMPLE_SETTINGS: SettingsView = {
 };
 
 const VERIFY_CHECKS: Check[] = [
-  { title: "Genuine secure hardware", detail: "The hardware proof is signed by Intel and NVIDIA, and it checks out.", ok: true },
+  { title: "Genuine secure hardware", detail: "The box's TEE proof is genuine, and it checks out.", ok: true },
   { title: "Fresh proof, made for you", detail: "It answers a random challenge this app sent just now, so it can't be an old recording.", ok: true },
   { title: "Trishool's approved software", detail: "It runs exactly the release Trishool published, not a modified copy.", ok: true },
   { title: "Security patches up to date", detail: "The hardware reports its security firmware is current.", ok: true },
@@ -267,42 +260,27 @@ export function sampleVerification(failed?: boolean): VerificationView {
     details: failed
       ? []
       : [
-          ["Hardware", "Intel TDX confidential VM · 1 NVIDIA GPU, confidential computing on"],
           ["Security firmware", "Up to date"],
           ["Software release", "trishool-gateway 2026.12.1 · approved"],
           ["Release fingerprint", "a3f9c07d…5e1c90d2"],
           ["Sealing key", "9f3ac1e0…61b7a3e4"],
         ],
-    summary: failed ? "" : "Intel TDX + NVIDIA GPU",
+    summary: failed ? "" : "TEE · sealing key bound to a proven box",
     tee: !failed,
     trust: failed ? "" : "secure hardware (TEE)",
   };
 }
 
-const RECEIPT_CHECKS: Check[] = [
-  { title: "Signed by the verified hardware", detail: "The signature comes from the same hardware the app proved.", ok: true },
-  { title: "Matches what you sent", detail: "The fingerprint of your request matches the one in the receipt.", ok: true },
-  { title: "Answer arrived unchanged", detail: "The fingerprint of the answer you got matches the signed one.", ok: true },
-  { title: "Token counts are signed", detail: "9,412 in · 1,588 out, as counted on the hardware.", ok: true },
-];
-
 export function sampleReceipt(failed?: boolean): ReceiptModel {
-  const checks = failed
-    ? RECEIPT_CHECKS.map((c, i) =>
-        i === 2 ? { ...c, ok: false, detail: "The answer you got doesn't match the one the hardware signed." } : i > 2 ? { ...c, ok: null, detail: "Not checked: an earlier check failed." } : c,
-      )
-    : RECEIPT_CHECKS;
   return {
     id: "req-994",
-    receipt: failed ? "failed" : "verified",
     ok: !failed,
     at_ms: NOW - 16 * MIN,
     agent: "codex",
     model: "trishool/qwen3-27b",
     in: 9412,
     out: 1588,
-    error_code: null,
-    checks,
+    error_code: failed ? "box_crashed" : null,
     signed: {
       v: 2,
       request_id: "req-994",

@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::binding::{push_json_string, statement};
 use crate::rules::{refused, same_bytes};
-use crate::{Refused, Trust, Verdict, good_nonce, read_card};
+use crate::{Refused, Trust, Verdict, good_nonce, gpus_fact, read_card};
 
 /// `attest_result.operator_attested.format` and the box evidence format.
 pub const OPERATOR_FORMAT: &str = "trishool-operator-attested-v1";
@@ -134,6 +134,8 @@ pub fn check_operator_attested(
         "model_release_id": text(subject.get("model_release_id")),
         "replica": text(subject.get("replica")),
         "manifest_hash": text(subject.get("manifest_hash")),
+        "cpu_tee": "none",
+        "gpus": gpus_fact(usize::try_from(op.gpu_count).unwrap_or(usize::MAX)),
         "gpu_count": op.gpu_count,
         "gpu_model": op.gpu_model,
         "gpu_proof": op.gpu_proof,

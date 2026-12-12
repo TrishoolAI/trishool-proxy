@@ -52,9 +52,9 @@ pub struct Verification {
     pub checked_at_ms: u64,
     pub valid_until_ms: Option<u64>,
     pub checks: Vec<CheckView>,
-    /// Label → value, e.g. "Hardware" → "Intel TDX confidential VM · 1 NVIDIA GPU".
+    /// Label → value, e.g. "Hardware" → "Intel TDX confidential VM (dstack-tdx) · GPUs: none".
     pub details: Vec<(String, String)>,
-    /// Short one-liner for the protection card ("Intel TDX + NVIDIA GPU").
+    /// Short one-liner for the protection card ("TEE · Intel TDX (dstack-tdx) · GPUs: none").
     pub summary: String,
     /// `false` when the proven box is operator-attested (no TEE).
     #[serde(default)]
@@ -64,7 +64,8 @@ pub struct Verification {
     pub trust: String,
 }
 
-/// One request's receipt panel.
+/// One request's receipt panel: the receipt as the box signed it. The app doesn't check it: the
+/// Trishool website does, or the customer reading it (VarKrishin, 12 Dec 2026).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReceiptView {
     pub record: UsageRecord,
@@ -72,14 +73,13 @@ pub struct ReceiptView {
     pub tee: Option<bool>,
     /// e.g. "operator-attested (proved by operator)".
     pub trust: Option<String>,
-    pub checks: Vec<CheckView>,
     pub receipt: Option<Value>,
 }
 
 const CHECK_TITLES: [(&str, &str); 5] = [
     (
         "Genuine secure hardware",
-        "The hardware proof is signed by Intel and NVIDIA, and it checks out.",
+        "The box's TEE proof is genuine, and it checks out.",
     ),
     (
         "Fresh proof, made for you",
@@ -157,6 +157,10 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
         | "operator_card_wrong_box"
         | "box_key_mismatch"
         | "operator_attested_box" => (0, "Trishool's operator card for this box didn't check out."),
+        "debug_td" => (
+            0,
+            "The hardware says this box runs in debug mode, so its memory could be read.",
+        ),
         "bad_box_signature" => (
             1,
             "The box's signature didn't answer this app's challenge, so it could be a replay.",
@@ -247,17 +251,6 @@ fn verification_from(p: &ProvenBox) -> Verification {
             .unwrap_or_default()
             .to_owned()
     };
-    let tee = fact("tee_variant");
-    let hw = if tee.contains("tdx") || tee.is_empty() {
-        "Intel TDX confidential VM"
-    } else {
-        "Confidential VM"
-    };
-    let gpus = match p.gpu_count {
-        0 => String::new(),
-        1 => " · 1 NVIDIA GPU, confidential computing on".into(),
-        n => format!(" · {n} NVIDIA GPUs, confidential computing on"),
-    };
     let release = p
         .subject
         .get("release")
@@ -265,17 +258,16 @@ fn verification_from(p: &ProvenBox) -> Verification {
         .map(str::to_owned)
         .unwrap_or_else(|| fact("app_id"));
     let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
-    let mut details = vec![
-        ("Hardware".to_owned(), format!("{hw}{gpus}")),
-        (
-            "Security firmware".to_owned(),
-            if p.tcb_status.as_deref() == Some("UpToDate") {
-                "Up to date".into()
-            } else {
-                p.tcb_status.clone().unwrap_or_else(|| "Unknown".into())
-            },
-        ),
-    ];
+    // No hardware line (VarKrishin, 12 Dec 2026): what the box is made of is the platform's verify
+    // page's to state; this app checks only that its sealing key belongs to a proven box.
+    let mut details = vec![(
+        "Security firmware".to_owned(),
+        if p.tcb_status.as_deref() == Some("UpToDate") {
+            "Up to date".into()
+        } else {
+            p.tcb_status.clone().unwrap_or_else(|| "Unknown".into())
+        },
+    )];
     if !release.is_empty() {
         details.push(("Software release".into(), format!("{release} · approved")));
     }
@@ -290,11 +282,7 @@ fn verification_from(p: &ProvenBox) -> Verification {
         valid_until_ms: Some(p.not_after_ms),
         checks: checks_for(None),
         details,
-        summary: if p.gpu_count > 0 {
-            "Intel TDX + NVIDIA GPU".into()
-        } else {
-            "Intel TDX".into()
-        },
+        summary: "TEE · sealing key bound to a proven box".into(),
         tee: true,
         trust: trust_label(p.trust).into(),
     }
@@ -478,18 +466,6 @@ impl Inner {
             .unwrap_or_default();
         *lock(&self.models) = Some((list.clone(), Instant::now()));
         Ok(list)
-    }
-
-    /// A receipt failed: stop using that box until it proves itself again, and tell the window.
-    pub fn notice_receipt_failed(&self, proven: &ProvenBox, step: Option<&str>) {
-        tracing::warn!(
-            step = step.unwrap_or("unknown"),
-            "receipt failed; box will be proven again"
-        );
-        if let Some(e) = self.engine() {
-            e.forget_box(&proven.server_id);
-        }
-        self.bump();
     }
 }
 
@@ -975,7 +951,6 @@ impl Service {
             _ => None,
         };
         Some(ReceiptView {
-            checks: receipt_checks(&record),
             tee: trust.map(Trust::is_tee),
             trust: trust.map(|t| trust_label(t).to_owned()),
             record,
@@ -1094,115 +1069,58 @@ fn failed_verification(code: &str) -> Verification {
     }
 }
 
-fn receipt_checks(r: &UsageRecord) -> Vec<CheckView> {
-    let operator_attested = r.trust.as_deref() == Some("operator_attested");
-    let signed = if operator_attested {
-        (
-            "Signed by the proven box",
-            "The signature comes from the same box the app proved (operator-attested, proved by operator; no secure hardware).",
-        )
-    } else {
-        (
-            "Signed by the verified hardware",
-            "The signature comes from the same hardware the app proved.",
-        )
-    };
-    let titles = [
-        signed,
-        (
-            "Matches what you sent",
-            "The fingerprint of your request matches the one in the receipt.",
-        ),
-        (
-            "Answer arrived unchanged",
-            "The fingerprint of the answer you got matches the signed one.",
-        ),
-        ("Token counts are signed", ""),
-    ];
-    let counts = format!(
-        "{} in · {} out, as counted on the {}.",
-        r.prompt_tokens,
-        r.completion_tokens,
-        if operator_attested { "box" } else { "hardware" }
-    );
-    // The receipt checker's step names, mapped to the four plain checks.
-    let trust_mismatch =
-        r.receipt_failed_step.as_deref() == Some(crate::server::TRUST_MISMATCH_STEP);
-    let failed_at = r.receipt_failed_step.as_deref().map(|s| match s {
-        crate::server::TRUST_MISMATCH_STEP => 0,
-        s if s.contains("sign") || s.contains("key") || s.contains("attest") => 0,
-        s if s.contains("request") || s.contains("nonce") => 1,
-        s if s.contains("response") || s.contains("answer") || s.contains("hash") => 2,
-        _ => 3,
-    });
-    let unchecked = r.receipt != "verified" && r.receipt != "failed";
-    titles
-        .iter()
-        .enumerate()
-        .map(|(i, (t, d))| {
-            let detail = if i == 3 {
-                counts.clone()
-            } else {
-                (*d).to_owned()
-            };
-            match failed_at {
-                Some(at) if i == at => CheckView {
-                    title: (*t).into(),
-                    detail: if trust_mismatch {
-                        "The receipt claims a different kind of box (secure hardware or operator-attested) than the one the app proved.".into()
-                    } else {
-                        failure_detail(i)
-                    },
-                    ok: Some(false),
-                },
-                Some(at) if i > at => CheckView {
-                    title: (*t).into(),
-                    detail: "Not checked: an earlier check failed.".into(),
-                    ok: None,
-                },
-                _ if unchecked => CheckView {
-                    title: (*t).into(),
-                    detail: "Not checked yet.".into(),
-                    ok: None,
-                },
-                _ => CheckView {
-                    title: (*t).into(),
-                    detail,
-                    ok: Some(true),
-                },
-            }
-        })
-        .collect()
-}
-
-fn failure_detail(i: usize) -> String {
-    match i {
-        0 => "The signature doesn't come from the hardware the app proved.",
-        1 => "The receipt is for a different request than the one you sent.",
-        2 => "The answer you got doesn't match the one the hardware signed.",
-        _ => "The token counts don't match the signed ones.",
-    }
-    .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn tee_box(variant: &str, gpus: usize) -> ProvenBox {
+        let gpus_fact = if gpus == 0 {
+            serde_json::json!("none")
+        } else {
+            serde_json::json!(gpus)
+        };
+        ProvenBox {
+            server_id: "srv-1234".into(),
+            model: "m".into(),
+            e2e_key: "k".into(),
+            not_after_ms: 1,
+            gpu_count: gpus,
+            tcb_status: Some("UpToDate".into()),
+            subject: serde_json::json!({}),
+            facts: serde_json::json!({
+                "tee_variant": variant, "cpu_tee": variant, "gpus": gpus_fact,
+                "tee": true, "trust": "tee",
+            }),
+            proven_at_ms: 1,
+            trust: Trust::Tee,
+        }
+    }
+
+    // VarKrishin, 12 Dec 2026: the proxy shows no hardware line. It checks only that the key it
+    // seals to belongs to a proven box; hardware facts are for the platform's verify page.
     #[test]
-    fn a_receipt_trust_mismatch_fails_the_signed_by_check_with_its_own_words() {
-        let r: UsageRecord = serde_json::from_value(serde_json::json!({
-            "id": "r1", "at_ms": 0, "agent": "a", "model": "m", "box_id": "b", "stream": false,
-            "prompt_tokens": 1, "completion_tokens": 1, "latency_ms": 1, "status": "ok",
-            "error_code": null, "receipt": "failed",
-            "receipt_failed_step": crate::server::TRUST_MISMATCH_STEP,
-            "trust": "operator_attested"
-        }))
-        .expect("record");
-        let c = receipt_checks(&r);
+    fn a_tee_box_view_states_no_hardware() {
+        for (variant, gpus) in [("dstack-tdx", 0), ("dstack-gcp-tdx", 8)] {
+            let p = tee_box(variant, gpus);
+
+            let v = verification_from(&p);
+
+            assert_eq!(v.summary, "TEE · sealing key bound to a proven box");
+            assert!(v.details.iter().all(|(k, _)| k != "Hardware"), "{variant}");
+            let shown = serde_json::to_string(&(&v.details, &v.checks, &p.to_view())).unwrap();
+            for word in ["GPU", "NVIDIA", "H100", "hardware\":", "cpu_tee"] {
+                assert!(!shown.contains(word), "{variant}: {word} in {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_debug_box_is_refused_under_genuine_hardware_in_plain_words() {
+        let c = checks_for(Some("box_proof_refused:debug_td"));
+
         assert_eq!(c[0].ok, Some(false));
-        assert!(c[0].detail.contains("kind of box"), "{}", c[0].detail);
-        assert_eq!(c[1].ok, None);
+        assert!(c[0].detail.contains("debug mode"), "{}", c[0].detail);
+        assert!(c[0].detail.contains("Nothing was sent"), "{}", c[0].detail);
     }
 
     #[test]

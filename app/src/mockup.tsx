@@ -119,9 +119,9 @@ function Mockup() {
 
       <Pair title="6 · Usage" note="Filter by agent, model and time; totals; usage over time; the history table. Each row opens its receipt. Export CSV. Kept on this computer only: counts, never content." r={() => at(on, "usage", <UsagePage view={on} />)} h={1200} />
 
-      <Pair title="7 · Request receipt" note="Click any usage row. The verdict, what the request was, four plain receipt checks, and the signed receipt itself (Copy or Save) so anyone can check it independently." r={() => at(on, "usage", <UsagePage view={on} />, <ReceiptDialog />)} h={940} />
+      <Pair title="7 · Request receipt" note="Click any usage row. What the request was, its receipt ID, and the signed receipt itself (Copy or Save). The app doesn't check receipts: the Trishool website does, or anyone reading it." r={() => at(on, "usage", <UsagePage view={on} />, <ReceiptDialog />)} h={940} />
 
-      <Pair title="7b · Request receipt, failed" note="Says what didn't match and what that means for you. The app stops using that hardware and proves the gateway again." r={() => at(on, "usage", <UsagePage view={on} />, <ReceiptDialog failed />)} h={860} />
+      <Pair title="7b · Request receipt, failed" note="A request that didn't complete: nothing was answered, so there's no receipt." r={() => at(on, "usage", <UsagePage view={on} />, <ReceiptDialog failed />)} h={860} />
 
       <Pair title="8 · Settings" note="General, Connections, Advanced, About, as grouped rows. Account and Local API open small dialogs." r={() => at(on, "settings", <SettingsPage view={on} />)} h={1000} />
 
