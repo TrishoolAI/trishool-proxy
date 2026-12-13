@@ -489,6 +489,7 @@ async fn the_tee_path_refuses_a_operator_attested_answer_without_running() {
         NONCE,
         Some(&keyset_card()),
         &release,
+        None,
         &NeverCalled,
         &NeverCalled,
         now_ms(),

@@ -24,6 +24,8 @@ Three ways to run it, one core:
 | `trishool-proxy` command | servers, scripts | OS keychain, or an owner-only file |
 | Docker image | containers | owner-only file in `/data` |
 
+What the proxy does and does not do (and the decided fallback): [docs/PROXY-SCOPE.md](docs/PROXY-SCOPE.md).
+
 ## Command line
 
 ```bash
@@ -56,8 +58,6 @@ docker run -d --name trishool-proxy \
   -p 127.0.0.1:8787:8787 -v trishool-proxy:/data \
   -e TRISHOOL_API_KEY="$KEY" \
   -e TRISHOOL_CLIENT_HOSTS=trishool-proxy \
-  -e TRISHOOL_ADMISSION_OS_IMAGE_HASH=... -e TRISHOOL_ADMISSION_COMPOSE_HASHES=... \
-  -e TRISHOOL_ADMISSION_APP_ID=... -e TRISHOOL_ADMISSION_KEY_PROVIDER_ID=... \
   trishool-proxy
 docker exec trishool-proxy trishool-proxy token show --reveal
 ```
@@ -84,8 +84,10 @@ docker exec trishool-proxy trishool-proxy token show --reveal
 | `TRISHOOL_CLIENT_HOSTS` | Extra `Host` values, comma-separated |
 | `TRISHOOL_E2E_HINT=0` | Don't send the keyed prefix hint |
 | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
-| `TRISHOOL_ADMISSION_*` | The approved release: `OS_IMAGE_HASH`, `COMPOSE_HASHES`, `APP_ID`, `KEY_PROVIDER_ID`, `TCB_STATUSES`, `TEE_VARIANTS` |
-| `TRISHOOL_OPERATOR_KEY` | Trishool's operator key (from `GET /v1/public/operator-key`), pinned. Needed for operator-attested boxes; unset = they are refused |
+| `TRISHOOL_ADMISSION_KEY_PROVIDER_ID` | Trishool's KMS id; built in, set only to override. Our KMS gives keys only to the releases Trishool allows. A box on any other KMS (e.g. Phala's) is used only with Trishool's signed box card (`GET /v1/public/box-cards/{id}`) naming exactly the compose, OS image, KMS and sealing key the box proved |
+| `TRISHOOL_ADMISSION_TCB_STATUSES`, `_TEE_VARIANTS` | Optional, comma-separated: firmware (TCB) statuses and TDX hosts accepted. Unset = any |
+| `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID` | Advanced, off by default: pin exact releases yourself (each comma-separated). Unset = not checked |
+| `TRISHOOL_OPERATOR_KEY` | Trishool's operator key (from `GET /v1/public/operator-key`); built in (dev), set only to override. Checks operator cards and box cards; empty = both are refused |
 | `TRISHOOL_PLATFORM_URL` | Where operator cards are served (default: the gateway URL) |
 | `TRISHOOL_BOX_TRUST` | Which kinds of box to seal to: `all` (default), `tee_only` or `non_tee_only`. Anything else refuses every box (`box_trust_unknown`). Not shown in the app; Trishool staff set box trust per account or key so the gateway doesn't offer the other kind |
 | `TRISHOOL_TEE_ONLY=1` | Older alias for `TRISHOOL_BOX_TRUST=tee_only` (off only for a clear no: `0`, `false`, `no`, `off`). If both are set and disagree, every box is refused |

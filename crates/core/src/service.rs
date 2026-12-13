@@ -157,6 +157,18 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
         | "operator_card_wrong_box"
         | "box_key_mismatch"
         | "operator_attested_box" => (0, "Trishool's operator card for this box didn't check out."),
+        "box_card_needed" | "box_card_not_found" => (
+            0,
+            "This box gets its keys from another KMS, and Trishool has no card for it (not admitted, or no longer), so it wasn't used.",
+        ),
+        "box_card_unavailable" => (
+            0,
+            "Trishool's card for this box can't be reached right now, so the box wasn't used.",
+        ),
+        "box_card_invalid" | "box_card_expired" | "box_card_wrong_box" | "box_card_mismatch" => (
+            0,
+            "Trishool's card for this box didn't match what its hardware proved.",
+        ),
         "debug_td" => (
             0,
             "The hardware says this box runs in debug mode, so its memory could be read.",
@@ -731,8 +743,8 @@ impl Service {
         if !config::release_configured(&settings) {
             let p = problem(
                 "release_not_configured",
-                "No approved Trishool release is set, so the gateway's software can't be checked. Nothing is sent.",
-                "Set the approved release (TRISHOOL_ADMISSION_* or settings) and try again.",
+                "No Trishool KMS id is set, so a box's keys can't be checked. Nothing is sent.",
+                "Reset settings, or set TRISHOOL_ADMISSION_KEY_PROVIDER_ID, and try again.",
             );
             return Err((p, Some(failed_verification("release_not_configured"))));
         }

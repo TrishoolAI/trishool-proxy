@@ -158,7 +158,7 @@ pub fn check_operator_attested(
     })
 }
 
-fn pinned_key(operator_key: Option<&str>) -> Result<VerifyingKey, Refused> {
+pub(crate) fn pinned_key(operator_key: Option<&str>) -> Result<VerifyingKey, Refused> {
     let text = operator_key.map(str::trim).unwrap_or_default();
     if text.is_empty() {
         return Err(refused("operator_key_unset"));
@@ -167,7 +167,7 @@ fn pinned_key(operator_key: Option<&str>) -> Result<VerifyingKey, Refused> {
 }
 
 /// Ed25519 key text: raw 32 bytes, base64url without padding (43 characters).
-fn key_from_text(text: &str) -> Option<VerifyingKey> {
+pub(crate) fn key_from_text(text: &str) -> Option<VerifyingKey> {
     if text.len() != 43 {
         return None;
     }
@@ -175,7 +175,7 @@ fn key_from_text(text: &str) -> Option<VerifyingKey> {
     VerifyingKey::from_bytes(&raw).ok()
 }
 
-fn signature_from_text(text: &str) -> Option<Signature> {
+pub(crate) fn signature_from_text(text: &str) -> Option<Signature> {
     let raw: [u8; 64] = URL_SAFE_NO_PAD.decode(text).ok()?.try_into().ok()?;
     Some(Signature::from_bytes(&raw))
 }

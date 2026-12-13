@@ -4,6 +4,7 @@
 //! GPUs with dstack's boot record, whose SHA-256 must be the RTMR3 `gpu-attestation` event in
 //! the attestation dstack-verifier just verified. Every refusal code matches the Python.
 
+use crate::box_card::{BoxCard, card_matches_measured};
 use base64::Engine;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -65,6 +66,13 @@ pub(crate) fn same_hex(value: Option<&Value>, expected: &str) -> bool {
         && same_bytes(plain_hex(value).as_bytes(), expected.as_bytes())
 }
 
+/// `value` matches one of the comma-separated hex values in `approved` (none = no match).
+pub(crate) fn one_of(value: Option<&Value>, approved: &str) -> bool {
+    approved
+        .split(',')
+        .any(|expected| same_hex(value, expected.trim()))
+}
+
 /// Python's `bytes.fromhex`: pairs of hex digits, ASCII whitespace allowed between pairs.
 pub(crate) fn py_fromhex(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
@@ -99,12 +107,14 @@ fn is_true(value: Option<&Value>) -> bool {
     matches!(value, Some(Value::Bool(true)))
 }
 
-/// The CPU rules: dstack-verifier proved the quote, event log and OS image; on a platform we
-/// admit; for this binding; our OS image, compose, app id and dstack-kms; a TCB we accept.
+/// The CPU rules: dstack-verifier proved the quote, event log and OS image; a TDX host; for this
+/// binding; keys from our KMS, or another KMS with the platform's card for exactly what was
+/// measured; a TCB we accept if a list is set; any optional pins.
 pub(crate) fn check_cpu(
     answer: &Value,
     report: &[u8; 32],
     release: &ApprovedRelease,
+    box_card: Option<&BoxCard>,
 ) -> Result<(), Refused> {
     let details = object(answer.get("details"))?;
     let proven = is_true(answer.get("is_valid"))
@@ -134,20 +144,32 @@ pub(crate) fn check_cpu(
     if !same_hex(details.get("report_data"), &hex::encode(expected_report)) {
         return Err(refused("report_data_mismatch"));
     }
+    // Optional pins for a customer who wants them (empty = not checked). By default the box is
+    // trusted through its key provider: our KMS gives keys only to the OS images and composes the
+    // platform allows, so the proxy keeps no copy of that list.
     let app_info = object(details.get("app_info"))?;
-    if !same_hex(app_info.get("os_image_hash"), &release.os_image_hash) {
+    if !release.os_image_hash.trim().is_empty()
+        && !one_of(app_info.get("os_image_hash"), &release.os_image_hash)
+    {
         return Err(refused("wrong_os_image"));
     }
     let compose = plain_hex(app_info.get("compose_hash"));
-    let allowed = !compose.is_empty()
-        && release
-            .compose_hashes
-            .iter()
-            .any(|h| same_bytes(strip_0x(&h.to_lowercase()).as_bytes(), compose.as_bytes()));
-    if !allowed {
+    let pinned: Vec<&String> = release
+        .compose_hashes
+        .iter()
+        .filter(|h| !h.trim().is_empty())
+        .collect();
+    if !pinned.is_empty()
+        && !pinned.iter().any(|h| {
+            same_bytes(
+                strip_0x(&h.trim().to_lowercase()).as_bytes(),
+                compose.as_bytes(),
+            )
+        })
+    {
         return Err(refused("wrong_compose"));
     }
-    if !same_hex(app_info.get("app_id"), &release.app_id) {
+    if !release.app_id.trim().is_empty() && !one_of(app_info.get("app_id"), &release.app_id) {
         return Err(refused("wrong_app_id"));
     }
     let key_provider = details.get("key_provider").and_then(Value::as_object);
@@ -156,8 +178,15 @@ pub(crate) fn check_cpu(
     else {
         return Err(refused("wrong_key_provider"));
     };
+    // Our KMS gives keys only to the releases the platform allows. Any other KMS (Phala today, others later)
+    // doesn't enforce our list, so the platform's signed card must name what was measured.
     if !same_hex(key_provider.get("id"), &release.key_provider_id) {
-        return Err(refused("wrong_key_provider"));
+        let Some(card) = box_card else {
+            return Err(refused("box_card_needed"));
+        };
+        if !card_matches_measured(card, app_info, key_provider.get("id")) {
+            return Err(refused("box_card_mismatch"));
+        }
     }
     if !release.tcb_statuses.is_empty() {
         let status = details.get("tcb_status").and_then(Value::as_str);
@@ -601,7 +630,7 @@ mod tests {
 
     #[test]
     fn the_real_phala_cpu_box_passes_as_tdx_with_no_gpus() {
-        check_cpu(&phala_answer(), &phala_report(), &phala_release()).expect("cpu rules");
+        check_cpu(&phala_answer(), &phala_report(), &phala_release(), None).expect("cpu rules");
         check_quote(PHALA_ATTESTATION.trim(), &phala_report()).expect("quote");
         assert!(!gpus_measured(PHALA_ATTESTATION.trim()).expect("event log"));
     }
@@ -617,7 +646,7 @@ mod tests {
             "report_data_mismatch"
         );
         assert_eq!(
-            check_cpu(&phala_answer(), &other, &phala_release())
+            check_cpu(&phala_answer(), &other, &phala_release(), None)
                 .unwrap_err()
                 .code,
             "report_data_mismatch"
@@ -635,9 +664,44 @@ mod tests {
     }
 
     #[test]
+    fn the_real_phala_box_passes_with_no_pins_only_its_key_provider() {
+        let mut release = phala_release();
+        release.os_image_hash = String::new();
+        release.compose_hashes = Vec::new();
+        release.app_id = String::new();
+        release.tcb_statuses = Vec::new();
+
+        check_cpu(&phala_answer(), &phala_report(), &release, None).expect("cpu rules");
+    }
+
+    #[test]
+    fn the_real_phala_box_passes_when_its_os_image_is_one_of_several_approved() {
+        let mut release = phala_release();
+        release.os_image_hash = format!("{}, 0x{}", "00".repeat(32), release.os_image_hash);
+
+        check_cpu(&phala_answer(), &phala_report(), &release, None).expect("cpu rules");
+    }
+
+    #[test]
+    fn the_real_phala_box_passes_with_no_app_id_pinned() {
+        let mut release = phala_release();
+        release.app_id = String::new();
+
+        check_cpu(&phala_answer(), &phala_report(), &release, None).expect("cpu rules");
+    }
+
+    #[test]
+    fn the_real_phala_box_passes_when_its_app_id_is_one_of_several_approved() {
+        let mut release = phala_release();
+        release.app_id = format!("{},{}", "a1".repeat(20), release.app_id);
+
+        check_cpu(&phala_answer(), &phala_report(), &release, None).expect("cpu rules");
+    }
+
+    #[test]
     fn the_real_phala_box_on_a_release_not_allowed_is_refused() {
         type Change = fn(&mut ApprovedRelease);
-        let cases: [(Change, &str); 5] = [
+        let cases: [(Change, &str); 6] = [
             (
                 |r| r.compose_hashes = vec!["c0".repeat(32)],
                 "wrong_compose",
@@ -645,9 +709,10 @@ mod tests {
             (|r| r.os_image_hash = "00".repeat(32), "wrong_os_image"),
             (|r| r.app_id = "a1".repeat(20), "wrong_app_id"),
             (
-                |r| r.key_provider_id = "ee".repeat(33),
-                "wrong_key_provider",
+                |r| r.app_id = format!("{},{}", "a1".repeat(20), "b2".repeat(20)),
+                "wrong_app_id",
             ),
+            (|r| r.key_provider_id = "ee".repeat(33), "box_card_needed"),
             (
                 |r| r.tee_variants = vec!["dstack-gcp-tdx".into()],
                 "wrong_tee",
@@ -657,7 +722,7 @@ mod tests {
             let mut release = phala_release();
             change(&mut release);
 
-            let refused = check_cpu(&phala_answer(), &phala_report(), &release).unwrap_err();
+            let refused = check_cpu(&phala_answer(), &phala_report(), &release, None).unwrap_err();
 
             assert_eq!(refused.code, code);
         }

@@ -4,6 +4,14 @@
 use serde::{Deserialize, Serialize};
 use trishool_attest::ApprovedRelease;
 
+/// Trishool's KMS (`key_provider` id in a box's event log). Our KMS gives keys only to the OS
+/// images and composes the platform allows, so checking it stands in for the platform's list.
+/// Overridable with `TRISHOOL_ADMISSION_KEY_PROVIDER_ID`.
+/// Trishool's operator key (dev, `GET /v1/public/operator-key`): signs operator and box cards.
+/// Built in, never learned online; overridable with `TRISHOOL_OPERATOR_KEY`.
+pub const TRISHOOL_OPERATOR_KEY: &str = "lEmFko7NrRjTz_mlsUnue7OCOkaSyJBI5GZ1MsFqbkw";
+pub const TRISHOOL_KMS_ID: &str = "3059301306072a8648ce3d020106082a8648ce3d03010703420004e34797f0cdfafc0062eeb9451bc18436213c18022f92e4fefbd9800616bc680da295dfbd58b94397c96d4836bde3db9a6987cd71caeef45158f3846cf60524bc";
+
 /// Is the proxy protecting requests right now?
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -238,11 +246,11 @@ impl Default for Settings {
                 os_image_hash: String::new(),
                 compose_hashes: Vec::new(),
                 app_id: String::new(),
-                key_provider_id: String::new(),
+                key_provider_id: TRISHOOL_KMS_ID.into(),
                 tee_variants: Vec::new(),
-                tcb_statuses: vec!["UpToDate".into()],
+                tcb_statuses: Vec::new(),
             },
-            operator_key: String::new(),
+            operator_key: TRISHOOL_OPERATOR_KEY.into(),
             platform_url: String::new(),
             box_trust: BoxTrust::All.name().into(),
             tee_only: None,

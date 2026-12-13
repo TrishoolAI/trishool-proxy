@@ -57,6 +57,8 @@ struct Gw {
     /// Boxes whose proof shows the wrong software.
     bad: Mutex<HashSet<String>>,
     refuse_token_once: AtomicBool,
+    /// A 409 names no other box (the gateway's box_gone / first_token_timeout answer).
+    empty_409_route: AtomicBool,
     attest_delay: Mutex<Duration>,
     issued: Mutex<Vec<String>>,
     /// (box, token) for each send.
@@ -78,6 +80,15 @@ struct Gw {
     reroute_on_open_failed: AtomicBool,
     /// Operator-attested (non-TEE) boxes: they answer with the box key's signature, not a quote.
     operator_boxes: Mutex<HashSet<String>>,
+    /// Boxes the platform has a box card for (another KMS), and how many card fetches.
+    carded_boxes: Mutex<HashSet<String>>,
+    box_cards: AtomicUsize,
+    /// The box card names another compose than the box proved.
+    card_wrong_compose: AtomicBool,
+    /// Box proofs (and operator cards) live this many seconds instead of an hour.
+    proof_life_s: Mutex<Option<u64>>,
+    /// The gateway hands the proxy a sealing key the box's proof doesn't bind.
+    unbound_key: Mutex<HashSet<String>>,
     /// Phala CPU-only boxes (dstack-tdx, no GPU): no GPU evidence, the CPU check names dstack-tdx.
     phala_cpu_boxes: Mutex<HashSet<String>>,
     /// A Phala CPU box leaves out dstack's runtime event log.
@@ -169,9 +180,16 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
     let id = asked["server_id"].as_str().unwrap().to_owned();
     lock(&gw.attested).push(id.clone());
     let nonce = asked["nonce"].as_str().unwrap();
-    let not_after = trishool_proxy_core::usage::now_ms() / 1000 + 3600;
+    let life = lock(&gw.proof_life_s).unwrap_or(3600);
+    let not_after = trishool_proxy_core::usage::now_ms() / 1000 + life;
     let card = json!({"e2e_key": gw.test_box(&id).e2e_key(), "not_after": not_after, "subject": {"model_release_id": "rel-1"}}).to_string();
     let digest = format!("sha256:{}", hex::encode(Sha256::digest(card.as_bytes())));
+    // The proof binds `digest` (this card); the gateway then hands over another key.
+    let card = if lock(&gw.unbound_key).contains(&id) {
+        json!({"e2e_key": TestBox::from_seed([7; 64]).e2e_key(), "not_after": not_after, "subject": {"model_release_id": "rel-1"}}).to_string()
+    } else {
+        card
+    };
     if lock(&gw.operator_boxes).contains(&id) {
         let sig = vector_seed("box_private_seed_hex").sign(&statement(&digest, nonce));
         return axum::Json(json!({
@@ -246,6 +264,7 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
         let others: Vec<String> = lock(&gw.offer)
             .iter()
             .filter(|b| !lock(&gw.full).contains(*b))
+            .filter(|_| !gw.empty_409_route.load(Ordering::SeqCst))
             .cloned()
             .collect();
         let mut r = gw_error(409, "sealed_box_unavailable");
@@ -438,7 +457,8 @@ async fn gw_operator_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> 
     card.remove("sig");
     card.insert("server_id".into(), json!(id));
     card.insert("issued_at_ms".into(), json!(now));
-    card.insert("not_after_ms".into(), json!(now + 3_600_000));
+    let life_ms = lock(&gw.proof_life_s).unwrap_or(3600) * 1000;
+    card.insert("not_after_ms".into(), json!(now + life_ms));
     let signer = match *lock(&gw.card_seed) {
         Some(seed) => SigningKey::from_bytes(&seed),
         None => vector_seed("operator_private_seed_hex"),
@@ -446,6 +466,30 @@ async fn gw_operator_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> 
     let sig = signer.sign(&trishool_attest::canonical(&Value::Object(card.clone())).unwrap());
     card.insert("sig".into(), json!(URL_SAFE_NO_PAD.encode(sig.to_bytes())));
     axum::Json(Value::Object(card)).into_response()
+}
+
+/// `GET /v1/public/box-cards/{id}`: what the platform admitted for a TEE box (the fake verifier's
+/// measurements and the box's own sealing key), signed by the operator key, valid 1 h.
+async fn gw_box_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> Response {
+    gw.box_cards.fetch_add(1, Ordering::SeqCst);
+    if !lock(&gw.carded_boxes).contains(&id) {
+        return gw_error(404, "card_not_found");
+    }
+    let now = trishool_proxy_core::usage::now_ms();
+    let e2e_raw = URL_SAFE_NO_PAD.decode(gw.test_box(&id).e2e_key()).unwrap();
+    let card = json!({
+        "purpose": "trishool.box_card.v1", "server_id": id, "tee": "tdx", "trust": "tee",
+        "profile": "phala", "os_image_hash": OS_IMAGE,
+        "compose_hash": if gw.card_wrong_compose.load(Ordering::SeqCst) { "c1".repeat(32) } else { "c0".repeat(32) },
+        "key_provider_id": release().key_provider_id,
+        "e2e_key_sha256": hex::encode(sha2::Sha256::digest(e2e_raw)),
+        "checked_at_ms": now, "issued_at_ms": now, "not_after_ms": now + 3_600_000,
+    });
+    let sig =
+        vector_seed("operator_private_seed_hex").sign(&trishool_attest::canonical(&card).unwrap());
+    let mut card = card;
+    card["sig"] = json!(URL_SAFE_NO_PAD.encode(sig.to_bytes()));
+    axum::Json(card).into_response()
 }
 
 async fn gateway() -> (Arc<Gw>, String) {
@@ -457,6 +501,7 @@ async fn gateway() -> (Arc<Gw>, String) {
         .route("/v1/e2e/attest", post(gw_attest))
         .route("/v1/e2e/chat/completions", post(gw_chat))
         .route("/v1/public/operator-cards/{id}", get(gw_operator_card))
+        .route("/v1/public/box-cards/{id}", get(gw_box_card))
         .route("/v1/attestations/{id}", get(gw_attestation))
         .with_state(gw.clone());
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1134,9 +1179,9 @@ async fn an_unreachable_gateway_is_offline_and_nothing_is_sent() {
 }
 
 #[tokio::test]
-async fn without_an_approved_release_protection_does_not_start() {
+async fn without_a_kms_id_protection_does_not_start() {
     let (gw, url) = gateway().await;
-    let p = proxy(&url, |s| s.release.os_image_hash.clear()).await;
+    let p = proxy(&url, |s| s.release.key_provider_id.clear()).await;
     let snap = p.svc.start().await;
     assert_eq!(snap.protection, Protection::Failed);
     assert_eq!(snap.problem.unwrap().code, "release_not_configured");
@@ -1386,7 +1431,7 @@ async fn tee_only_still_accepts_a_tee_box() {
 async fn without_a_pinned_operator_key_a_operator_attested_box_is_refused() {
     let (gw, url) = gateway().await;
     operator_box(&gw);
-    let p = protected(&url, |_| {}).await;
+    let p = protected(&url, |s| s.operator_key.clear()).await;
     refused_with(
         p.chat(false).await,
         502,
@@ -1898,7 +1943,7 @@ async fn the_panel_shows_each_requests_own_proof_not_a_passed_over_boxs_refusal(
     let (gw, url) = gateway().await;
     lock(&gw.operator_boxes).insert("opr-c3".into());
     *lock(&gw.offer) = vec!["opr-c3".into(), "box-a1".into()];
-    let p = protected(&url, |_| {}).await;
+    let p = protected(&url, |s| s.operator_key.clear()).await;
     for _ in 0..3 {
         assert_eq!(p.chat(false).await.status(), 200);
         let v = p.svc.verification().unwrap();
@@ -2004,14 +2049,14 @@ async fn after_stop_a_request_is_refused_and_nothing_is_sent() {
 }
 
 // A restart that fails leaves the last proven engine in memory: the state alone must stop it
-// being used. Failed (no approved release) and Offline (gateway unreachable) both refuse, and the
+// being used. Failed (no KMS id) and Offline (gateway unreachable) both refuse, and the
 // gateway the old engine knows sees nothing more.
 #[tokio::test]
 async fn a_failed_or_offline_restart_never_uses_the_last_proven_box() {
     let dead = format!("http://127.0.0.1:{}", free_port());
     type Change = Box<dyn Fn(&mut Settings)>;
     let changes: [(&str, Change); 2] = [
-        ("failed", Box::new(|s| s.release.os_image_hash.clear())),
+        ("failed", Box::new(|s| s.release.key_provider_id.clear())),
         ("offline", Box::new(move |s| s.gateway_url = dead.clone())),
     ];
     for (name, change) in changes {
@@ -2074,6 +2119,334 @@ async fn an_answer_without_a_receipt_id_leaves_it_empty() {
             p.svc.usage(1, None).remove(0).receipt_id,
             None,
             "stream={stream}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- boxes on another KMS (box cards)
+
+/// Our KMS id differs from the box's: the box's keys come from another KMS (as with Phala's).
+fn another_kms(s: &mut Settings) {
+    pinned(s);
+    s.release.key_provider_id = "ff".repeat(33);
+}
+
+#[tokio::test]
+async fn a_box_on_another_kms_is_served_with_the_platforms_card_for_it() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    lock(&gw.carded_boxes).insert("box-a1".into());
+    let p = protected(&url, another_kms).await;
+
+    let answer = p.chat(false).await;
+
+    assert_eq!(answer.status(), 200);
+    assert_eq!(gw.box_cards.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_box_on_another_kms_without_a_card_is_refused_and_nothing_is_sent() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    let p = protected(&url, another_kms).await;
+
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:box_card_not_found",
+    )
+    .await;
+
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn a_box_on_our_kms_never_fetches_a_card() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    let p = protected(&url, pinned).await;
+
+    assert_eq!(p.chat(false).await.status(), 200);
+
+    assert_eq!(gw.box_cards.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------- proof once per box: simulations
+// (VarKrishin, 13 Dec) Each scenario runs for every box kind: a GPU TEE box, a CPU TEE box
+// (Phala-style dstack-tdx, no GPU) and an operator-attested box (no TEE, operator card).
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    GpuTee,
+    CpuTee,
+    Operator,
+}
+
+const KINDS: [Kind; 3] = [Kind::GpuTee, Kind::CpuTee, Kind::Operator];
+
+/// Makes `ids` boxes of this kind, offers the first, and returns a proxy that may use them.
+async fn kind_proxy(kind: Kind, ids: &[&str]) -> (Arc<Gw>, Proxy) {
+    let (gw, url) = gateway().await;
+    for id in ids {
+        match kind {
+            Kind::GpuTee => {}
+            Kind::CpuTee => {
+                lock(&gw.phala_cpu_boxes).insert((*id).into());
+            }
+            Kind::Operator => {
+                lock(&gw.operator_boxes).insert((*id).into());
+            }
+        }
+    }
+    offer_only(&gw, ids[0]);
+    let p = protected(&url, pinned).await;
+    (gw, p)
+}
+
+fn offer_only(gw: &Gw, id: &str) {
+    *lock(&gw.offer) = vec![id.into()];
+}
+
+fn offer_also(gw: &Gw, kind: Kind, id: &str) {
+    match kind {
+        Kind::GpuTee => {}
+        Kind::CpuTee => {
+            lock(&gw.phala_cpu_boxes).insert(id.into());
+        }
+        Kind::Operator => {
+            lock(&gw.operator_boxes).insert(id.into());
+        }
+    }
+    lock(&gw.offer).push(id.into());
+}
+
+fn proofs(gw: &Gw) -> usize {
+    gw.attests.load(Ordering::SeqCst)
+}
+
+fn served_boxes(gw: &Gw) -> Vec<String> {
+    lock(&gw.sends).iter().map(|(b, _)| b.clone()).collect()
+}
+
+#[tokio::test]
+async fn sim_first_request_proves_once_and_cached_requests_prove_nothing() {
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+
+        assert_eq!(p.chat(false).await.status(), 200, "{kind:?}");
+        assert_eq!(proofs(&gw), 1, "{kind:?} first request: one proof");
+        for _ in 0..5 {
+            assert_eq!(p.chat(false).await.status(), 200, "{kind:?}");
+        }
+
+        assert_eq!(proofs(&gw), 1, "{kind:?} cached requests: zero proof calls");
+    }
+}
+
+#[tokio::test]
+async fn sim_switching_boxes_and_back_proves_each_box_once() {
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1", "box-2"]).await;
+
+        assert_eq!(p.chat(false).await.status(), 200);
+        offer_only(&gw, "box-2");
+        assert_eq!(p.chat_in(false, "c-2").await.status(), 200);
+        offer_only(&gw, "box-1");
+        assert_eq!(p.chat_in(false, "c-3").await.status(), 200);
+
+        assert_eq!(served_boxes(&gw), ["box-1", "box-2", "box-1"], "{kind:?}");
+        assert_eq!(proofs(&gw), 2, "{kind:?} back on box 1: no new proof");
+    }
+}
+
+#[tokio::test]
+async fn sim_a_new_sealing_key_on_the_same_box_is_proved_again_once_and_served() {
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+        assert_eq!(p.chat(false).await.status(), 200);
+        gw.rebuild("box-1");
+
+        assert_eq!(p.chat(false).await.status(), 200, "{kind:?}");
+
+        assert_eq!(proofs(&gw), 2, "{kind:?} one re-proof");
+        assert_eq!(
+            served_boxes(&gw).len(),
+            3,
+            "{kind:?} refused once, resent once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sim_a_proof_near_its_end_is_refreshed_in_the_background_and_no_request_waits() {
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+        // Valid 4 min: inside the refresh window (last 5 min before the 1 min margin).
+        *lock(&gw.proof_life_s) = Some(240);
+        assert_eq!(p.chat(false).await.status(), 200);
+        *lock(&gw.attest_delay) = Duration::from_secs(2);
+
+        let started = std::time::Instant::now();
+        assert_eq!(p.chat(false).await.status(), 200);
+        assert_eq!(p.chat(false).await.status(), 200);
+        let waited = started.elapsed();
+
+        assert!(
+            waited < Duration::from_secs(1),
+            "{kind:?} waited {waited:?}"
+        );
+        assert_eq!(proofs(&gw), 2, "{kind:?} one background refresh, shared");
+    }
+}
+
+#[tokio::test]
+async fn sim_fifty_parallel_first_requests_to_a_new_box_make_exactly_one_proof() {
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+        *lock(&gw.attest_delay) = Duration::from_millis(300);
+
+        let answers = futures_util::future::join_all(
+            (0..50).map(|n| p.chat_in(false, Box::leak(format!("c-{n}").into_boxed_str()))),
+        )
+        .await;
+
+        assert!(answers.iter().all(|a| a.status() == 200), "{kind:?}");
+        assert_eq!(proofs(&gw), 1, "{kind:?} exactly one proof");
+    }
+}
+
+#[tokio::test]
+async fn sim_a_sealing_key_the_proof_does_not_bind_is_refused_and_nothing_is_sent() {
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+        lock(&gw.unbound_key).insert("box-1".into());
+
+        let answer = p.chat(false).await;
+
+        assert_eq!(answer.status(), 502, "{kind:?}");
+        assert!(lock(&gw.sends).is_empty(), "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn sim_a_tee_box_on_another_kms_needs_a_card_that_matches_what_it_proved() {
+    for kind in [Kind::GpuTee, Kind::CpuTee] {
+        for (has_card, card_matches, served) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
+            let (gw, url) = gateway().await;
+            if matches!(kind, Kind::CpuTee) {
+                lock(&gw.phala_cpu_boxes).insert("box-1".into());
+            }
+            offer_only(&gw, "box-1");
+            if has_card {
+                lock(&gw.carded_boxes).insert("box-1".into());
+            }
+            gw.card_wrong_compose.store(!card_matches, Ordering::SeqCst);
+            let p = protected(&url, another_kms).await;
+
+            let status = p.chat(false).await.status();
+
+            assert_eq!(
+                status == 200,
+                served,
+                "{kind:?} card {has_card} matches {card_matches}"
+            );
+            assert_eq!(lock(&gw.sends).is_empty(), !served, "{kind:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn sim_a_ruled_out_box_is_tried_again_after_its_time_is_up() {
+    // tee_only rules out an operator box; the box is then rebuilt as a TEE box (fixed).
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("box-1".into());
+    offer_only(&gw, "box-1");
+    let p = protected(&url, |s| {
+        pinned(s);
+        s.box_trust = "tee_only".into();
+    })
+    .await;
+    assert_eq!(p.chat(false).await.status(), 503);
+    assert_eq!(p.chat(false).await.status(), 503);
+    assert_eq!(proofs(&gw), 1, "ruled out: skipped with no new proof");
+    lock(&gw.operator_boxes).remove("box-1");
+    p.svc
+        .inner()
+        .engine()
+        .expect("engine")
+        .set_ruled_out_for(Duration::ZERO);
+
+    assert_eq!(p.chat(false).await.status(), 200);
+
+    assert_eq!(proofs(&gw), 2, "proved again once its time was up");
+}
+
+#[tokio::test]
+async fn sim_the_cached_path_adds_microseconds() {
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+        assert_eq!(p.chat(false).await.status(), 200);
+        let engine = p.svc.inner().engine().expect("engine");
+
+        let started = std::time::Instant::now();
+        for _ in 0..10_000 {
+            engine
+                .box_for("sealed-model", "box-1")
+                .await
+                .expect("cached");
+        }
+        let each = started.elapsed() / 10_000;
+
+        eprintln!("cached proof lookup, {kind:?}: {each:?} per request");
+        assert!(each < Duration::from_micros(200), "{kind:?} {each:?}");
+        assert_eq!(proofs(&gw), 1);
+    }
+}
+
+#[tokio::test]
+async fn sim_a_lone_box_that_refuses_is_sent_to_once_not_again_in_a_retry_round() {
+    // G35 (13 Dec, dev H100): the only box timed out and the gateway answered 409 with no other
+    // box; the retry round sent the same request to it again, a second 20 s wait and a second
+    // failure counted against the box.
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+        assert_eq!(p.chat(false).await.status(), 200, "{kind:?}");
+        lock(&gw.sends).clear();
+        lock(&gw.full).insert("box-1".into());
+
+        let r = p.chat(false).await;
+
+        assert_eq!(r.status(), 409, "{kind:?}");
+        assert_eq!(
+            served_boxes(&gw),
+            vec!["box-1".to_string()],
+            "{kind:?}: one send"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sim_a_retry_round_still_reaches_a_box_the_first_round_did_not_try() {
+    // Kept: the cached list named one box, the gateway's fresh list has another.
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+        assert_eq!(p.chat(false).await.status(), 200, "{kind:?}");
+        lock(&gw.sends).clear();
+        gw.empty_409_route.store(true, Ordering::SeqCst);
+        lock(&gw.full).insert("box-1".into());
+        offer_also(&gw, kind, "box-2");
+
+        let r = p.chat(false).await;
+
+        assert_eq!(r.status(), 200, "{kind:?}");
+        assert_eq!(
+            served_boxes(&gw),
+            vec!["box-1".to_string(), "box-2".to_string()],
+            "{kind:?}"
         );
     }
 }

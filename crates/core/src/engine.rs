@@ -28,6 +28,12 @@ use crate::types::{BoxProof, BoxTrust};
 use crate::usage::now_ms;
 
 pub const CARD_MARGIN_MS: u64 = 60_000;
+/// A kept proof this close to its end is proved again in the background while requests keep
+/// using it, so no request waits on a proof at expiry.
+pub const REFRESH_AHEAD_MS: u64 = 300_000;
+/// How long a box ruled out by its kind is skipped before it is proved again (a fixed box
+/// comes back by itself).
+pub const RULED_OUT_FOR: Duration = Duration::from_secs(600);
 /// How long the operator card fetch may take.
 pub const OPERATOR_CARD_DEADLINE: Duration = Duration::from_secs(15);
 pub const BOX_TRIES: usize = 3;
@@ -62,6 +68,9 @@ impl std::fmt::Debug for Route {
             .finish()
     }
 }
+
+/// Internal: a retry round whose boxes had all refused already (never returned to a caller).
+const NOTHING_NEW: &str = "no_untried_box";
 
 /// A failure with the HTTP status and code the Local API returns.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -229,10 +238,11 @@ pub struct Engine {
     last_proof: Mutex<Option<Noted>>,
     proving: Mutex<HashMap<String, ProofFuture>>,
     routes: Mutex<HashMap<RouteKey, (Route, Instant)>>,
-    /// Boxes this proxy's box trust rules out (by the kind their proof showed), with the code:
-    /// skipped without another proof. A box's kind never changes (the platform refuses that), and
-    /// a box trust change makes a new engine.
-    ruled_out: Mutex<HashMap<String, String>>,
+    /// Boxes this proxy's box trust rules out (by the kind their proof showed), with the code and
+    /// when: skipped without another proof for `ruled_out_for`, then proved again. A box trust
+    /// change makes a new engine.
+    ruled_out: Mutex<HashMap<String, (String, Instant)>>,
+    ruled_out_for: Mutex<Duration>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -283,7 +293,14 @@ impl Engine {
             proving: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
             ruled_out: Mutex::new(HashMap::new()),
+            ruled_out_for: Mutex::new(RULED_OUT_FOR),
         })
+    }
+
+    /// How long a ruled-out box is skipped (tests shorten it; the default is `RULED_OUT_FOR`).
+    #[doc(hidden)]
+    pub fn set_ruled_out_for(&self, how_long: Duration) {
+        *lock(&self.ruled_out_for) = how_long;
     }
 
     pub fn client(&self) -> &reqwest::Client {
@@ -466,51 +483,75 @@ impl Engine {
         refused
     }
 
-    /// A proven key for this box: cached until near expiry; one proof per box at a time, shared.
+    /// A proven key for this box. A kept proof is used until near its end, with no proof call;
+    /// in its last `REFRESH_AHEAD_MS` it is proved again in the background while still used. One
+    /// proof per box at a time, shared by every request (and the refresh) that needs it.
     pub async fn box_for(
         self: &Arc<Self>,
         model: &str,
         server_id: &str,
     ) -> Result<ProvenBox, ProxyError> {
-        if let Some(code) = lock(&self.ruled_out).get(server_id) {
-            return Err(ProxyError::new(502, code.clone()));
-        }
-        if let Some(known) = lock(&self.boxes).get(server_id)
-            && known.not_after_ms.saturating_sub(CARD_MARGIN_MS) > now_ms()
         {
-            return Ok(known.clone());
+            let mut ruled_out = lock(&self.ruled_out);
+            if let Some((code, since)) = ruled_out.get(server_id) {
+                if since.elapsed() < *lock(&self.ruled_out_for) {
+                    return Err(ProxyError::new(502, code.clone()));
+                }
+                ruled_out.remove(server_id);
+            }
         }
-        let proof = {
-            let mut proving = lock(&self.proving);
-            proving
-                .entry(server_id.to_owned())
-                .or_insert_with(|| {
-                    let me = Arc::clone(self);
-                    let (model, id) = (model.to_owned(), server_id.to_owned());
-                    async move {
-                        let result = me.prove(&model, &id).await;
-                        lock(&me.proving).remove(&id);
-                        match &result {
-                            Ok(p) => {
-                                lock(&me.boxes).insert(id, p.clone());
-                            }
-                            Err(e) if ruled_out_by_kind(&e.code) => {
-                                lock(&me.ruled_out).insert(id, e.code.clone());
-                            }
-                            Err(_) => {}
-                        }
-                        result
-                    }
-                    .boxed()
-                    .shared()
-                })
-                .clone()
-        };
+        let now = now_ms();
+        if let Some(known) = lock(&self.boxes).get(server_id).cloned()
+            && known.not_after_ms.saturating_sub(CARD_MARGIN_MS) > now
+        {
+            if known
+                .not_after_ms
+                .saturating_sub(CARD_MARGIN_MS + REFRESH_AHEAD_MS)
+                <= now
+            {
+                // Nobody awaits it: the shared proof runs on its own and replaces the kept one.
+                drop(tokio::spawn(self.proof(model, server_id)));
+            }
+            return Ok(known);
+        }
         // A request that gives up drops only its handle: the shared proof keeps running.
-        let spawned = tokio::spawn(proof);
-        spawned
+        tokio::spawn(self.proof(model, server_id))
             .await
             .map_err(|_| ProxyError::new(502, "proof_task_failed"))?
+    }
+
+    /// The one running proof for this box, started if none is.
+    fn proof(self: &Arc<Self>, model: &str, server_id: &str) -> ProofFuture {
+        let mut proving = lock(&self.proving);
+        proving
+            .entry(server_id.to_owned())
+            .or_insert_with(|| {
+                let me = Arc::clone(self);
+                let (model, id) = (model.to_owned(), server_id.to_owned());
+                async move {
+                    let result = me.prove(&model, &id).await;
+                    lock(&me.proving).remove(&id);
+                    match &result {
+                        Ok(p) => {
+                            lock(&me.boxes).insert(id, p.clone());
+                        }
+                        Err(e) => {
+                            // A refused proof ends a kept one (fail closed); the network failing
+                            // does not.
+                            if e.code.starts_with("box_proof_refused:") {
+                                lock(&me.boxes).remove(&id);
+                            }
+                            if ruled_out_by_kind(&e.code) {
+                                lock(&me.ruled_out).insert(id, (e.code.clone(), Instant::now()));
+                            }
+                        }
+                    }
+                    result
+                }
+                .boxed()
+                .shared()
+            })
+            .clone()
     }
 
     async fn prove(&self, model: &str, server_id: &str) -> Result<ProvenBox, ProxyError> {
@@ -561,7 +602,9 @@ impl Engine {
             if id != server_id {
                 return Err(refused("operator_card_wrong_box"));
             }
-            let operator_card = self.operator_card(&id).await?;
+            let operator_card = self
+                .public_card("operator-cards", "operator_card", &id)
+                .await?;
             trishool_attest::check_operator_attested(
                 &result,
                 &nonce,
@@ -577,17 +620,41 @@ impl Engine {
             if self.cfg.box_trust == BoxTrust::NonTeeOnly {
                 return Err(refused("non_tee_only"));
             }
-            trishool_attest::check(
-                &result,
-                &nonce,
-                Some(card.as_bytes()),
-                &self.cfg.release,
-                self.cfg.cpu.as_ref(),
-                self.cfg.gpu.as_ref(),
-                now_ms(),
-            )
-            .await
-            .map_err(|r| refused(&r.code))?
+            let check = |box_card: Option<trishool_attest::BoxCard>| {
+                let (result, nonce, card) = (&result, &nonce, card.as_bytes());
+                async move {
+                    trishool_attest::check(
+                        result,
+                        nonce,
+                        Some(card),
+                        &self.cfg.release,
+                        box_card.as_ref(),
+                        self.cfg.cpu.as_ref(),
+                        self.cfg.gpu.as_ref(),
+                        now_ms(),
+                    )
+                    .await
+                }
+            };
+            match check(None).await {
+                // Keys from any other KMS (Phala today, others later): only the platform's card for this box, naming
+                // what was measured, lets it pass. Fetched only then.
+                Err(r) if r.code == "box_card_needed" => {
+                    if id != server_id {
+                        return Err(refused("box_card_wrong_box"));
+                    }
+                    let found = self.public_card("box-cards", "box_card", &id).await?;
+                    let box_card = trishool_attest::check_box_card(
+                        &found,
+                        self.cfg.operator_key.as_deref(),
+                        &id,
+                        now_ms(),
+                    )
+                    .map_err(|r| refused(&r.code))?;
+                    check(Some(box_card)).await.map_err(|r| refused(&r.code))?
+                }
+                other => other.map_err(|r| refused(&r.code))?,
+            }
         };
         let Some(e2e_key) = verdict.e2e_key.clone() else {
             return Err(ProxyError::new(502, "card_has_no_e2e_key"));
@@ -608,37 +675,39 @@ impl Engine {
         })
     }
 
-    /// The platform's signed operator card for an operator-attested box (public; no API key sent).
-    /// The signature is checked by the caller against the pinned key, never trusted here.
-    async fn operator_card(&self, server_id: &str) -> Result<Value, ProxyError> {
-        let refused = |code: &str| ProxyError::new(502, format!("box_proof_refused:{code}"));
+    /// The platform's signed card for a box (`operator-cards` or `box-cards`; public, no API key
+    /// sent). Its signature is checked by the caller against the pinned key, never trusted here.
+    async fn public_card(
+        &self,
+        route: &str,
+        code: &str,
+        server_id: &str,
+    ) -> Result<Value, ProxyError> {
+        let refused = |what: &str| ProxyError::new(502, format!("box_proof_refused:{code}_{what}"));
         if server_id.is_empty()
             || !server_id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(refused("operator_card_wrong_box"));
+            return Err(refused("wrong_box"));
         }
         let answer = self
             .client
             .get(format!(
-                "{}/v1/public/operator-cards/{server_id}",
+                "{}/v1/public/{route}/{server_id}",
                 self.cfg.platform
             ))
             .timeout(OPERATOR_CARD_DEADLINE)
             .send()
             .await
-            .map_err(|_| refused("operator_card_unavailable"))?;
+            .map_err(|_| refused("unavailable"))?;
         match answer.status().as_u16() {
             200 => {}
-            404 => return Err(refused("operator_card_not_found")),
-            _ => return Err(refused("operator_card_unavailable")),
+            404 => return Err(refused("not_found")),
+            _ => return Err(refused("unavailable")),
         }
-        let body = answer
-            .bytes()
-            .await
-            .map_err(|_| refused("operator_card_unavailable"))?;
-        serde_json::from_slice::<Value>(&body).map_err(|_| refused("operator_card_invalid"))
+        let body = answer.bytes().await.map_err(|_| refused("unavailable"))?;
+        serde_json::from_slice::<Value>(&body).map_err(|_| refused("invalid"))
     }
 
     /// Route, prove, seal and send one request, within the 100 s cap and one retry.
@@ -680,8 +749,19 @@ impl Engine {
         // box that still refuses after its new proof is returned as is, never looped), at most
         // BOX_TRIES of them; and one retry round.
         let (mut changed, mut retried, mut fresh) = (Vec::<Option<String>>::new(), false, false);
+        // Boxes that refused with 409 sealed_box_unavailable: the retry round never sends to them
+        // again (G35: a lone box that timed out got a second 20 s wait and a second failure).
+        let mut refused: Vec<String> = vec![];
+        let mut last: Option<ProxyError> = None;
         loop {
-            match self.send_routed(body, hint, fresh, proof).await {
+            match self
+                .send_routed(body, hint, fresh, proof, &mut refused)
+                .await
+            {
+                // The retry round found no box it hadn't already tried: the first answer stands.
+                Err(e) if retried && e.code == NOTHING_NEW => {
+                    return Err(last.take().unwrap_or(e));
+                }
                 Err(e)
                     if BOX_CHANGED.contains(&e.code.as_str())
                         && changed.len() < BOX_TRIES
@@ -699,6 +779,7 @@ impl Engine {
                     if e.code == "no_capacity" {
                         tokio::time::sleep(BACK_OFF).await;
                     }
+                    last = Some(e);
                 }
                 other => return other,
             }
@@ -712,6 +793,7 @@ impl Engine {
         hint: &[(String, String)],
         fresh: bool,
         proof: &Mutex<Option<Result<ProvenBox, ProxyError>>>,
+        refused: &mut Vec<String>,
     ) -> Result<Sent, ProxyError> {
         let model = body
             .get("model")
@@ -720,7 +802,7 @@ impl Engine {
             .to_owned();
         let mut route = self.route(&model, hint, fresh).await?;
         let mut tried: Vec<String> = vec![];
-        let mut seen: Vec<String> = vec![];
+        let mut seen: Vec<String> = refused.clone();
         let mut passed: Option<ProxyError> = None;
         let mut failure = ProxyError::new(503, "no_sealed_box");
         // Only boxes this proxy may use count toward BOX_TRIES (N34): a box its box trust rules
@@ -739,6 +821,9 @@ impl Engine {
                 Err(e) if passed_over(&e.code) => passed = Some(e),
                 Err(e) => {
                     tried.push(id.clone());
+                    if e.code == "sealed_box_unavailable" {
+                        refused.push(id.clone());
+                    }
                     if e.code != "sealed_box_unavailable" {
                         self.forget_route(&model, hint);
                         return Err(e);
@@ -772,6 +857,9 @@ impl Engine {
                 } else {
                     Err(p)
                 }
+            }
+            None if tried.is_empty() && !refused.is_empty() => {
+                Err(ProxyError::new(503, NOTHING_NEW))
             }
             _ => Err(failure),
         }
