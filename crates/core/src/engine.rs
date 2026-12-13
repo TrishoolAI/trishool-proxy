@@ -634,7 +634,7 @@ impl Engine {
                 }
             };
             match check(None).await {
-                // Keys from another KMS (Phala's): only the platform's card for this box, naming
+                // Keys from any other KMS (Phala today, others later): only the platform's card for this box, naming
                 // what was measured, lets it pass. Fetched only then.
                 Err(r) if r.code == "box_card_needed" => {
                     if id != server_id {

@@ -1,6 +1,6 @@
 //! The platform's box card (`trishool.box_card.v1`, shared vector `box_card_v1.json`): what it
 //! admitted for one TEE box, signed by the operator key. A box whose keys come from a KMS other
-//! than ours (Phala's) is trusted only when a valid card names exactly what was measured and the
+//! than ours (any other key provider: Phala today, others later) is trusted only when a valid card names exactly what was measured and the
 //! box's sealing key; the proxy keeps no copy of the platform's release lists.
 //!
 //! | code | when |

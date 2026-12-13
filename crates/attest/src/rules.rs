@@ -178,7 +178,7 @@ pub(crate) fn check_cpu(
     else {
         return Err(refused("wrong_key_provider"));
     };
-    // Our KMS gives keys only to the releases the platform allows. Any other KMS (Phala's)
+    // Our KMS gives keys only to the releases the platform allows. Any other KMS (Phala today, others later)
     // doesn't enforce our list, so the platform's signed card must name what was measured.
     if !same_hex(key_provider.get("id"), &release.key_provider_id) {
         let Some(card) = box_card else {

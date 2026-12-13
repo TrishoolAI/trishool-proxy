@@ -14,7 +14,7 @@ things a customer must do themselves to keep a prompt private, and nothing else.
   - the dstack verifier passes the quote, event log and OS image measurement;
   - the box is TDX;
   - the proof binds the sealing key it encrypts to;
-  - the box's keys come from Trishool's KMS, or from another KMS (such as Phala's) with
+  - the box's keys come from Trishool's KMS, or from any other key provider (Phala today, others later) with
     Trishool's signed box card naming exactly what the box proved;
   - the TCB status is accepted, if a list is set.
 
