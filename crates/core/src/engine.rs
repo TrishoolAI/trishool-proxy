@@ -69,6 +69,9 @@ impl std::fmt::Debug for Route {
     }
 }
 
+/// Internal: a retry round whose boxes had all refused already (never returned to a caller).
+const NOTHING_NEW: &str = "no_untried_box";
+
 /// A failure with the HTTP status and code the Local API returns.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{code} ({status})")]
@@ -746,8 +749,19 @@ impl Engine {
         // box that still refuses after its new proof is returned as is, never looped), at most
         // BOX_TRIES of them; and one retry round.
         let (mut changed, mut retried, mut fresh) = (Vec::<Option<String>>::new(), false, false);
+        // Boxes that refused with 409 sealed_box_unavailable: the retry round never sends to them
+        // again (G35: a lone box that timed out got a second 20 s wait and a second failure).
+        let mut refused: Vec<String> = vec![];
+        let mut last: Option<ProxyError> = None;
         loop {
-            match self.send_routed(body, hint, fresh, proof).await {
+            match self
+                .send_routed(body, hint, fresh, proof, &mut refused)
+                .await
+            {
+                // The retry round found no box it hadn't already tried: the first answer stands.
+                Err(e) if retried && e.code == NOTHING_NEW => {
+                    return Err(last.take().unwrap_or(e));
+                }
                 Err(e)
                     if BOX_CHANGED.contains(&e.code.as_str())
                         && changed.len() < BOX_TRIES
@@ -765,6 +779,7 @@ impl Engine {
                     if e.code == "no_capacity" {
                         tokio::time::sleep(BACK_OFF).await;
                     }
+                    last = Some(e);
                 }
                 other => return other,
             }
@@ -778,6 +793,7 @@ impl Engine {
         hint: &[(String, String)],
         fresh: bool,
         proof: &Mutex<Option<Result<ProvenBox, ProxyError>>>,
+        refused: &mut Vec<String>,
     ) -> Result<Sent, ProxyError> {
         let model = body
             .get("model")
@@ -786,7 +802,7 @@ impl Engine {
             .to_owned();
         let mut route = self.route(&model, hint, fresh).await?;
         let mut tried: Vec<String> = vec![];
-        let mut seen: Vec<String> = vec![];
+        let mut seen: Vec<String> = refused.clone();
         let mut passed: Option<ProxyError> = None;
         let mut failure = ProxyError::new(503, "no_sealed_box");
         // Only boxes this proxy may use count toward BOX_TRIES (N34): a box its box trust rules
@@ -805,6 +821,9 @@ impl Engine {
                 Err(e) if passed_over(&e.code) => passed = Some(e),
                 Err(e) => {
                     tried.push(id.clone());
+                    if e.code == "sealed_box_unavailable" {
+                        refused.push(id.clone());
+                    }
                     if e.code != "sealed_box_unavailable" {
                         self.forget_route(&model, hint);
                         return Err(e);
@@ -838,6 +857,9 @@ impl Engine {
                 } else {
                     Err(p)
                 }
+            }
+            None if tried.is_empty() && !refused.is_empty() => {
+                Err(ProxyError::new(503, NOTHING_NEW))
             }
             _ => Err(failure),
         }

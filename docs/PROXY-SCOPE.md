@@ -40,7 +40,9 @@ things a customer must do themselves to keep a prompt private, and nothing else.
   An optional advanced pin exists, off by default.
 - **Have a retry policy of its own.** Beyond the one re-prove and resend above, it does only
   what the gateway's answer asks: one fresh route when the gateway answers busy or unavailable
-  (409/502/503/504), and the next box on the gateway's own list (at most 3).
+  (409/502/503/504), and the next box on the gateway's own list (at most 3). A box that
+  answered 409 is never sent the same request again: when the fresh route offers no other box,
+  the 409 is the answer.
 - **Rate-limit.** The gateway does that.
 - **Do TLS.** It listens on loopback, plain HTTP. It embeds no certificates and makes no
   self-signed ones. The connection to the gateway uses the gateway's normal HTTPS.

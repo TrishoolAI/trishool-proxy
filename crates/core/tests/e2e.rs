@@ -57,6 +57,8 @@ struct Gw {
     /// Boxes whose proof shows the wrong software.
     bad: Mutex<HashSet<String>>,
     refuse_token_once: AtomicBool,
+    /// A 409 names no other box (the gateway's box_gone / first_token_timeout answer).
+    empty_409_route: AtomicBool,
     attest_delay: Mutex<Duration>,
     issued: Mutex<Vec<String>>,
     /// (box, token) for each send.
@@ -262,6 +264,7 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
         let others: Vec<String> = lock(&gw.offer)
             .iter()
             .filter(|b| !lock(&gw.full).contains(*b))
+            .filter(|_| !gw.empty_409_route.load(Ordering::SeqCst))
             .cloned()
             .collect();
         let mut r = gw_error(409, "sealed_box_unavailable");
@@ -2204,6 +2207,19 @@ fn offer_only(gw: &Gw, id: &str) {
     *lock(&gw.offer) = vec![id.into()];
 }
 
+fn offer_also(gw: &Gw, kind: Kind, id: &str) {
+    match kind {
+        Kind::GpuTee => {}
+        Kind::CpuTee => {
+            lock(&gw.phala_cpu_boxes).insert(id.into());
+        }
+        Kind::Operator => {
+            lock(&gw.operator_boxes).insert(id.into());
+        }
+    }
+    lock(&gw.offer).push(id.into());
+}
+
 fn proofs(gw: &Gw) -> usize {
     gw.attests.load(Ordering::SeqCst)
 }
@@ -2388,5 +2404,49 @@ async fn sim_the_cached_path_adds_microseconds() {
         eprintln!("cached proof lookup, {kind:?}: {each:?} per request");
         assert!(each < Duration::from_micros(200), "{kind:?} {each:?}");
         assert_eq!(proofs(&gw), 1);
+    }
+}
+
+#[tokio::test]
+async fn sim_a_lone_box_that_refuses_is_sent_to_once_not_again_in_a_retry_round() {
+    // G35 (13 Dec, dev H100): the only box timed out and the gateway answered 409 with no other
+    // box; the retry round sent the same request to it again, a second 20 s wait and a second
+    // failure counted against the box.
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+        assert_eq!(p.chat(false).await.status(), 200, "{kind:?}");
+        lock(&gw.sends).clear();
+        lock(&gw.full).insert("box-1".into());
+
+        let r = p.chat(false).await;
+
+        assert_eq!(r.status(), 409, "{kind:?}");
+        assert_eq!(
+            served_boxes(&gw),
+            vec!["box-1".to_string()],
+            "{kind:?}: one send"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sim_a_retry_round_still_reaches_a_box_the_first_round_did_not_try() {
+    // Kept: the cached list named one box, the gateway's fresh list has another.
+    for kind in KINDS {
+        let (gw, p) = kind_proxy(kind, &["box-1"]).await;
+        assert_eq!(p.chat(false).await.status(), 200, "{kind:?}");
+        lock(&gw.sends).clear();
+        gw.empty_409_route.store(true, Ordering::SeqCst);
+        lock(&gw.full).insert("box-1".into());
+        offer_also(&gw, kind, "box-2");
+
+        let r = p.chat(false).await;
+
+        assert_eq!(r.status(), 200, "{kind:?}");
+        assert_eq!(
+            served_boxes(&gw),
+            vec!["box-1".to_string(), "box-2".to_string()],
+            "{kind:?}"
+        );
     }
 }
