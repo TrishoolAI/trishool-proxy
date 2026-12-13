@@ -106,8 +106,8 @@ fn is_true(value: Option<&Value>) -> bool {
     matches!(value, Some(Value::Bool(true)))
 }
 
-/// The CPU rules: dstack-verifier proved the quote, event log and OS image; on a platform we
-/// admit; for this binding; our OS image, compose, app id and dstack-kms; a TCB we accept.
+/// The CPU rules: dstack-verifier proved the quote, event log and OS image; a TDX host; for this
+/// binding; keys from our KMS; a TCB we accept if a list is set; any optional pins.
 pub(crate) fn check_cpu(
     answer: &Value,
     report: &[u8; 32],
@@ -141,21 +141,31 @@ pub(crate) fn check_cpu(
     if !same_hex(details.get("report_data"), &hex::encode(expected_report)) {
         return Err(refused("report_data_mismatch"));
     }
+    // Optional pins for a customer who wants them (empty = not checked). By default the box is
+    // trusted through its key provider: our KMS gives keys only to the OS images and composes the
+    // platform allows, so the proxy keeps no copy of that list.
     let app_info = object(details.get("app_info"))?;
-    if !one_of(app_info.get("os_image_hash"), &release.os_image_hash) {
+    if !release.os_image_hash.trim().is_empty()
+        && !one_of(app_info.get("os_image_hash"), &release.os_image_hash)
+    {
         return Err(refused("wrong_os_image"));
     }
     let compose = plain_hex(app_info.get("compose_hash"));
-    let allowed = !compose.is_empty()
-        && release
-            .compose_hashes
-            .iter()
-            .any(|h| same_bytes(strip_0x(&h.to_lowercase()).as_bytes(), compose.as_bytes()));
-    if !allowed {
+    let pinned: Vec<&String> = release
+        .compose_hashes
+        .iter()
+        .filter(|h| !h.trim().is_empty())
+        .collect();
+    if !pinned.is_empty()
+        && !pinned.iter().any(|h| {
+            same_bytes(
+                strip_0x(&h.trim().to_lowercase()).as_bytes(),
+                compose.as_bytes(),
+            )
+        })
+    {
         return Err(refused("wrong_compose"));
     }
-    // No app id pinned means any app: the box is trusted by its measured compose and OS image and
-    // its KMS key provider, as the platform and our KMS do (each new box gets its own app id).
     if !release.app_id.trim().is_empty() && !one_of(app_info.get("app_id"), &release.app_id) {
         return Err(refused("wrong_app_id"));
     }
@@ -644,6 +654,17 @@ mod tests {
     }
 
     #[test]
+    fn the_real_phala_box_passes_with_no_pins_only_its_key_provider() {
+        let mut release = phala_release();
+        release.os_image_hash = String::new();
+        release.compose_hashes = Vec::new();
+        release.app_id = String::new();
+        release.tcb_statuses = Vec::new();
+
+        check_cpu(&phala_answer(), &phala_report(), &release).expect("cpu rules");
+    }
+
+    #[test]
     fn the_real_phala_box_passes_when_its_os_image_is_one_of_several_approved() {
         let mut release = phala_release();
         release.os_image_hash = format!("{}, 0x{}", "00".repeat(32), release.os_image_hash);
@@ -670,13 +691,12 @@ mod tests {
     #[test]
     fn the_real_phala_box_on_a_release_not_allowed_is_refused() {
         type Change = fn(&mut ApprovedRelease);
-        let cases: [(Change, &str); 7] = [
+        let cases: [(Change, &str); 6] = [
             (
                 |r| r.compose_hashes = vec!["c0".repeat(32)],
                 "wrong_compose",
             ),
             (|r| r.os_image_hash = "00".repeat(32), "wrong_os_image"),
-            (|r| r.os_image_hash = " , ".into(), "wrong_os_image"),
             (|r| r.app_id = "a1".repeat(20), "wrong_app_id"),
             (
                 |r| r.app_id = format!("{},{}", "a1".repeat(20), "b2".repeat(20)),

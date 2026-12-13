@@ -248,10 +248,10 @@ pub fn apply_env(s: &mut Settings) {
     }
 }
 
-/// The approved release has every field a box proof needs.
+/// A box proof needs only our KMS id, which has a built-in default.
 pub fn release_configured(s: &Settings) -> bool {
     let r = &s.release;
-    !r.os_image_hash.is_empty() && !r.compose_hashes.is_empty() && !r.key_provider_id.is_empty()
+    !r.key_provider_id.is_empty()
 }
 
 #[cfg(test)]
@@ -274,13 +274,13 @@ mod tests {
     }
 
     #[test]
-    fn a_release_needs_no_app_id_to_be_configured() {
-        let mut s = Settings::default();
-        s.release.os_image_hash = "ab,cd".into();
-        s.release.compose_hashes = vec!["ef".into()];
-        s.release.key_provider_id = "01".into();
+    fn default_settings_are_ready_with_no_release_config() {
+        let s = Settings::default();
 
         assert!(release_configured(&s));
+        assert_eq!(s.release.key_provider_id, crate::types::TRISHOOL_KMS_ID);
+        assert!(s.release.os_image_hash.is_empty() && s.release.compose_hashes.is_empty());
+        assert!(s.release.app_id.is_empty() && s.release.tcb_statuses.is_empty());
     }
 
     #[test]

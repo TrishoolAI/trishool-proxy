@@ -731,8 +731,8 @@ impl Service {
         if !config::release_configured(&settings) {
             let p = problem(
                 "release_not_configured",
-                "No approved Trishool release is set, so the gateway's software can't be checked. Nothing is sent.",
-                "Set the approved release (TRISHOOL_ADMISSION_* or settings) and try again.",
+                "No Trishool KMS id is set, so a box's keys can't be checked. Nothing is sent.",
+                "Reset settings, or set TRISHOOL_ADMISSION_KEY_PROVIDER_ID, and try again.",
             );
             return Err((p, Some(failed_verification("release_not_configured"))));
         }

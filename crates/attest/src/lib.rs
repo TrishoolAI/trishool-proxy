@@ -46,20 +46,22 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const GPU_FORMAT: &str = "nvidia-nvattest-collect-evidence-json-v1";
 const RESULT_FIELDS: [&str; 4] = ["attestation", "info", "gpu", "keyset_digest"];
 
-/// The box release we admit. Hex compared without case or `0x`.
+/// What a box must prove. Only `key_provider_id` (our KMS) is needed: the KMS gives keys only to
+/// the releases the platform allows. The OS image, compose and app id pins are optional extras for
+/// a customer who wants them (empty = not checked; each one or more, comma-separated).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApprovedRelease {
-    /// One or more OS image hashes, comma-separated (the platform's `TRISHOOL_ADMISSION_OS_IMAGE_HASH`).
+    #[serde(default)]
     pub os_image_hash: String,
+    #[serde(default)]
     pub compose_hashes: Vec<String>,
-    /// Empty = any app id. Otherwise one or more, comma-separated.
+    #[serde(default)]
     pub app_id: String,
     pub key_provider_id: String,
     /// dstack-verifier `tee_variant`s accepted. Empty = any TDX host (`dstack-…tdx`).
     #[serde(default)]
     pub tee_variants: Vec<String>,
-    /// TCB statuses accepted. Empty = any (still shown). The platform's default is
-    /// `["UpToDate"]`: pass that unless the customer chose otherwise.
+    /// TCB statuses accepted. Empty = any (still shown).
     #[serde(default)]
     pub tcb_statuses: Vec<String>,
 }

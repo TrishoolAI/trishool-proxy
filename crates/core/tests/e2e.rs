@@ -1134,9 +1134,9 @@ async fn an_unreachable_gateway_is_offline_and_nothing_is_sent() {
 }
 
 #[tokio::test]
-async fn without_an_approved_release_protection_does_not_start() {
+async fn without_a_kms_id_protection_does_not_start() {
     let (gw, url) = gateway().await;
-    let p = proxy(&url, |s| s.release.os_image_hash.clear()).await;
+    let p = proxy(&url, |s| s.release.key_provider_id.clear()).await;
     let snap = p.svc.start().await;
     assert_eq!(snap.protection, Protection::Failed);
     assert_eq!(snap.problem.unwrap().code, "release_not_configured");
@@ -2004,14 +2004,14 @@ async fn after_stop_a_request_is_refused_and_nothing_is_sent() {
 }
 
 // A restart that fails leaves the last proven engine in memory: the state alone must stop it
-// being used. Failed (no approved release) and Offline (gateway unreachable) both refuse, and the
+// being used. Failed (no KMS id) and Offline (gateway unreachable) both refuse, and the
 // gateway the old engine knows sees nothing more.
 #[tokio::test]
 async fn a_failed_or_offline_restart_never_uses_the_last_proven_box() {
     let dead = format!("http://127.0.0.1:{}", free_port());
     type Change = Box<dyn Fn(&mut Settings)>;
     let changes: [(&str, Change); 2] = [
-        ("failed", Box::new(|s| s.release.os_image_hash.clear())),
+        ("failed", Box::new(|s| s.release.key_provider_id.clear())),
         ("offline", Box::new(move |s| s.gateway_url = dead.clone())),
     ];
     for (name, change) in changes {
