@@ -78,6 +78,9 @@ struct Gw {
     reroute_on_open_failed: AtomicBool,
     /// Operator-attested (non-TEE) boxes: they answer with the box key's signature, not a quote.
     operator_boxes: Mutex<HashSet<String>>,
+    /// Boxes the platform has a box card for (another KMS), and how many card fetches.
+    carded_boxes: Mutex<HashSet<String>>,
+    box_cards: AtomicUsize,
     /// Phala CPU-only boxes (dstack-tdx, no GPU): no GPU evidence, the CPU check names dstack-tdx.
     phala_cpu_boxes: Mutex<HashSet<String>>,
     /// A Phala CPU box leaves out dstack's runtime event log.
@@ -448,6 +451,29 @@ async fn gw_operator_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> 
     axum::Json(Value::Object(card)).into_response()
 }
 
+/// `GET /v1/public/box-cards/{id}`: what the platform admitted for a TEE box (the fake verifier's
+/// measurements and the box's own sealing key), signed by the operator key, valid 1 h.
+async fn gw_box_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> Response {
+    gw.box_cards.fetch_add(1, Ordering::SeqCst);
+    if !lock(&gw.carded_boxes).contains(&id) {
+        return gw_error(404, "card_not_found");
+    }
+    let now = trishool_proxy_core::usage::now_ms();
+    let e2e_raw = URL_SAFE_NO_PAD.decode(gw.test_box(&id).e2e_key()).unwrap();
+    let card = json!({
+        "purpose": "trishool.box_card.v1", "server_id": id, "tee": "tdx", "trust": "tee",
+        "profile": "phala", "compose_hash": "c0".repeat(32), "os_image_hash": OS_IMAGE,
+        "key_provider_id": release().key_provider_id,
+        "e2e_key_sha256": hex::encode(sha2::Sha256::digest(e2e_raw)),
+        "checked_at_ms": now, "issued_at_ms": now, "not_after_ms": now + 3_600_000,
+    });
+    let sig =
+        vector_seed("operator_private_seed_hex").sign(&trishool_attest::canonical(&card).unwrap());
+    let mut card = card;
+    card["sig"] = json!(URL_SAFE_NO_PAD.encode(sig.to_bytes()));
+    axum::Json(card).into_response()
+}
+
 async fn gateway() -> (Arc<Gw>, String) {
     let gw = Arc::new(Gw::default());
     *lock(&gw.offer) = vec!["box-a1".into(), "box-b2".into()];
@@ -457,6 +483,7 @@ async fn gateway() -> (Arc<Gw>, String) {
         .route("/v1/e2e/attest", post(gw_attest))
         .route("/v1/e2e/chat/completions", post(gw_chat))
         .route("/v1/public/operator-cards/{id}", get(gw_operator_card))
+        .route("/v1/public/box-cards/{id}", get(gw_box_card))
         .route("/v1/attestations/{id}", get(gw_attestation))
         .with_state(gw.clone());
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1386,7 +1413,7 @@ async fn tee_only_still_accepts_a_tee_box() {
 async fn without_a_pinned_operator_key_a_operator_attested_box_is_refused() {
     let (gw, url) = gateway().await;
     operator_box(&gw);
-    let p = protected(&url, |_| {}).await;
+    let p = protected(&url, |s| s.operator_key.clear()).await;
     refused_with(
         p.chat(false).await,
         502,
@@ -1898,7 +1925,7 @@ async fn the_panel_shows_each_requests_own_proof_not_a_passed_over_boxs_refusal(
     let (gw, url) = gateway().await;
     lock(&gw.operator_boxes).insert("opr-c3".into());
     *lock(&gw.offer) = vec!["opr-c3".into(), "box-a1".into()];
-    let p = protected(&url, |_| {}).await;
+    let p = protected(&url, |s| s.operator_key.clear()).await;
     for _ in 0..3 {
         assert_eq!(p.chat(false).await.status(), 200);
         let v = p.svc.verification().unwrap();
@@ -2076,4 +2103,52 @@ async fn an_answer_without_a_receipt_id_leaves_it_empty() {
             "stream={stream}"
         );
     }
+}
+
+// ---------------------------------------------------------------- boxes on another KMS (box cards)
+
+/// Our KMS id differs from the box's: the box's keys come from another KMS (as with Phala's).
+fn another_kms(s: &mut Settings) {
+    pinned(s);
+    s.release.key_provider_id = "ff".repeat(33);
+}
+
+#[tokio::test]
+async fn a_box_on_another_kms_is_served_with_the_platforms_card_for_it() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    lock(&gw.carded_boxes).insert("box-a1".into());
+    let p = protected(&url, another_kms).await;
+
+    let answer = p.chat(false).await;
+
+    assert_eq!(answer.status(), 200);
+    assert_eq!(gw.box_cards.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_box_on_another_kms_without_a_card_is_refused_and_nothing_is_sent() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    let p = protected(&url, another_kms).await;
+
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:box_card_not_found",
+    )
+    .await;
+
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn a_box_on_our_kms_never_fetches_a_card() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    let p = protected(&url, pinned).await;
+
+    assert_eq!(p.chat(false).await.status(), 200);
+
+    assert_eq!(gw.box_cards.load(Ordering::SeqCst), 0);
 }

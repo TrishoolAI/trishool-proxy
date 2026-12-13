@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use trishool_attest::{
-    ApprovedRelease, BoxFut, CpuVerifier, GpuVerifier, Refused, Verdict, binding, check,
-    not_after_ms, statement,
+    ApprovedRelease, BoxCard, BoxFut, CpuVerifier, GpuVerifier, Refused, Trust, Verdict, binding,
+    check, not_after_ms, statement,
 };
 
 fn aci() -> Value {
@@ -162,6 +162,7 @@ struct Case {
     gpu: FakeGpu,
     nonce: String,
     release: ApprovedRelease,
+    box_card: Option<BoxCard>,
     now_ms: u64,
 }
 
@@ -174,6 +175,7 @@ impl Case {
             gpu: FakeGpu::new(true),
             nonce: s(&aci(), "nonce"),
             release: release(),
+            box_card: None,
             now_ms: now_ms(),
         }
     }
@@ -183,6 +185,7 @@ impl Case {
             &self.nonce,
             self.card.as_deref(),
             &self.release,
+            self.box_card.as_ref(),
             &self.cpu,
             &self.gpu,
             self.now_ms,
@@ -381,7 +384,7 @@ async fn every_refusal() {
                     json!({"name": "kms", "id": "ff".repeat(33)}),
                 )])
             }),
-            "wrong_key_provider",
+            "box_card_needed",
         ),
         (
             Box::new(|c| c.cpu = FakeCpu::with(&[("key_provider", json!(null))])),
@@ -512,6 +515,7 @@ async fn an_unavailable_checker_is_a_refusal_with_its_code() {
         &case.nonce,
         case.card.as_deref(),
         &case.release,
+        None,
         &DownCpu,
         &case.gpu,
         case.now_ms,
@@ -964,6 +968,7 @@ async fn nras_evidence_that_gives_no_claims_is_refused() {
         &case.nonce,
         case.card.as_deref(),
         &case.release,
+        None,
         &case.cpu,
         &NoClaims,
         case.now_ms,
@@ -1063,5 +1068,55 @@ async fn a_quote_that_is_missing_short_not_tdx_or_unknown_is_refused() {
             "quote_not_attested",
             "{quote}"
         );
+    }
+}
+
+/// A box on another KMS (Phala's): what the platform's card for it says, matching the case.
+fn phala_box(card_changes: impl FnOnce(&mut BoxCard)) -> Case {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let phala_kms = "ab".repeat(33);
+    let e2e_raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(s(&aci(), "e2e_key"))
+        .expect("e2e key");
+    let mut card = BoxCard {
+        server_id: "srv".into(),
+        profile: "phala".into(),
+        compose_hash: "c0".repeat(32),
+        os_image_hash: OS_IMAGE.into(),
+        key_provider_id: phala_kms.clone(),
+        e2e_key_sha256: hex::encode(sha2::Sha256::digest(e2e_raw)),
+        not_after_ms: now_ms() + 60_000,
+    };
+    card_changes(&mut card);
+    let mut case = Case::new();
+    case.cpu = FakeCpu::with(&[("key_provider", json!({"name": "kms", "id": phala_kms}))]);
+    case.box_card = Some(card);
+    case
+}
+
+#[tokio::test]
+async fn a_box_on_another_kms_passes_with_the_platforms_card_for_what_was_measured() {
+    let case = phala_box(|_| {});
+
+    let verdict = case.run().await.expect("passes");
+
+    assert_eq!(verdict.trust, Trust::Tee);
+}
+
+#[tokio::test]
+async fn a_box_on_another_kms_is_refused_when_its_card_names_anything_else() {
+    let cases: [fn(&mut BoxCard); 4] = [
+        |c| c.compose_hash = "c1".repeat(32),
+        |c| c.os_image_hash = "00".repeat(32),
+        |c| c.key_provider_id = "ee".repeat(33),
+        |c| c.e2e_key_sha256 = "5e".repeat(32),
+    ];
+    for (n, change) in cases.into_iter().enumerate() {
+        let case = phala_box(change);
+
+        let refused = case.run().await.expect_err("refused");
+
+        assert_eq!(refused.code, "box_card_mismatch", "case {n}");
     }
 }

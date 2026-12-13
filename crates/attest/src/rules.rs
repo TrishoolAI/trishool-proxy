@@ -4,6 +4,7 @@
 //! GPUs with dstack's boot record, whose SHA-256 must be the RTMR3 `gpu-attestation` event in
 //! the attestation dstack-verifier just verified. Every refusal code matches the Python.
 
+use crate::box_card::{BoxCard, card_matches_measured};
 use base64::Engine;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -107,11 +108,13 @@ fn is_true(value: Option<&Value>) -> bool {
 }
 
 /// The CPU rules: dstack-verifier proved the quote, event log and OS image; a TDX host; for this
-/// binding; keys from our KMS; a TCB we accept if a list is set; any optional pins.
+/// binding; keys from our KMS, or another KMS with the platform's card for exactly what was
+/// measured; a TCB we accept if a list is set; any optional pins.
 pub(crate) fn check_cpu(
     answer: &Value,
     report: &[u8; 32],
     release: &ApprovedRelease,
+    box_card: Option<&BoxCard>,
 ) -> Result<(), Refused> {
     let details = object(answer.get("details"))?;
     let proven = is_true(answer.get("is_valid"))
@@ -175,8 +178,15 @@ pub(crate) fn check_cpu(
     else {
         return Err(refused("wrong_key_provider"));
     };
+    // Our KMS gives keys only to the releases the platform allows. Any other KMS (Phala's)
+    // doesn't enforce our list, so the platform's signed card must name what was measured.
     if !same_hex(key_provider.get("id"), &release.key_provider_id) {
-        return Err(refused("wrong_key_provider"));
+        let Some(card) = box_card else {
+            return Err(refused("box_card_needed"));
+        };
+        if !card_matches_measured(card, app_info, key_provider.get("id")) {
+            return Err(refused("box_card_mismatch"));
+        }
     }
     if !release.tcb_statuses.is_empty() {
         let status = details.get("tcb_status").and_then(Value::as_str);
@@ -620,7 +630,7 @@ mod tests {
 
     #[test]
     fn the_real_phala_cpu_box_passes_as_tdx_with_no_gpus() {
-        check_cpu(&phala_answer(), &phala_report(), &phala_release()).expect("cpu rules");
+        check_cpu(&phala_answer(), &phala_report(), &phala_release(), None).expect("cpu rules");
         check_quote(PHALA_ATTESTATION.trim(), &phala_report()).expect("quote");
         assert!(!gpus_measured(PHALA_ATTESTATION.trim()).expect("event log"));
     }
@@ -636,7 +646,7 @@ mod tests {
             "report_data_mismatch"
         );
         assert_eq!(
-            check_cpu(&phala_answer(), &other, &phala_release())
+            check_cpu(&phala_answer(), &other, &phala_release(), None)
                 .unwrap_err()
                 .code,
             "report_data_mismatch"
@@ -661,7 +671,7 @@ mod tests {
         release.app_id = String::new();
         release.tcb_statuses = Vec::new();
 
-        check_cpu(&phala_answer(), &phala_report(), &release).expect("cpu rules");
+        check_cpu(&phala_answer(), &phala_report(), &release, None).expect("cpu rules");
     }
 
     #[test]
@@ -669,7 +679,7 @@ mod tests {
         let mut release = phala_release();
         release.os_image_hash = format!("{}, 0x{}", "00".repeat(32), release.os_image_hash);
 
-        check_cpu(&phala_answer(), &phala_report(), &release).expect("cpu rules");
+        check_cpu(&phala_answer(), &phala_report(), &release, None).expect("cpu rules");
     }
 
     #[test]
@@ -677,7 +687,7 @@ mod tests {
         let mut release = phala_release();
         release.app_id = String::new();
 
-        check_cpu(&phala_answer(), &phala_report(), &release).expect("cpu rules");
+        check_cpu(&phala_answer(), &phala_report(), &release, None).expect("cpu rules");
     }
 
     #[test]
@@ -685,7 +695,7 @@ mod tests {
         let mut release = phala_release();
         release.app_id = format!("{},{}", "a1".repeat(20), release.app_id);
 
-        check_cpu(&phala_answer(), &phala_report(), &release).expect("cpu rules");
+        check_cpu(&phala_answer(), &phala_report(), &release, None).expect("cpu rules");
     }
 
     #[test]
@@ -702,10 +712,7 @@ mod tests {
                 |r| r.app_id = format!("{},{}", "a1".repeat(20), "b2".repeat(20)),
                 "wrong_app_id",
             ),
-            (
-                |r| r.key_provider_id = "ee".repeat(33),
-                "wrong_key_provider",
-            ),
+            (|r| r.key_provider_id = "ee".repeat(33), "box_card_needed"),
             (
                 |r| r.tee_variants = vec!["dstack-gcp-tdx".into()],
                 "wrong_tee",
@@ -715,7 +722,7 @@ mod tests {
             let mut release = phala_release();
             change(&mut release);
 
-            let refused = check_cpu(&phala_answer(), &phala_report(), &release).unwrap_err();
+            let refused = check_cpu(&phala_answer(), &phala_report(), &release, None).unwrap_err();
 
             assert_eq!(refused.code, code);
         }

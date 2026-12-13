@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 mod binding;
+mod box_card;
 mod dstack;
 mod nras;
 mod operator_attested;
@@ -27,6 +28,7 @@ mod retry;
 mod rules;
 
 pub use binding::{PURPOSE, SECONDS_BELOW, binding, not_after_ms, statement};
+pub use box_card::{BOX_CARD_PURPOSE, BoxCard, check_box_card};
 pub use dstack::{DSTACK_VERIFIER_DEADLINE, DstackVerifierHttp};
 pub use nras::{
     Clock, NRAS_ATTEST_DEADLINE, NRAS_ATTEST_URL, NRAS_KEYS_DEADLINE,
@@ -141,11 +143,13 @@ pub trait GpuVerifier: Send + Sync {
 
 /// Checks a box's `attest_result` for the customer's own `nonce` (64 lowercase hex, not all
 /// zeros). With `card` (the card's exact bytes) its keys come back in the verdict.
+#[allow(clippy::too_many_arguments)] // one call site; each argument is a distinct input of the check
 pub async fn check(
     answer: &Value,
     nonce: &str,
     card: Option<&[u8]>,
     release: &ApprovedRelease,
+    box_card: Option<&BoxCard>,
     cpu: &dyn CpuVerifier,
     gpu: &dyn GpuVerifier,
     now_ms: u64,
@@ -189,7 +193,7 @@ pub async fn check(
     };
 
     let cpu_answer = cpu.verify(&attestation_hex).await?;
-    check_cpu(&cpu_answer, &report, release)?;
+    check_cpu(&cpu_answer, &report, release, box_card)?;
     check_quote(&attestation_hex, &report)?;
     let boot_record = attest_body.get("boottime_gpu_evidence").filter(|sent| {
         !matches!(sent, Value::Null) && sent.as_array().is_none_or(|l| !l.is_empty())
@@ -240,9 +244,16 @@ pub async fn check(
         proof,
         parsed_card.is_some(),
     );
+    let e2e_key = card_text("e2e_key");
+    if let Some(box_card) = box_card {
+        // The platform's card names the sealing key it admitted: the box must be sealing to it.
+        if !e2e_key_is(e2e_key.as_deref(), &box_card.e2e_key_sha256) {
+            return Err(refused("box_card_mismatch"));
+        }
+    }
     tracing::info!(gpus = claims.len(), proof, "attest.passed");
     Ok(Verdict {
-        e2e_key: card_text("e2e_key"),
+        e2e_key,
         receipt_key: card_text("receipt_key"),
         subject,
         gpu_count: claims.len(),
@@ -251,6 +262,23 @@ pub async fn check(
         facts,
         trust: Trust::Tee,
     })
+}
+
+/// SHA-256 of the key's raw bytes (base64url text) is `expected_sha256` (hex).
+fn e2e_key_is(key: Option<&str>, expected_sha256: &str) -> bool {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let Some(raw) = key.and_then(|k| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(k)
+            .ok()
+    }) else {
+        return false;
+    };
+    same_bytes(
+        hex::encode(sha2::Sha256::digest(raw)).as_bytes(),
+        expected_sha256.as_bytes(),
+    )
 }
 
 /// 64 lowercase hex, not all zeros.

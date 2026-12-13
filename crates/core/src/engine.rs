@@ -561,7 +561,9 @@ impl Engine {
             if id != server_id {
                 return Err(refused("operator_card_wrong_box"));
             }
-            let operator_card = self.operator_card(&id).await?;
+            let operator_card = self
+                .public_card("operator-cards", "operator_card", &id)
+                .await?;
             trishool_attest::check_operator_attested(
                 &result,
                 &nonce,
@@ -577,17 +579,41 @@ impl Engine {
             if self.cfg.box_trust == BoxTrust::NonTeeOnly {
                 return Err(refused("non_tee_only"));
             }
-            trishool_attest::check(
-                &result,
-                &nonce,
-                Some(card.as_bytes()),
-                &self.cfg.release,
-                self.cfg.cpu.as_ref(),
-                self.cfg.gpu.as_ref(),
-                now_ms(),
-            )
-            .await
-            .map_err(|r| refused(&r.code))?
+            let check = |box_card: Option<trishool_attest::BoxCard>| {
+                let (result, nonce, card) = (&result, &nonce, card.as_bytes());
+                async move {
+                    trishool_attest::check(
+                        result,
+                        nonce,
+                        Some(card),
+                        &self.cfg.release,
+                        box_card.as_ref(),
+                        self.cfg.cpu.as_ref(),
+                        self.cfg.gpu.as_ref(),
+                        now_ms(),
+                    )
+                    .await
+                }
+            };
+            match check(None).await {
+                // Keys from another KMS (Phala's): only the platform's card for this box, naming
+                // what was measured, lets it pass. Fetched only then.
+                Err(r) if r.code == "box_card_needed" => {
+                    if id != server_id {
+                        return Err(refused("box_card_wrong_box"));
+                    }
+                    let found = self.public_card("box-cards", "box_card", &id).await?;
+                    let box_card = trishool_attest::check_box_card(
+                        &found,
+                        self.cfg.operator_key.as_deref(),
+                        &id,
+                        now_ms(),
+                    )
+                    .map_err(|r| refused(&r.code))?;
+                    check(Some(box_card)).await.map_err(|r| refused(&r.code))?
+                }
+                other => other.map_err(|r| refused(&r.code))?,
+            }
         };
         let Some(e2e_key) = verdict.e2e_key.clone() else {
             return Err(ProxyError::new(502, "card_has_no_e2e_key"));
@@ -608,37 +634,39 @@ impl Engine {
         })
     }
 
-    /// The platform's signed operator card for an operator-attested box (public; no API key sent).
-    /// The signature is checked by the caller against the pinned key, never trusted here.
-    async fn operator_card(&self, server_id: &str) -> Result<Value, ProxyError> {
-        let refused = |code: &str| ProxyError::new(502, format!("box_proof_refused:{code}"));
+    /// The platform's signed card for a box (`operator-cards` or `box-cards`; public, no API key
+    /// sent). Its signature is checked by the caller against the pinned key, never trusted here.
+    async fn public_card(
+        &self,
+        route: &str,
+        code: &str,
+        server_id: &str,
+    ) -> Result<Value, ProxyError> {
+        let refused = |what: &str| ProxyError::new(502, format!("box_proof_refused:{code}_{what}"));
         if server_id.is_empty()
             || !server_id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
-            return Err(refused("operator_card_wrong_box"));
+            return Err(refused("wrong_box"));
         }
         let answer = self
             .client
             .get(format!(
-                "{}/v1/public/operator-cards/{server_id}",
+                "{}/v1/public/{route}/{server_id}",
                 self.cfg.platform
             ))
             .timeout(OPERATOR_CARD_DEADLINE)
             .send()
             .await
-            .map_err(|_| refused("operator_card_unavailable"))?;
+            .map_err(|_| refused("unavailable"))?;
         match answer.status().as_u16() {
             200 => {}
-            404 => return Err(refused("operator_card_not_found")),
-            _ => return Err(refused("operator_card_unavailable")),
+            404 => return Err(refused("not_found")),
+            _ => return Err(refused("unavailable")),
         }
-        let body = answer
-            .bytes()
-            .await
-            .map_err(|_| refused("operator_card_unavailable"))?;
-        serde_json::from_slice::<Value>(&body).map_err(|_| refused("operator_card_invalid"))
+        let body = answer.bytes().await.map_err(|_| refused("unavailable"))?;
+        serde_json::from_slice::<Value>(&body).map_err(|_| refused("invalid"))
     }
 
     /// Route, prove, seal and send one request, within the 100 s cap and one retry.

@@ -1,0 +1,20 @@
+{
+  "about": "Box card v1 (trishool.box_card.v1): the platform's signed card for an admitted TEE box. Signed by the operator key over canonical JSON (sorted keys, no spaces) without sig. Test key only: Ed25519 seed bytes 0..31. Same file in trishool-platform shared/vectors/ and trishool-proxy vectors/.",
+  "card": {
+    "checked_at_ms": 1797130000000,
+    "compose_hash": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+    "e2e_key_sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+    "issued_at_ms": 1797130060000,
+    "key_provider_id": "ababababababababababababababababababababababababababababababababab",
+    "not_after_ms": 1797133660000,
+    "os_image_hash": "e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6e6",
+    "profile": "phala",
+    "purpose": "trishool.box_card.v1",
+    "server_id": "01a26d15-8e66-7a2f-9768-63da25dbf53c",
+    "sig": "pLSuPGIUIC-pPiikGktBpYWlF3ZnCnY4MFlOlcWTlAiLiTtOL67eaSe19BkzzrauJu91VFme94QE8b9cNMBLDg",
+    "tee": "tdx",
+    "trust": "tee"
+  },
+  "now_ms": 1797131000000,
+  "operator_public_key": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+}
