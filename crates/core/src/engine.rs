@@ -28,6 +28,12 @@ use crate::types::{BoxProof, BoxTrust};
 use crate::usage::now_ms;
 
 pub const CARD_MARGIN_MS: u64 = 60_000;
+/// A kept proof this close to its end is proved again in the background while requests keep
+/// using it, so no request waits on a proof at expiry.
+pub const REFRESH_AHEAD_MS: u64 = 300_000;
+/// How long a box ruled out by its kind is skipped before it is proved again (a fixed box
+/// comes back by itself).
+pub const RULED_OUT_FOR: Duration = Duration::from_secs(600);
 /// How long the operator card fetch may take.
 pub const OPERATOR_CARD_DEADLINE: Duration = Duration::from_secs(15);
 pub const BOX_TRIES: usize = 3;
@@ -229,10 +235,11 @@ pub struct Engine {
     last_proof: Mutex<Option<Noted>>,
     proving: Mutex<HashMap<String, ProofFuture>>,
     routes: Mutex<HashMap<RouteKey, (Route, Instant)>>,
-    /// Boxes this proxy's box trust rules out (by the kind their proof showed), with the code:
-    /// skipped without another proof. A box's kind never changes (the platform refuses that), and
-    /// a box trust change makes a new engine.
-    ruled_out: Mutex<HashMap<String, String>>,
+    /// Boxes this proxy's box trust rules out (by the kind their proof showed), with the code and
+    /// when: skipped without another proof for `ruled_out_for`, then proved again. A box trust
+    /// change makes a new engine.
+    ruled_out: Mutex<HashMap<String, (String, Instant)>>,
+    ruled_out_for: Mutex<Duration>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -283,7 +290,14 @@ impl Engine {
             proving: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
             ruled_out: Mutex::new(HashMap::new()),
+            ruled_out_for: Mutex::new(RULED_OUT_FOR),
         })
+    }
+
+    /// How long a ruled-out box is skipped (tests shorten it; the default is `RULED_OUT_FOR`).
+    #[doc(hidden)]
+    pub fn set_ruled_out_for(&self, how_long: Duration) {
+        *lock(&self.ruled_out_for) = how_long;
     }
 
     pub fn client(&self) -> &reqwest::Client {
@@ -466,51 +480,75 @@ impl Engine {
         refused
     }
 
-    /// A proven key for this box: cached until near expiry; one proof per box at a time, shared.
+    /// A proven key for this box. A kept proof is used until near its end, with no proof call;
+    /// in its last `REFRESH_AHEAD_MS` it is proved again in the background while still used. One
+    /// proof per box at a time, shared by every request (and the refresh) that needs it.
     pub async fn box_for(
         self: &Arc<Self>,
         model: &str,
         server_id: &str,
     ) -> Result<ProvenBox, ProxyError> {
-        if let Some(code) = lock(&self.ruled_out).get(server_id) {
-            return Err(ProxyError::new(502, code.clone()));
-        }
-        if let Some(known) = lock(&self.boxes).get(server_id)
-            && known.not_after_ms.saturating_sub(CARD_MARGIN_MS) > now_ms()
         {
-            return Ok(known.clone());
+            let mut ruled_out = lock(&self.ruled_out);
+            if let Some((code, since)) = ruled_out.get(server_id) {
+                if since.elapsed() < *lock(&self.ruled_out_for) {
+                    return Err(ProxyError::new(502, code.clone()));
+                }
+                ruled_out.remove(server_id);
+            }
         }
-        let proof = {
-            let mut proving = lock(&self.proving);
-            proving
-                .entry(server_id.to_owned())
-                .or_insert_with(|| {
-                    let me = Arc::clone(self);
-                    let (model, id) = (model.to_owned(), server_id.to_owned());
-                    async move {
-                        let result = me.prove(&model, &id).await;
-                        lock(&me.proving).remove(&id);
-                        match &result {
-                            Ok(p) => {
-                                lock(&me.boxes).insert(id, p.clone());
-                            }
-                            Err(e) if ruled_out_by_kind(&e.code) => {
-                                lock(&me.ruled_out).insert(id, e.code.clone());
-                            }
-                            Err(_) => {}
-                        }
-                        result
-                    }
-                    .boxed()
-                    .shared()
-                })
-                .clone()
-        };
+        let now = now_ms();
+        if let Some(known) = lock(&self.boxes).get(server_id).cloned()
+            && known.not_after_ms.saturating_sub(CARD_MARGIN_MS) > now
+        {
+            if known
+                .not_after_ms
+                .saturating_sub(CARD_MARGIN_MS + REFRESH_AHEAD_MS)
+                <= now
+            {
+                // Nobody awaits it: the shared proof runs on its own and replaces the kept one.
+                drop(tokio::spawn(self.proof(model, server_id)));
+            }
+            return Ok(known);
+        }
         // A request that gives up drops only its handle: the shared proof keeps running.
-        let spawned = tokio::spawn(proof);
-        spawned
+        tokio::spawn(self.proof(model, server_id))
             .await
             .map_err(|_| ProxyError::new(502, "proof_task_failed"))?
+    }
+
+    /// The one running proof for this box, started if none is.
+    fn proof(self: &Arc<Self>, model: &str, server_id: &str) -> ProofFuture {
+        let mut proving = lock(&self.proving);
+        proving
+            .entry(server_id.to_owned())
+            .or_insert_with(|| {
+                let me = Arc::clone(self);
+                let (model, id) = (model.to_owned(), server_id.to_owned());
+                async move {
+                    let result = me.prove(&model, &id).await;
+                    lock(&me.proving).remove(&id);
+                    match &result {
+                        Ok(p) => {
+                            lock(&me.boxes).insert(id, p.clone());
+                        }
+                        Err(e) => {
+                            // A refused proof ends a kept one (fail closed); the network failing
+                            // does not.
+                            if e.code.starts_with("box_proof_refused:") {
+                                lock(&me.boxes).remove(&id);
+                            }
+                            if ruled_out_by_kind(&e.code) {
+                                lock(&me.ruled_out).insert(id, (e.code.clone(), Instant::now()));
+                            }
+                        }
+                    }
+                    result
+                }
+                .boxed()
+                .shared()
+            })
+            .clone()
     }
 
     async fn prove(&self, model: &str, server_id: &str) -> Result<ProvenBox, ProxyError> {

@@ -24,6 +24,8 @@ Three ways to run it, one core:
 | `trishool-proxy` command | servers, scripts | OS keychain, or an owner-only file |
 | Docker image | containers | owner-only file in `/data` |
 
+What the proxy does and does not do (and the decided fallback): [docs/PROXY-SCOPE.md](docs/PROXY-SCOPE.md).
+
 ## Command line
 
 ```bash
