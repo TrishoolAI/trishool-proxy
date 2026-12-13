@@ -65,6 +65,13 @@ pub(crate) fn same_hex(value: Option<&Value>, expected: &str) -> bool {
         && same_bytes(plain_hex(value).as_bytes(), expected.as_bytes())
 }
 
+/// `value` matches one of the comma-separated hex values in `approved` (none = no match).
+pub(crate) fn one_of(value: Option<&Value>, approved: &str) -> bool {
+    approved
+        .split(',')
+        .any(|expected| same_hex(value, expected.trim()))
+}
+
 /// Python's `bytes.fromhex`: pairs of hex digits, ASCII whitespace allowed between pairs.
 pub(crate) fn py_fromhex(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
@@ -135,7 +142,7 @@ pub(crate) fn check_cpu(
         return Err(refused("report_data_mismatch"));
     }
     let app_info = object(details.get("app_info"))?;
-    if !same_hex(app_info.get("os_image_hash"), &release.os_image_hash) {
+    if !one_of(app_info.get("os_image_hash"), &release.os_image_hash) {
         return Err(refused("wrong_os_image"));
     }
     let compose = plain_hex(app_info.get("compose_hash"));
@@ -147,7 +154,9 @@ pub(crate) fn check_cpu(
     if !allowed {
         return Err(refused("wrong_compose"));
     }
-    if !same_hex(app_info.get("app_id"), &release.app_id) {
+    // No app id pinned means any app: the box is trusted by its measured compose and OS image and
+    // its KMS key provider, as the platform and our KMS do (each new box gets its own app id).
+    if !release.app_id.trim().is_empty() && !one_of(app_info.get("app_id"), &release.app_id) {
         return Err(refused("wrong_app_id"));
     }
     let key_provider = details.get("key_provider").and_then(Value::as_object);
@@ -635,15 +644,44 @@ mod tests {
     }
 
     #[test]
+    fn the_real_phala_box_passes_when_its_os_image_is_one_of_several_approved() {
+        let mut release = phala_release();
+        release.os_image_hash = format!("{}, 0x{}", "00".repeat(32), release.os_image_hash);
+
+        check_cpu(&phala_answer(), &phala_report(), &release).expect("cpu rules");
+    }
+
+    #[test]
+    fn the_real_phala_box_passes_with_no_app_id_pinned() {
+        let mut release = phala_release();
+        release.app_id = String::new();
+
+        check_cpu(&phala_answer(), &phala_report(), &release).expect("cpu rules");
+    }
+
+    #[test]
+    fn the_real_phala_box_passes_when_its_app_id_is_one_of_several_approved() {
+        let mut release = phala_release();
+        release.app_id = format!("{},{}", "a1".repeat(20), release.app_id);
+
+        check_cpu(&phala_answer(), &phala_report(), &release).expect("cpu rules");
+    }
+
+    #[test]
     fn the_real_phala_box_on_a_release_not_allowed_is_refused() {
         type Change = fn(&mut ApprovedRelease);
-        let cases: [(Change, &str); 5] = [
+        let cases: [(Change, &str); 7] = [
             (
                 |r| r.compose_hashes = vec!["c0".repeat(32)],
                 "wrong_compose",
             ),
             (|r| r.os_image_hash = "00".repeat(32), "wrong_os_image"),
+            (|r| r.os_image_hash = " , ".into(), "wrong_os_image"),
             (|r| r.app_id = "a1".repeat(20), "wrong_app_id"),
+            (
+                |r| r.app_id = format!("{},{}", "a1".repeat(20), "b2".repeat(20)),
+                "wrong_app_id",
+            ),
             (
                 |r| r.key_provider_id = "ee".repeat(33),
                 "wrong_key_provider",

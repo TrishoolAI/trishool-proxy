@@ -251,10 +251,7 @@ pub fn apply_env(s: &mut Settings) {
 /// The approved release has every field a box proof needs.
 pub fn release_configured(s: &Settings) -> bool {
     let r = &s.release;
-    !r.os_image_hash.is_empty()
-        && !r.compose_hashes.is_empty()
-        && !r.app_id.is_empty()
-        && !r.key_provider_id.is_empty()
+    !r.os_image_hash.is_empty() && !r.compose_hashes.is_empty() && !r.key_provider_id.is_empty()
 }
 
 #[cfg(test)]
@@ -274,6 +271,16 @@ mod tests {
         let loaded = load_settings(&paths).unwrap();
         assert_eq!(loaded.port, 9999);
         assert_eq!(loaded.release.compose_hashes, vec!["ab".to_string()]);
+    }
+
+    #[test]
+    fn a_release_needs_no_app_id_to_be_configured() {
+        let mut s = Settings::default();
+        s.release.os_image_hash = "ab,cd".into();
+        s.release.compose_hashes = vec!["ef".into()];
+        s.release.key_provider_id = "01".into();
+
+        assert!(release_configured(&s));
     }
 
     #[test]

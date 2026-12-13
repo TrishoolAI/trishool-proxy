@@ -57,7 +57,7 @@ docker run -d --name trishool-proxy \
   -e TRISHOOL_API_KEY="$KEY" \
   -e TRISHOOL_CLIENT_HOSTS=trishool-proxy \
   -e TRISHOOL_ADMISSION_OS_IMAGE_HASH=... -e TRISHOOL_ADMISSION_COMPOSE_HASHES=... \
-  -e TRISHOOL_ADMISSION_APP_ID=... -e TRISHOOL_ADMISSION_KEY_PROVIDER_ID=... \
+  -e TRISHOOL_ADMISSION_KEY_PROVIDER_ID=... \
   trishool-proxy
 docker exec trishool-proxy trishool-proxy token show --reveal
 ```
@@ -84,7 +84,7 @@ docker exec trishool-proxy trishool-proxy token show --reveal
 | `TRISHOOL_CLIENT_HOSTS` | Extra `Host` values, comma-separated |
 | `TRISHOOL_E2E_HINT=0` | Don't send the keyed prefix hint |
 | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
-| `TRISHOOL_ADMISSION_*` | The approved release: `OS_IMAGE_HASH`, `COMPOSE_HASHES`, `APP_ID`, `KEY_PROVIDER_ID`, `TCB_STATUSES`, `TEE_VARIANTS` |
+| `TRISHOOL_ADMISSION_*` | The approved release: `OS_IMAGE_HASH` and `COMPOSE_HASHES` (each one or more, comma-separated, as on the platform), `KEY_PROVIDER_ID`, `TCB_STATUSES`, `TEE_VARIANTS`. `APP_ID` is optional: unset means any app id, since a box is trusted by its measured compose, OS image and KMS key provider; set, it is one or more, comma-separated |
 | `TRISHOOL_OPERATOR_KEY` | Trishool's operator key (from `GET /v1/public/operator-key`), pinned. Needed for operator-attested boxes; unset = they are refused |
 | `TRISHOOL_PLATFORM_URL` | Where operator cards are served (default: the gateway URL) |
 | `TRISHOOL_BOX_TRUST` | Which kinds of box to seal to: `all` (default), `tee_only` or `non_tee_only`. Anything else refuses every box (`box_trust_unknown`). Not shown in the app; Trishool staff set box trust per account or key so the gateway doesn't offer the other kind |

@@ -49,8 +49,10 @@ const RESULT_FIELDS: [&str; 4] = ["attestation", "info", "gpu", "keyset_digest"]
 /// The box release we admit. Hex compared without case or `0x`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApprovedRelease {
+    /// One or more OS image hashes, comma-separated (the platform's `TRISHOOL_ADMISSION_OS_IMAGE_HASH`).
     pub os_image_hash: String,
     pub compose_hashes: Vec<String>,
+    /// Empty = any app id. Otherwise one or more, comma-separated.
     pub app_id: String,
     pub key_provider_id: String,
     /// dstack-verifier `tee_variant`s accepted. Empty = any TDX host (`dstack-…tdx`).
