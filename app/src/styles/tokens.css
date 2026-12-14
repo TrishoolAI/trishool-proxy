@@ -1,0 +1,128 @@
+/* Trishool tokens, copied from trishool-design-system/project/bundle.css (v2, 27 Nov 2026 light mode).
+   Night (lime on black) is the default; <html data-theme="light"> is warm paper. The app resolves "system"
+   itself (main.tsx), so only these two blocks exist. Fonts are bundled (latin only), never fetched. */
+@font-face { font-family: "Archivo"; font-style: normal; font-weight: 600; font-stretch: 125%; font-display: swap;
+  src: url(../fonts/archivo-wide-600-latin.9a786be9.woff2) format("woff2"); }
+@font-face { font-family: "Space Grotesk"; font-style: normal; font-weight: 400 700; font-display: swap;
+  src: url(../fonts/space-grotesk-latin.a0d054c4.woff2) format("woff2"); }
+@font-face { font-family: "Geist Mono"; font-style: normal; font-weight: 400 700; font-display: swap;
+  src: url(../fonts/geist-mono-latin.5f3d6ad6.woff2) format("woff2"); }
+
+:root {
+  color-scheme: dark;
+  --void: #080708;
+  --surface-0: #0B0C0A;
+  --surface-1: #0E0F0D;
+  --surface-2: #151613;
+  --surface-3: #1D1F1A;
+  --line-0: #1A1B17;
+  --line-1: #23251F;
+  --line-2: #33352E;
+  --line-3: #4B4D45;
+  --line-control: #66685F;
+  --fg: #F4F5EF;
+  --fg-soft: #C8CAC1;
+  --fg-muted: #9A9C93;
+  --fg-faint: #858780;
+  --fg-ghost: #4F5149;
+  --signal: #DDFF01;
+  --signal-hover: #E8FF4D;
+  --signal-press: #D5EB2C;
+  --signal-soft: rgba(221, 255, 1, 0.12);
+  --signal-line: rgba(221, 255, 1, 0.45);
+  --signal-text: #DDFF01;
+  --signal-deep: #DDFF01;
+  --on-signal: #080708;
+  --action: #DDFF01;
+  --action-hover: #E8FF4D;
+  --action-press: #D5EB2C;
+  --on-action: #080708;
+  --alert: #FF5A36;
+  --alert-soft: rgba(255, 90, 54, 0.14);
+  --status-ok: #8FD694;
+  --status-wait: #E8C468;
+  --status-stop: #E5796A;
+  --status-off: #4B4D45;
+  --status-ok-bg: #14231A;
+  --status-stop-line: #5A2F28;
+  --mark-waiting-bg: #1E1A10;
+  --focus-outline: #DDFF01;
+  --focus-ring: rgba(200, 202, 193, 0.12);
+  --shadow-card: none;
+  --shadow-pop: 0 8px 24px rgba(0, 0, 0, 0.4);
+  --scrim: rgba(8, 7, 8, 0.72);
+  --seg-on: #1D1F1A;
+  --seg-on-shadow: none;
+  --field: #080708;
+  --side-bg: rgba(14, 15, 13, 0.78);
+  --side-edge: #1A1B17;
+  --nav-current: #1D1F1A;
+  --badge-ok-bg: #14231A;
+  --badge-ok-fg: #C8CAC1;
+  --badge-ok-dot: #8FD694;
+  --mark: #DDFF01;
+
+  --font-display: "Archivo", "Helvetica Neue", Arial, sans-serif;
+  --font-sans: "Space Grotesk", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, monospace;
+
+  --radius-control: 6px;
+  --radius-card: 8px;
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --t-fast: 120ms;
+  --t-base: 240ms;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --void: #F5F4F0;
+  --surface-0: #F9F8F4;
+  --surface-1: #FBFAF7;
+  --surface-2: #F2F1EC;
+  --surface-3: #E9E7E1;
+  --line-0: #ECEAE4;
+  --line-1: #E6E4DD;
+  --line-2: #DAD7CF;
+  --line-3: #C9C6BE;
+  --line-control: #8C887F;
+  --fg: #1E1D1A;
+  --fg-soft: #3B3935;
+  --fg-muted: #625F58;
+  --fg-faint: #64615A;
+  --fg-ghost: #C9C6BE;
+  --signal-hover: #D2F200;
+  --signal-press: #C6E400;
+  --signal-soft: #EAFB8C;
+  --signal-line: rgba(90, 107, 0, 0.45);
+  --signal-text: #4D5C00;
+  --signal-deep: #5A6B00;
+  --on-signal: #1E1D1A;
+  --action: #2B2A27;
+  --action-hover: #3B3A36;
+  --action-press: #1E1D1A;
+  --on-action: #FBFAF7;
+  --alert: #C4361A;
+  --alert-soft: rgba(196, 54, 26, 0.10);
+  --status-ok: #1F7A35;
+  --status-wait: #855C00;
+  --status-stop: #B83A26;
+  --status-off: #B8B4AA;
+  --status-ok-bg: #E9F4EA;
+  --status-stop-line: #F0C7BF;
+  --mark-waiting-bg: #FAF3E1;
+  --focus-outline: #5A6B00;
+  --focus-ring: rgba(221, 255, 1, 0.55);
+  --shadow-card: 0 1px 2px rgba(40, 36, 28, 0.05), 0 0 0 1px rgba(40, 36, 28, 0.03);
+  --shadow-pop: 0 12px 32px rgba(40, 36, 28, 0.10);
+  --scrim: rgba(30, 29, 26, 0.32);
+  --seg-on: #FBFAF7;
+  --seg-on-shadow: 0 1px 2px rgba(40, 36, 28, 0.08);
+  --field: #FDFCFA;
+  --side-bg: rgba(238, 237, 232, 0.82);
+  --side-edge: #E6E4DD;
+  --nav-current: #E2E0D8;
+  --badge-ok-bg: #EAFB8C;
+  --badge-ok-fg: #1E1D1A;
+  --badge-ok-dot: #3F6B12;
+  --mark: #1E1D1A;
+}

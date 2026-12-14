@@ -1,6 +1,6 @@
 [package]
 name = "trishool-receipts"
-description = "Checks Trishool's signed receipts (v1, v2 and Phala ACI) on the customer's machine."
+description = "Checks Trishool's signed receipts (v1 and v2) on the customer's machine."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
+# BSD-3-Clause, pure Rust. Default features: std + fast (verify only uses VerifyingKey).
+ed25519-dalek = "2"
+
+[dev-dependencies]
 base64.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

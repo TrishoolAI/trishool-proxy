@@ -4,6 +4,14 @@
 use serde::{Deserialize, Serialize};
 use trishool_attest::ApprovedRelease;
 
+/// Trishool's KMS (`key_provider` id in a box's event log). Our KMS gives keys only to the OS
+/// images and composes the platform allows, so checking it stands in for the platform's list.
+/// Overridable with `TRISHOOL_ADMISSION_KEY_PROVIDER_ID`.
+/// Trishool's operator key (dev, `GET /v1/public/operator-key`): signs operator and box cards.
+/// Built in, never learned online; overridable with `TRISHOOL_OPERATOR_KEY`.
+pub const TRISHOOL_OPERATOR_KEY: &str = "lEmFko7NrRjTz_mlsUnue7OCOkaSyJBI5GZ1MsFqbkw";
+pub const TRISHOOL_KMS_ID: &str = "3059301306072a8648ce3d020106082a8648ce3d03010703420004e34797f0cdfafc0062eeb9451bc18436213c18022f92e4fefbd9800616bc680da295dfbd58b94397c96d4836bde3db9a6987cd71caeef45158f3846cf60524bc";
+
 /// Is the proxy protecting requests right now?
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -45,13 +53,12 @@ pub struct SessionTotals {
     pub requests: u64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
-    pub receipts_verified: u64,
-    pub receipts_failed: u64,
     pub errors: u64,
     pub since_ms: u64,
 }
 
-/// One request through the proxy. Ids, counts and verdicts only: never content.
+/// One request through the proxy. Ids and counts only: never content. (Rows written before 12 Dec
+/// 2026 also carry the proxy's old receipt verdict; it is ignored when read.)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UsageRecord {
     pub id: String,
@@ -68,10 +75,12 @@ pub struct UsageRecord {
     /// "ok" | "error"
     pub status: String,
     pub error_code: Option<String>,
-    /// "verified" | "failed" | "pending" | "none"
-    pub receipt: String,
-    /// First failed receipt step, if any.
-    pub receipt_failed_step: Option<String>,
+    /// The box's trust when it answered: `tee` | `operator_attested`; None when no box was reached.
+    #[serde(default)]
+    pub trust: Option<String>,
+    /// The gateway's receipt id (`x-receipt-id`): checkable on the website. None when none came.
+    #[serde(default)]
+    pub receipt_id: Option<String>,
 }
 
 /// A box this proxy proved itself, for the box-proof panel.
@@ -82,7 +91,6 @@ pub struct BoxProof {
     pub short: String,
     pub model: String,
     pub gpu_count: u64,
-    pub tcb_status: Option<String>,
     pub os_image_hash: Option<String>,
     pub compose_hash: Option<String>,
     pub app_id: Option<String>,
@@ -90,6 +98,19 @@ pub struct BoxProof {
     pub weights_hash: Option<String>,
     pub card_expires_ms: u64,
     pub proven_at_ms: u64,
+    /// `false` for an operator-attested box (no TEE).
+    #[serde(default = "yes")]
+    pub tee: bool,
+    /// `tee` | `operator_attested`.
+    #[serde(default)]
+    pub trust: String,
+    /// e.g. "operator-attested (proved by operator)".
+    #[serde(default)]
+    pub trust_label: String,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A coding agent the proxy can point at its Local API.
@@ -128,6 +149,42 @@ pub struct AgentPlan {
     pub revision: String,
 }
 
+/// Which kinds of box this proxy will seal to. Parsed from the `box_trust` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxTrust {
+    /// Any box the gateway offers that proves itself (TEE or operator-attested).
+    All,
+    /// TEE boxes only: operator-attested boxes are refused before sealing (`tee_only`).
+    TeeOnly,
+    /// Operator-attested (non-TEE) boxes only: TEE boxes are refused before sealing
+    /// (`non_tee_only`).
+    NonTeeOnly,
+    /// Not one of the three names. Fails closed: every box is refused (`box_trust_unknown`),
+    /// never read as `All`.
+    Unknown,
+}
+
+impl BoxTrust {
+    /// Exact names only (surrounding spaces ignored); anything else is `Unknown`.
+    pub fn parse(v: &str) -> Self {
+        match v.trim() {
+            "all" => Self::All,
+            "tee_only" => Self::TeeOnly,
+            "non_tee_only" => Self::NonTeeOnly,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::TeeOnly => "tee_only",
+            Self::NonTeeOnly => "non_tee_only",
+            Self::Unknown => "box_trust_unknown",
+        }
+    }
+}
+
 /// User settings (no secrets: those live in the keychain or the owner-only secrets file).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -144,14 +201,31 @@ pub struct Settings {
     /// Start protection when the app opens.
     pub connect_on_launch: bool,
     pub open_at_login: bool,
-    /// Hold back a whole answer whose receipt fails (streams can't be held: alert + drop the box).
-    pub strict_receipts: bool,
     /// dstack-verifier base URL for the TDX check (empty = built-in check when available).
     pub verifier_url: String,
+    /// SHA-256 (hex) of the verifier certificate's public key (SPKI). Required for a verifier on
+    /// another machine, which must use https; empty for one on this machine.
+    #[serde(default)]
+    pub verifier_pin: String,
     pub nras_url: String,
     pub nras_keys_url: String,
     /// The approved release a box must prove.
     pub release: ApprovedRelease,
+    /// The platform's operator key (Ed25519, base64url, 43 characters), pinned here. Needed to
+    /// accept operator-attested (non-TEE) boxes; empty = they are refused. Never learned online.
+    pub operator_key: String,
+    /// Where the operator cards are served. Empty = the gateway URL.
+    pub platform_url: String,
+    /// Box trust: which kinds of box this proxy will seal to, even if the gateway offers another.
+    /// `all` (default), `tee_only` or `non_tee_only`; anything else is unknown and refuses every
+    /// box (see [`BoxTrust`]). Hidden (not shown in the app); Trishool staff set it per account or
+    /// key, so the gateway doesn't offer the other kind. This is the proxy's own belt-and-braces
+    /// copy. Set with `TRISHOOL_BOX_TRUST` (or the older `TRISHOOL_TEE_ONLY`).
+    pub box_trust: String,
+    /// The old on/off setting, read from settings files written before box trust. Folded into
+    /// `box_trust` on load and never written back.
+    #[serde(skip_serializing)]
+    pub tee_only: Option<bool>,
     /// "system" | "light" | "dark"
     pub appearance: String,
     pub notifications: bool,
@@ -168,18 +242,21 @@ impl Default for Settings {
             prefix_hint: true,
             connect_on_launch: true,
             open_at_login: false,
-            strict_receipts: true,
             verifier_url: "http://localhost:8080".into(),
+            verifier_pin: String::new(),
             nras_url: "https://nras.attestation.nvidia.com/v3/attest/gpu".into(),
             nras_keys_url: "https://nras.attestation.nvidia.com/.well-known/jwks.json".into(),
             release: ApprovedRelease {
                 os_image_hash: String::new(),
                 compose_hashes: Vec::new(),
                 app_id: String::new(),
-                key_provider_id: String::new(),
+                key_provider_id: TRISHOOL_KMS_ID.into(),
                 tee_variants: Vec::new(),
-                tcb_statuses: vec!["UpToDate".into()],
             },
+            operator_key: TRISHOOL_OPERATOR_KEY.into(),
+            platform_url: String::new(),
+            box_trust: BoxTrust::All.name().into(),
+            tee_only: None,
             appearance: "system".into(),
             notifications: true,
         }
