@@ -46,7 +46,13 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
 /// A whole probe (Verify again, `doctor`): the route plus every box it tries.
 pub const PROBE_DEADLINE: Duration = Duration::from_secs(60);
 /// The longest silence allowed inside an answer after its 200: the answer is then broken.
-pub const ANSWER_IDLE: Duration = Duration::from_secs(60);
+/// Silences up to ~125 s are legitimate: a big model with a long prompt can think for 60–90 s
+/// before its first token, and the gateway sends its first keep-alive only after 90 s of silence
+/// (then every 20 s), because Cloudflare cuts a connection after 125 s without a byte (PL-55;
+/// platform `services/gateway/internal/answer/service.go`, `keepAliveAfter`). 130 s, just past
+/// Cloudflare's cut, so only an answer that is truly dead is ended: a shorter limit would break
+/// answers the customer is billed for.
+pub const ANSWER_IDLE: Duration = Duration::from_secs(130);
 const BACK_OFF: Duration = Duration::from_secs(1);
 /// The gateway's route token lives 10 s; one older than this once the box is proven is renewed
 /// first, so a slow proof doesn't cost a refusal and a retry.
