@@ -1126,7 +1126,10 @@ async fn a_box_on_another_kms_is_trusted_only_until_the_platforms_card_ends() {
     let box_card_ends = now_ms() + 60_000;
     let case = phala_box(|c| c.not_after_ms = box_card_ends);
     let keyset_ends = not_after_ms(aci()["not_after"].as_i64().expect("not_after")) as u64;
-    assert!(keyset_ends > box_card_ends, "the vector's keyset card outlives the box card");
+    assert!(
+        keyset_ends > box_card_ends,
+        "the vector's keyset card outlives the box card"
+    );
 
     let verdict = case.run().await.expect("passes");
 

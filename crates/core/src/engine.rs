@@ -39,6 +39,14 @@ pub const OPERATOR_CARD_DEADLINE: Duration = Duration::from_secs(15);
 pub const BOX_TRIES: usize = 3;
 pub const ROUTE_TTL: Duration = Duration::from_secs(3);
 pub const SEND_DEADLINE: Duration = Duration::from_secs(100);
+/// One whole route or proof call to the gateway, headers and body. The gateway gives up on a box's
+/// proof after about 20 s (its attest wait, 15 s, plus a 5 s backstop), so this is a backstop for
+/// a gateway that accepts and then goes silent.
+pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
+/// A whole probe (Verify again, `doctor`): the route plus every box it tries.
+pub const PROBE_DEADLINE: Duration = Duration::from_secs(60);
+/// The longest silence allowed inside an answer after its 200: the answer is then broken.
+pub const ANSWER_IDLE: Duration = Duration::from_secs(60);
 const BACK_OFF: Duration = Duration::from_secs(1);
 /// The gateway's route token lives 10 s; one older than this once the box is proven is renewed
 /// first, so a slow proof doesn't cost a refusal and a retry.
@@ -197,6 +205,24 @@ pub fn short_box(server_id: &str) -> String {
     format!("bx-{tail}")
 }
 
+/// How long a call, a probe and a silence inside an answer may take (tests shorten them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deadlines {
+    pub call: Duration,
+    pub probe: Duration,
+    pub answer_idle: Duration,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self {
+            call: CALL_DEADLINE,
+            probe: PROBE_DEADLINE,
+            answer_idle: ANSWER_IDLE,
+        }
+    }
+}
+
 /// Who to ask and what to trust. Built by the service from settings and secrets.
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -243,6 +269,7 @@ pub struct Engine {
     /// change makes a new engine.
     ruled_out: Mutex<HashMap<String, (String, Instant)>>,
     ruled_out_for: Mutex<Duration>,
+    deadlines: Mutex<Deadlines>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -266,6 +293,8 @@ pub struct Sent {
     pub proven: ProvenBox,
     pub sealed: SealedRequest,
     pub response: reqwest::Response,
+    /// The longest silence allowed between the answer's pieces.
+    pub idle: Duration,
 }
 
 fn code_of(status: u16, body: &[u8]) -> String {
@@ -277,6 +306,15 @@ fn code_of(status: u16, body: &[u8]) -> String {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| format!("http_{status}"))
+}
+
+/// A call that failed: its own timeout code when it ran out of time, else unreachable.
+fn unreachable_or(error: &reqwest::Error, timeout_code: &str) -> ProxyError {
+    if error.is_timeout() {
+        ProxyError::new(504, timeout_code)
+    } else {
+        ProxyError::new(502, "upstream_unreachable")
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -294,7 +332,17 @@ impl Engine {
             routes: Mutex::new(HashMap::new()),
             ruled_out: Mutex::new(HashMap::new()),
             ruled_out_for: Mutex::new(RULED_OUT_FOR),
+            deadlines: Mutex::new(Deadlines::default()),
         })
+    }
+
+    /// Shortens or lengthens the deadlines (tests; the defaults are `Deadlines::default()`).
+    pub fn set_deadlines(&self, deadlines: Deadlines) {
+        *lock(&self.deadlines) = deadlines;
+    }
+
+    fn deadlines(&self) -> Deadlines {
+        *lock(&self.deadlines)
     }
 
     /// How long a ruled-out box is skipped (tests shorten it; the default is `RULED_OUT_FOR`).
@@ -415,14 +463,15 @@ impl Engine {
         }
         let answer = req
             .json(&serde_json::json!({ "model": model }))
+            .timeout(self.deadlines().call)
             .send()
             .await
-            .map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
+            .map_err(|e| unreachable_or(&e, "upstream_timeout"))?;
         let status = answer.status().as_u16();
         let body = answer
             .bytes()
             .await
-            .map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
+            .map_err(|e| unreachable_or(&e, "upstream_timeout"))?;
         if status != 200 {
             lock(&self.routes).remove(&key);
             return Err(ProxyError::new(status, code_of(status, &body)));
@@ -465,7 +514,18 @@ impl Engine {
 
     /// Proves one box the gateway offers for `model`, as a request would (for `doctor` and Verify
     /// again): the first box this proxy may use that passes, else the last refusal. Sends nothing.
+    /// The whole probe ends by `Deadlines::probe` (`probe_timeout`), whatever each call does.
     pub async fn probe(self: &Arc<Self>, model: &str) -> Result<ProvenBox, ProxyError> {
+        let deadline = self.deadlines().probe;
+        if let Ok(done) = tokio::time::timeout(deadline, self.probe_boxes(model)).await {
+            return done;
+        }
+        let late = Err(ProxyError::new(504, "probe_timeout"));
+        self.note(&late);
+        late
+    }
+
+    async fn probe_boxes(self: &Arc<Self>, model: &str) -> Result<ProvenBox, ProxyError> {
         let route = self.route(model, &[], true).await?;
         let mut last = ProxyError::new(503, "no_sealed_box");
         for id in &route.ids {
@@ -568,14 +628,15 @@ impl Engine {
                     .post(format!("{}/v1/e2e/attest", self.cfg.gateway)),
             )
             .json(&serde_json::json!({ "model": model, "nonce": nonce, "server_id": server_id }))
+            .timeout(self.deadlines().call)
             .send()
             .await
-            .map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
+            .map_err(|e| unreachable_or(&e, "attest_timeout"))?;
         let status = answer.status().as_u16();
         let body = answer
             .bytes()
             .await
-            .map_err(|_| ProxyError::new(502, "upstream_unreachable"))?;
+            .map_err(|e| unreachable_or(&e, "attest_timeout"))?;
         if status != 200 {
             return Err(ProxyError::new(status, code_of(status, &body)));
         }
@@ -957,6 +1018,7 @@ impl Engine {
             proven,
             sealed,
             response,
+            idle: self.deadlines().answer_idle,
         })
     }
 }

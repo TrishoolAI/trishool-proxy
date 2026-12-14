@@ -16,7 +16,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -83,6 +83,8 @@ pub fn plain(code: &str) -> String {
         "route_token_refused" => "The gateway refused the route pass twice. Try again in a moment.",
         "no_capacity" => "Every box for this model is busy. Try again in a moment.",
         "attest_timeout" => "The box took too long to prove itself.",
+        "upstream_timeout" => "The Trishool gateway stopped answering.",
+        "probe_timeout" => "Checking a box took longer than 60 seconds.",
         "no_sealed_box" => "No sealed box would take the request.",
         "no_tee_box" => {
             "No TEE box is free for this model, and TEE only is on, so nothing was sent."
@@ -318,12 +320,18 @@ async fn send_chat(
     engine.send(body, hint).await
 }
 
-/// The hub's NDJSON lines from the gateway's answer.
-fn lines(response: reqwest::Response) -> impl Stream<Item = Result<Value, String>> {
+/// The hub's NDJSON lines from the gateway's answer. A silence longer than `idle` breaks it
+/// (`sealed_stream_broken`): a box or hub that stopped mid-answer never holds the caller forever.
+fn lines(response: reqwest::Response, idle: Duration) -> impl Stream<Item = Result<Value, String>> {
     async_stream::stream! {
         let mut buf: Vec<u8> = Vec::new();
         let mut bytes = response.bytes_stream();
-        while let Some(chunk) = bytes.next().await {
+        loop {
+            let Ok(next) = tokio::time::timeout(idle, bytes.next()).await else {
+                yield Err("sealed_stream_broken".to_owned());
+                return;
+            };
+            let Some(chunk) = next else { break };
             let Ok(chunk) = chunk else { yield Err("upstream_failed".to_owned()); return; };
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
@@ -358,10 +366,11 @@ async fn whole(
         proven,
         sealed,
         response,
+        idle,
     } = sent;
     let mut sealed_events = vec![];
     let mut receipt = None;
-    let mut upstream = Box::pin(lines(response));
+    let mut upstream = Box::pin(lines(response, idle));
     while let Some(line) = upstream.next().await {
         let line = line.map_err(|c| ProxyError::new(502, c))?;
         match line.get("type").and_then(Value::as_str) {
@@ -413,11 +422,11 @@ fn stream_pieces(
     sent: engine::Sent,
 ) -> impl Stream<Item = Piece> {
     async_stream::stream! {
-        let engine::Sent { proven, sealed, response } = sent;
+        let engine::Sent { proven, sealed, response, idle } = sent;
         let mut opener = sealed.stream_opener();
         let mut text = String::new();
         let mut receipt = None;
-        let mut upstream = Box::pin(lines(response));
+        let mut upstream = Box::pin(lines(response, idle));
         let mut failure: Option<String> = None;
         'outer: while let Some(line) = upstream.next().await {
             let line = match line { Ok(l) => l, Err(c) => { failure = Some(c); break } };
