@@ -83,9 +83,10 @@ docker exec trishool-proxy trishool-proxy token show --reveal
 | `TRISHOOL_ALLOW_NETWORK_ACCESS=1` | Allow a non-loopback bind |
 | `TRISHOOL_CLIENT_HOSTS` | Extra `Host` values, comma-separated |
 | `TRISHOOL_E2E_HINT=0` | Don't send the keyed prefix hint |
-| `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
+| `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL. On this machine (`http://localhost…`, `127.0.0.1`, `[::1]`), or another machine over `https://` with `TRISHOOL_E2E_VERIFIER_PIN`. Anything else stops start-up |
+| `TRISHOOL_E2E_VERIFIER_PIN` | SHA-256 (hex) of the remote verifier certificate's public key (SPKI); the connection must present that key. Required for a verifier on another machine. Get it with `openssl s_client -connect HOST:443 </dev/null \| openssl x509 -pubkey -noout \| openssl pkey -pubin -outform der \| sha256sum` |
 | `TRISHOOL_ADMISSION_KEY_PROVIDER_ID` | Trishool's KMS id; built in, set only to override. Our KMS gives keys only to the releases Trishool allows. A box on any other KMS (e.g. Phala's) is used only with Trishool's signed box card (`GET /v1/public/box-cards/{id}`) naming exactly the compose, OS image, KMS and sealing key the box proved |
-| `TRISHOOL_ADMISSION_TCB_STATUSES`, `_TEE_VARIANTS` | Optional, comma-separated: firmware (TCB) statuses and TDX hosts accepted. Unset = any |
+| `TRISHOOL_ADMISSION_TEE_VARIANTS` | Optional, comma-separated: TDX hosts accepted. Unset = any |
 | `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID` | Advanced, off by default: pin exact releases yourself (each comma-separated). Unset = not checked |
 | `TRISHOOL_OPERATOR_KEY` | Trishool's operator key (from `GET /v1/public/operator-key`); built in (dev), set only to override. Checks operator cards and box cards; empty = both are refused |
 | `TRISHOOL_PLATFORM_URL` | Where operator cards are served (default: the gateway URL) |

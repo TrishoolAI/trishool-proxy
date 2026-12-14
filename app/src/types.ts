@@ -47,7 +47,6 @@ export interface BoxProof {
   short: string;
   model: string;
   gpu_count: number;
-  tcb_status: string | null;
   os_image_hash: string | null;
   compose_hash: string | null;
   app_id: string | null;
@@ -92,7 +91,6 @@ export interface ApprovedRelease {
   app_id: string;
   key_provider_id: string;
   tee_variants: string[];
-  tcb_statuses: string[];
 }
 
 /** "all" (default) | "tee_only" | "non_tee_only"; any other string is unknown and fails closed. */
@@ -108,6 +106,8 @@ export interface Settings {
   connect_on_launch: boolean;
   open_at_login: boolean;
   verifier_url: string;
+  /** SHA-256 (hex) of the verifier certificate's public key; required for a verifier on another machine. */
+  verifier_pin?: string;
   nras_url: string;
   nras_keys_url: string;
   release: ApprovedRelease;
@@ -155,7 +155,7 @@ export interface Verification {
   checked_at_ms: number;
   valid_until_ms: number | null;
   checks: CheckView[];
-  /** [label, value] pairs, e.g. ["Security firmware", "Up to date"]. */
+  /** [label, value] pairs, e.g. ["Sealing key", "9f3ac1e0…61b7a3e4"]. */
   details: [string, string][];
   summary: string;
   /** false when the proven box is operator-attested (no TEE). */

@@ -30,6 +30,7 @@ pub mod server;
 pub mod service;
 pub mod types;
 pub mod usage;
+pub mod verifier_pin;
 
 pub use service::Service;
 pub use types::*;

@@ -238,7 +238,6 @@ const VERIFY_CHECKS: Check[] = [
   { title: "Genuine secure hardware", detail: "The box's TEE proof is genuine, and it checks out.", ok: true },
   { title: "Fresh proof, made for you", detail: "It answers a random challenge this app sent just now, so it can't be an old recording.", ok: true },
   { title: "Trishool's approved software", detail: "It runs exactly the release Trishool published, not a modified copy.", ok: true },
-  { title: "Security patches up to date", detail: "The hardware reports its security firmware is current.", ok: true },
   { title: "Your prompts are sealed for it", detail: "The sealing key belongs to that proven hardware. Nobody in between, including Trishool, can read your prompts.", ok: true },
 ];
 
@@ -260,7 +259,6 @@ export function sampleVerification(failed?: boolean): VerificationView {
     details: failed
       ? []
       : [
-          ["Security firmware", "Up to date"],
           ["Software release", "trishool-gateway 2026.12.1 · approved"],
           ["Release fingerprint", "a3f9c07d…5e1c90d2"],
           ["Sealing key", "9f3ac1e0…61b7a3e4"],

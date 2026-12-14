@@ -38,7 +38,6 @@ fn release() -> ApprovedRelease {
         app_id: "a1".repeat(20),
         key_provider_id: "ee".repeat(33),
         tee_variants: vec![],
-        tcb_statuses: vec!["UpToDate".into()],
     }
 }
 
@@ -422,10 +421,6 @@ async fn every_refusal() {
             "bad_evidence",
         ),
         (
-            Box::new(|c| c.cpu = FakeCpu::with(&[("tcb_status", json!("OutOfDate"))])),
-            "tcb_out_of_date",
-        ),
-        (
             Box::new(|c| c.cpu = FakeCpu::with(&[("report_data", json!("00".repeat(64)))])),
             "report_data_mismatch",
         ),
@@ -467,13 +462,19 @@ async fn hex_is_compared_without_case_or_0x() {
 }
 
 #[tokio::test]
-async fn empty_release_lists_mean_any_tdx_host_and_any_tcb_status() {
-    let mut case = Case::new();
-    case.release.tcb_statuses = vec![];
-    case.cpu = FakeCpu::with(&[("tcb_status", json!("OutOfDate"))]);
-    let verdict = case.run().await.expect("any tcb status passes");
-    assert_eq!(verdict.tcb_status.as_deref(), Some("OutOfDate"));
+async fn a_box_reporting_out_of_date_firmware_is_not_refused() {
+    // The proxy only proxies (VarKrishin, 13 Dec 2026): firmware status is the platform's verify
+    // page's to judge, never a reason for the proxy to refuse a box.
+    for status in ["OutOfDate", "OutOfDateConfigurationNeeded", "Revoked"] {
+        let mut case = Case::new();
+        case.cpu = FakeCpu::with(&[("tcb_status", json!(status))]);
+        let verdict = case.run().await.expect("firmware status never refuses");
+        assert_eq!(verdict.tcb_status.as_deref(), Some(status), "{status}");
+    }
+}
 
+#[tokio::test]
+async fn empty_release_lists_mean_any_tdx_host() {
     for variant in ["dstack-gcp-tdx", "dstack-tdx", "dstack-acme-tdx"] {
         let mut case = Case::new();
         case.cpu = FakeCpu::with(&[("tee_variant", json!(variant))]);
