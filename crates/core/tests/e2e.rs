@@ -26,6 +26,7 @@ use trishool_attest::{
     ApprovedRelease, BoxFut, CpuVerifier, GpuVerifier, Refused, binding, statement,
 };
 use trishool_proxy_core::config::{self, Paths};
+use trishool_proxy_core::engine::Deadlines;
 use trishool_proxy_core::seal::testbox::TestBox;
 use trishool_proxy_core::{Protection, Service, Settings};
 
@@ -107,6 +108,10 @@ struct Gw {
     receipt_for_other_answer: AtomicBool,
     /// The stream breaks: a `failed` line with this code after the first piece.
     stream_fails_with: Mutex<Option<String>>,
+    /// `/v1/e2e/route` waits this long before it answers (a gateway that accepts and goes silent).
+    route_delay: Mutex<Duration>,
+    /// The answer sends its 200, headers and first line, then never another byte (a stalled box).
+    stall_answer: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -165,6 +170,8 @@ async fn gw_route(State(gw): State<Arc<Gw>>, h: HeaderMap) -> Response {
         return gw_error(401, "unauthorized");
     }
     gw.routes.fetch_add(1, Ordering::SeqCst);
+    let delay = *lock(&gw.route_delay);
+    tokio::time::sleep(delay).await;
     let ids = lock(&gw.offer).clone();
     axum::Json(json!({"server_ids": ids, "route_token": gw.token()})).into_response()
 }
@@ -337,6 +344,22 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
         };
         out.push_str(&json!({"type": "done", "receipt": receipt}).to_string());
         out.push('\n');
+    }
+    if gw.stall_answer.load(Ordering::SeqCst) {
+        let first = out
+            .split_inclusive('\n')
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let body = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from(first));
+            futures_util::future::pending::<()>().await;
+        };
+        return (
+            [("content-type", "application/x-ndjson")],
+            axum::body::Body::from_stream(body),
+        )
+            .into_response();
     }
     let mut answer = ([("content-type", "application/x-ndjson")], out).into_response();
     if !gw.no_receipt_id.load(Ordering::SeqCst) {
@@ -2449,4 +2472,98 @@ async fn sim_a_retry_round_still_reaches_a_box_the_first_round_did_not_try() {
             "{kind:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------- a silent gateway or box (#145)
+
+/// Short deadlines, so a stall shows in a test instead of after a minute.
+fn short_deadlines(p: &Proxy, call: Duration, probe: Duration, answer_idle: Duration) {
+    p.svc
+        .inner()
+        .engine()
+        .expect("engine")
+        .set_deadlines(Deadlines {
+            call,
+            probe,
+            answer_idle,
+        });
+}
+
+const LONG: Duration = Duration::from_secs(3600);
+const SHORT: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn verify_again_ends_when_the_gateway_goes_silent_on_the_route() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+    short_deadlines(&p, SHORT, LONG, LONG);
+    *lock(&gw.route_delay) = LONG;
+
+    let got = tokio::time::timeout(Duration::from_secs(10), p.svc.probe())
+        .await
+        .expect("probe ended by itself");
+
+    assert_eq!(got.unwrap_err().code, "upstream_timeout");
+}
+
+#[tokio::test]
+async fn verify_again_ends_when_the_box_never_answers_its_proof() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+    short_deadlines(&p, SHORT, LONG, LONG);
+    // A box this proxy has never proven, whose proof never comes.
+    *lock(&gw.offer) = vec!["box-c3".into()];
+    *lock(&gw.attest_delay) = LONG;
+
+    let got = tokio::time::timeout(Duration::from_secs(10), p.svc.probe())
+        .await
+        .expect("probe ended by itself");
+
+    assert_eq!(got.unwrap_err().code, "attest_timeout");
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn the_probe_as_a_whole_has_a_deadline() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+    // Each call stays under its own deadline but the probe as a whole does not.
+    short_deadlines(&p, LONG, SHORT, LONG);
+    *lock(&gw.route_delay) = LONG;
+
+    let got = tokio::time::timeout(Duration::from_secs(10), p.svc.probe())
+        .await
+        .expect("probe ended by itself");
+
+    assert_eq!(got.unwrap_err().code, "probe_timeout");
+}
+
+#[tokio::test]
+async fn a_stream_that_stalls_after_its_first_line_ends_as_broken() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+    short_deadlines(&p, LONG, LONG, SHORT);
+    gw.stall_answer.store(true, Ordering::SeqCst);
+
+    let body = tokio::time::timeout(Duration::from_secs(10), async {
+        p.chat(true).await.text().await.unwrap()
+    })
+    .await
+    .expect("the stream ended by itself");
+
+    assert!(body.contains("\"code\":\"sealed_stream_broken\""), "{body}");
+}
+
+#[tokio::test]
+async fn a_whole_answer_that_stalls_after_its_200_ends_as_broken() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+    short_deadlines(&p, LONG, LONG, SHORT);
+    gw.stall_answer.store(true, Ordering::SeqCst);
+
+    let r = tokio::time::timeout(Duration::from_secs(10), p.chat(false))
+        .await
+        .expect("the request ended by itself");
+
+    refused_with(r, 502, "sealed_stream_broken").await;
 }

@@ -258,7 +258,12 @@ pub async fn check(
         subject,
         gpu_count: claims.len(),
         tcb_status,
-        not_after_ms: parsed_card.as_ref().map(|c| c.not_after_ms),
+        // Reuse ends with whichever card ends first: once the platform stops vouching for a box
+        // on another KMS (its box card ends), the keyset card alone must not keep it trusted.
+        not_after_ms: parsed_card.as_ref().map(|c| match box_card {
+            Some(b) => c.not_after_ms.min(b.not_after_ms),
+            None => c.not_after_ms,
+        }),
         facts,
         trust: Trust::Tee,
     })

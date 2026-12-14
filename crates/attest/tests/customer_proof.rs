@@ -1120,3 +1120,28 @@ async fn a_box_on_another_kms_is_refused_when_its_card_names_anything_else() {
         assert_eq!(refused.code, "box_card_mismatch", "case {n}");
     }
 }
+
+#[tokio::test]
+async fn a_box_on_another_kms_is_trusted_only_until_the_platforms_card_ends() {
+    let box_card_ends = now_ms() + 60_000;
+    let case = phala_box(|c| c.not_after_ms = box_card_ends);
+    let keyset_ends = not_after_ms(aci()["not_after"].as_i64().expect("not_after")) as u64;
+    assert!(
+        keyset_ends > box_card_ends,
+        "the vector's keyset card outlives the box card"
+    );
+
+    let verdict = case.run().await.expect("passes");
+
+    assert_eq!(verdict.not_after_ms, Some(box_card_ends));
+}
+
+#[tokio::test]
+async fn a_box_card_that_outlives_the_keyset_card_does_not_extend_trust() {
+    let keyset_ends = not_after_ms(aci()["not_after"].as_i64().expect("not_after")) as u64;
+    let case = phala_box(|c| c.not_after_ms = keyset_ends + 3_600_000);
+
+    let verdict = case.run().await.expect("passes");
+
+    assert_eq!(verdict.not_after_ms, Some(keyset_ends));
+}
