@@ -109,7 +109,8 @@ fn is_true(value: Option<&Value>) -> bool {
 
 /// The CPU rules: dstack-verifier proved the quote, event log and OS image; a TDX host; for this
 /// binding; keys from our KMS, or another KMS with the platform's card for exactly what was
-/// measured; a TCB we accept if a list is set; any optional pins.
+/// measured; any optional pins. Firmware (TCB) status is logged, never judged: the platform's
+/// verify page states it (VarKrishin, 13 Dec 2026: the proxy only proxies).
 pub(crate) fn check_cpu(
     answer: &Value,
     report: &[u8; 32],
@@ -186,12 +187,6 @@ pub(crate) fn check_cpu(
         };
         if !card_matches_measured(card, app_info, key_provider.get("id")) {
             return Err(refused("box_card_mismatch"));
-        }
-    }
-    if !release.tcb_statuses.is_empty() {
-        let status = details.get("tcb_status").and_then(Value::as_str);
-        if !status.is_some_and(|s| release.tcb_statuses.iter().any(|t| t == s)) {
-            return Err(refused("tcb_out_of_date"));
         }
     }
     let tcb_status = details.get("tcb_status").and_then(|s| s.as_str());
@@ -624,7 +619,6 @@ mod tests {
             app_id: text(&details["app_info"]["app_id"]),
             key_provider_id: text(&details["key_provider"]["id"]),
             tee_variants: vec![],
-            tcb_statuses: vec!["UpToDate".into()],
         }
     }
 
@@ -669,7 +663,6 @@ mod tests {
         release.os_image_hash = String::new();
         release.compose_hashes = Vec::new();
         release.app_id = String::new();
-        release.tcb_statuses = Vec::new();
 
         check_cpu(&phala_answer(), &phala_report(), &release, None).expect("cpu rules");
     }

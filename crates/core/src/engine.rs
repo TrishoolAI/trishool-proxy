@@ -120,7 +120,6 @@ pub struct ProvenBox {
     pub e2e_key: String,
     pub not_after_ms: u64,
     pub gpu_count: usize,
-    pub tcb_status: Option<String>,
     /// The card's subject: the release and weights manifest the box vouched for.
     pub subject: Value,
     pub facts: Value,
@@ -143,7 +142,6 @@ impl ProvenBox {
             short: short_box(&self.server_id),
             model: self.model.clone(),
             gpu_count: self.gpu_count as u64,
-            tcb_status: self.tcb_status.clone(),
             os_image_hash: fact("os_image_hash"),
             compose_hash: fact("compose_hash"),
             app_id: fact("app_id"),
@@ -734,7 +732,6 @@ impl Engine {
             e2e_key,
             not_after_ms: verdict.not_after_ms.unwrap_or_default(),
             gpu_count: verdict.gpu_count,
-            tcb_status: verdict.tcb_status,
             subject: verdict.subject,
             facts: verdict.facts,
             proven_at_ms: now_ms(),

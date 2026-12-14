@@ -91,7 +91,6 @@ pub struct BoxProof {
     pub short: String,
     pub model: String,
     pub gpu_count: u64,
-    pub tcb_status: Option<String>,
     pub os_image_hash: Option<String>,
     pub compose_hash: Option<String>,
     pub app_id: Option<String>,
@@ -204,6 +203,10 @@ pub struct Settings {
     pub open_at_login: bool,
     /// dstack-verifier base URL for the TDX check (empty = built-in check when available).
     pub verifier_url: String,
+    /// SHA-256 (hex) of the verifier certificate's public key (SPKI). Required for a verifier on
+    /// another machine, which must use https; empty for one on this machine.
+    #[serde(default)]
+    pub verifier_pin: String,
     pub nras_url: String,
     pub nras_keys_url: String,
     /// The approved release a box must prove.
@@ -240,6 +243,7 @@ impl Default for Settings {
             connect_on_launch: true,
             open_at_login: false,
             verifier_url: "http://localhost:8080".into(),
+            verifier_pin: String::new(),
             nras_url: "https://nras.attestation.nvidia.com/v3/attest/gpu".into(),
             nras_keys_url: "https://nras.attestation.nvidia.com/.well-known/jwks.json".into(),
             release: ApprovedRelease {
@@ -248,7 +252,6 @@ impl Default for Settings {
                 app_id: String::new(),
                 key_provider_id: TRISHOOL_KMS_ID.into(),
                 tee_variants: Vec::new(),
-                tcb_statuses: Vec::new(),
             },
             operator_key: TRISHOOL_OPERATOR_KEY.into(),
             platform_url: String::new(),

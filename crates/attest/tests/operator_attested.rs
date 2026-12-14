@@ -482,7 +482,6 @@ async fn the_tee_path_refuses_a_operator_attested_answer_without_running() {
         app_id: "cc".into(),
         key_provider_id: "dd".into(),
         tee_variants: vec![],
-        tcb_statuses: vec![],
     };
     let r = check(
         &a,

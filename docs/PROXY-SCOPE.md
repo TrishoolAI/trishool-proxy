@@ -15,8 +15,10 @@ things a customer must do themselves to keep a prompt private, and nothing else.
   - the box is TDX;
   - the proof binds the sealing key it encrypts to;
   - the box's keys come from Trishool's KMS, or from any other key provider (Phala today, others later) with
-    Trishool's signed box card naming exactly what the box proved;
-  - the TCB status is accepted, if a list is set.
+    Trishool's signed box card naming exactly what the box proved.
+
+  The dstack verifier runs on this machine, or on another machine over https pinned to its
+  certificate's key (`TRISHOOL_E2E_VERIFIER_PIN`); anything else stops start-up.
 
   An operator-attested box (no TEE) is checked by Trishool's signed operator card instead, and
   only where box trust allows it.
@@ -44,8 +46,12 @@ things a customer must do themselves to keep a prompt private, and nothing else.
   answered 409 is never sent the same request again: when the fresh route offers no other box,
   the 409 is the answer.
 - **Rate-limit.** The gateway does that.
+- **Judge or state hardware or firmware.** It shows no hardware or firmware line and never
+  refuses a box for its firmware (TCB) status; the platform's verify page states those. The
+  proxy only proxies (VarKrishin, 12 and 13 Dec 2026).
 - **Do TLS.** It listens on loopback, plain HTTP. It embeds no certificates and makes no
-  self-signed ones. The connection to the gateway uses the gateway's normal HTTPS.
+  self-signed ones. The connection to the gateway uses the gateway's normal HTTPS; a verifier on another
+  machine is reached over HTTPS pinned to its key.
 
 ## Decided: the fallback
 

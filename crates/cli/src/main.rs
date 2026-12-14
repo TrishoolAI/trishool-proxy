@@ -624,13 +624,10 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
         if !j {
             for b in &proven {
                 println!(
-                    "  {} {} · {} · TCB {} · card valid until {}",
+                    "  {} {} · {} · card valid until {}",
                     b.short,
                     b.model,
                     b.trust_label,
-                    b.tcb_status
-                        .as_deref()
-                        .unwrap_or(if b.tee { "?" } else { "n/a" }),
                     b.card_expires_ms / 1000
                 );
             }

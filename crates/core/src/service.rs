@@ -76,7 +76,7 @@ pub struct ReceiptView {
     pub receipt: Option<Value>,
 }
 
-const CHECK_TITLES: [(&str, &str); 5] = [
+const CHECK_TITLES: [(&str, &str); 4] = [
     (
         "Genuine secure hardware",
         "The box's TEE proof is genuine, and it checks out.",
@@ -90,16 +90,12 @@ const CHECK_TITLES: [(&str, &str); 5] = [
         "It runs exactly the release Trishool published, not a modified copy.",
     ),
     (
-        "Security patches up to date",
-        "The hardware reports its security firmware is current.",
-    ),
-    (
         "Your prompts are sealed for it",
         "The sealing key belongs to that proven hardware. Nobody in between, including Trishool, can read your prompts.",
     ),
 ];
 
-/// Which of the five checks a refusal code belongs to, and the plain reason.
+/// Which of the four checks a refusal code belongs to, and the plain reason.
 fn refusal_check(code: &str) -> (usize, &'static str) {
     let c = code.strip_prefix("box_proof_refused:").unwrap_or(code);
     match c {
@@ -116,9 +112,8 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
             2,
             "No approved release is set on this computer, so the software can't be checked.",
         ),
-        "tcb_out_of_date" => (3, "The hardware's security firmware is out of date."),
         "card_mismatch" | "card_has_no_e2e_key" => {
-            (4, "The sealing key doesn't belong to the proven hardware.")
+            (3, "The sealing key doesn't belong to the proven hardware.")
         }
         "dstack_verifier_unavailable" => (
             0,
@@ -181,8 +176,8 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
     }
 }
 
-/// The five checks for an operator-attested box (no TEE): the hardware and firmware checks are not
-/// applicable, never "passed".
+/// The four checks for an operator-attested box (no TEE): the hardware check is not applicable,
+/// never "passed".
 fn operator_attested_checks() -> Vec<CheckView> {
     let check = |title: &str, detail: &str, ok: Option<bool>| CheckView {
         title: title.into(),
@@ -207,11 +202,6 @@ fn operator_attested_checks() -> Vec<CheckView> {
         ),
         check(
             CHECK_TITLES[3].0,
-            "Not applicable: there is no secure hardware to report its firmware.",
-            None,
-        ),
-        check(
-            CHECK_TITLES[4].0,
             "The sealing key is the one this box's operator-approved key signed. The box's operator could read your prompts; Trishool's gateway can't.",
             Some(true),
         ),
@@ -270,16 +260,10 @@ fn verification_from(p: &ProvenBox) -> Verification {
         .map(str::to_owned)
         .unwrap_or_else(|| fact("app_id"));
     let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
-    // No hardware line (VarKrishin, 12 Dec 2026): what the box is made of is the platform's verify
-    // page's to state; this app checks only that its sealing key belongs to a proven box.
-    let mut details = vec![(
-        "Security firmware".to_owned(),
-        if p.tcb_status.as_deref() == Some("UpToDate") {
-            "Up to date".into()
-        } else {
-            p.tcb_status.clone().unwrap_or_else(|| "Unknown".into())
-        },
-    )];
+    // No hardware or firmware line (VarKrishin, 12 and 13 Dec 2026): what the box is made of and
+    // its firmware are the platform's verify page's to state; this app checks only that its
+    // sealing key belongs to a proven box.
+    let mut details = Vec::new();
     if !release.is_empty() {
         details.push(("Software release".into(), format!("{release} · approved")));
     }
@@ -751,13 +735,20 @@ impl Service {
         let custom = i.checkers.read().ok().and_then(|c| c.clone());
         let (cpu, gpu): (Arc<dyn CpuVerifier>, Arc<dyn GpuVerifier>) = match custom {
             Some(pair) => pair,
-            None => (
-                Arc::new(DstackVerifierHttp::new(
-                    &settings.verifier_url,
-                    i.client.clone(),
-                )),
-                i.gpu.clone(),
-            ),
+            None => {
+                let client = verifier_client(&settings, &i.client).map_err(|e| {
+                    let p = problem(
+                        "verifier_not_allowed",
+                        format!("The hardware checker can't be used: {e}"),
+                        "Use a checker on this computer, or https with TRISHOOL_E2E_VERIFIER_PIN.",
+                    );
+                    (p, Some(failed_verification("dstack_verifier_unavailable")))
+                })?;
+                (
+                    Arc::new(DstackVerifierHttp::new(&settings.verifier_url, client)),
+                    i.gpu.clone(),
+                )
+            }
         };
         let engine = Engine::new(
             EngineConfig {
@@ -896,6 +887,13 @@ impl Service {
                 "Add the host names clients will use (for Docker: the container's name).",
             ));
         }
+        if let Err(e) = config::check_verifier(&next.verifier_url, &next.verifier_pin) {
+            return Err(problem(
+                "verifier_not_allowed",
+                e.to_string(),
+                "Use a checker on this computer (http://localhost…), or https with its key pin.",
+            ));
+        }
         let before = self.inner.settings();
         config::save_settings(&self.inner.paths, &next).map_err(|e| {
             problem(
@@ -917,6 +915,7 @@ impl Service {
         let proof_changed = before.gateway_url != next.gateway_url
             || before.release != next.release
             || before.verifier_url != next.verifier_url
+            || before.verifier_pin != next.verifier_pin
             || before.operator_key != next.operator_key
             || before.platform_url != next.platform_url
             || before.box_trust != next.box_trust;
@@ -1068,6 +1067,23 @@ fn from_proxy(e: &ProxyError) -> Problem {
     problem(code, crate::server::plain(code), "Try again in a moment.")
 }
 
+/// The client for the dstack verifier: pinned to its key whenever a pin is set and the URL is
+/// https; the shared client otherwise (only allowed on this machine, see
+/// [`config::check_verifier`]). Checked again here so no path reaches an unpinned remote.
+fn verifier_client(s: &Settings, shared: &reqwest::Client) -> anyhow::Result<reqwest::Client> {
+    config::check_verifier(&s.verifier_url, &s.verifier_pin)?;
+    let https = s
+        .verifier_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https:");
+    if https && !s.verifier_pin.trim().is_empty() {
+        crate::verifier_pin::pinned_client(crate::verifier_pin::parse_pin(&s.verifier_pin)?)
+    } else {
+        Ok(shared.clone())
+    }
+}
+
 fn failed_verification(code: &str) -> Verification {
     Verification {
         ok: false,
@@ -1097,7 +1113,6 @@ mod tests {
             e2e_key: "k".into(),
             not_after_ms: 1,
             gpu_count: gpus,
-            tcb_status: Some("UpToDate".into()),
             subject: serde_json::json!({}),
             facts: serde_json::json!({
                 "tee_variant": variant, "cpu_tee": variant, "gpus": gpus_fact,
@@ -1127,6 +1142,58 @@ mod tests {
     }
 
     #[test]
+    fn the_verifier_client_is_pinned_or_local_never_open() {
+        let shared = reqwest::Client::new();
+        let with = |url: &str, pin: &str| Settings {
+            verifier_url: url.into(),
+            verifier_pin: pin.into(),
+            ..Settings::default()
+        };
+        assert!(verifier_client(&with("http://localhost:8080", ""), &shared).is_ok());
+        assert!(verifier_client(&with("https://v.example.com", &"ab".repeat(32)), &shared).is_ok());
+        for (url, pin) in [
+            ("https://v.example.com", ""),
+            ("http://v.example.com", ""),
+            (
+                "http://v.example.com",
+                "abababababababababababababababababababababababababababababababab",
+            ),
+        ] {
+            assert!(
+                verifier_client(&with(url, pin), &shared).is_err(),
+                "{url} {pin}"
+            );
+        }
+    }
+
+    // The proxy only proxies (VarKrishin, 13 Dec 2026): it never states or judges firmware.
+    #[test]
+    fn the_panel_has_no_firmware_row_or_check() {
+        let mut p = tee_box("dstack-tdx", 0);
+        p.facts["compose_hash"] = serde_json::json!("ab".repeat(32));
+        let v = verification_from(&p);
+        let refused = checks_for(Some("box_proof_refused:tcb_out_of_date"));
+
+        for checks in [
+            &v.checks,
+            &checks_for(None),
+            &refused,
+            &operator_attested_checks(),
+        ] {
+            assert_eq!(checks.len(), 4);
+            let shown = serde_json::to_string(checks).unwrap().to_lowercase();
+            for word in ["firmware", "security patches", "tcb"] {
+                assert!(!shown.contains(word), "{word} in {shown}");
+            }
+        }
+        let rows = serde_json::to_string(&v.details).unwrap().to_lowercase();
+        for word in ["firmware", "tcb", "up to date"] {
+            assert!(!rows.contains(word), "{word} in {rows}");
+        }
+        assert!(v.details.iter().any(|(k, _)| k == "Sealing key"));
+    }
+
+    #[test]
     fn a_debug_box_is_refused_under_genuine_hardware_in_plain_words() {
         let c = checks_for(Some("box_proof_refused:debug_td"));
 
@@ -1140,9 +1207,9 @@ mod tests {
         let c = checks_for(Some("box_proof_refused:wrong_compose"));
         assert_eq!(
             c.iter().map(|c| c.ok).collect::<Vec<_>>(),
-            [Some(true), Some(true), Some(false), None, None]
+            [Some(true), Some(true), Some(false), None]
         );
-        let c = checks_for(Some("box_proof_refused:tcb_out_of_date"));
+        let c = checks_for(Some("box_proof_refused:card_mismatch"));
         assert_eq!(c[3].ok, Some(false));
         assert!(checks_for(None).iter().all(|c| c.ok == Some(true)));
     }
@@ -1164,10 +1231,10 @@ mod tests {
         }
         let c = checks_for(Some("box_proof_refused:bad_box_signature"));
         assert_eq!(c[1].ok, Some(false));
-        // A operator-attested box never shows the hardware or firmware check as passed.
+        // An operator-attested box never shows the hardware or software check as passed.
         let s = operator_attested_checks();
         assert_eq!(s[0].ok, None);
-        assert_eq!(s[3].ok, None);
+        assert_eq!(s[2].ok, None);
     }
 
     #[test]

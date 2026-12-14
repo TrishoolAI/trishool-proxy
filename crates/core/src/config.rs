@@ -12,12 +12,13 @@
 //! | `TRISHOOL_ALLOW_NETWORK_ACCESS=1` | allow a non-loopback bind |
 //! | `TRISHOOL_CLIENT_HOSTS` | extra Host values, comma-separated |
 //! | `TRISHOOL_E2E_HINT=0` | no prefix hint |
-//! | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL |
+//! | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL: on this machine (`http://localhost`, `127.0.0.1`, `::1`), or another machine over `https://` with a pin; anything else stops start-up |
+//! | `TRISHOOL_E2E_VERIFIER_PIN` | SHA-256 (hex) of the verifier certificate's public key (SPKI); required for a verifier on another machine |
 //! | `TRISHOOL_OPERATOR_KEY` | the platform's operator key, pinned (operator-attested boxes need it) |
 //! | `TRISHOOL_PLATFORM_URL` | where operator cards are served (default: the gateway URL) |
 //! | `TRISHOOL_BOX_TRUST` | `all` (default), `tee_only` or `non_tee_only`; anything else refuses every box |
 //! | `TRISHOOL_TEE_ONLY=1` | older alias for `TRISHOOL_BOX_TRUST=tee_only`; disagreeing with it refuses every box |
-//! | `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID`, `_KEY_PROVIDER_ID`, `_TCB_STATUSES`, `_TEE_VARIANTS` | approved release (same names as the platform's Python proxy) |
+//! | `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID`, `_KEY_PROVIDER_ID`, `_TEE_VARIANTS` | approved release (same names as the platform's Python proxy) |
 
 use std::path::{Path, PathBuf};
 
@@ -112,6 +113,7 @@ pub fn load_settings(paths: &Paths) -> anyhow::Result<Settings> {
     };
     fold_legacy_tee_only(&mut settings);
     apply_env(&mut settings);
+    check_verifier(&settings.verifier_url, &settings.verifier_pin)?;
     Ok(settings)
 }
 
@@ -211,6 +213,9 @@ pub fn apply_env(s: &mut Settings) {
     if let Some(v) = env("TRISHOOL_E2E_VERIFIER") {
         s.verifier_url = v;
     }
+    if let Some(v) = env("TRISHOOL_E2E_VERIFIER_PIN") {
+        s.verifier_pin = v.trim().to_owned();
+    }
     if let Some(v) = env("TRISHOOL_OPERATOR_KEY") {
         s.operator_key = v.trim().to_owned();
     }
@@ -240,11 +245,40 @@ pub fn apply_env(s: &mut Settings) {
     if let Some(v) = env("TRISHOOL_ADMISSION_KEY_PROVIDER_ID") {
         r.key_provider_id = v;
     }
-    if let Some(v) = env("TRISHOOL_ADMISSION_TCB_STATUSES") {
-        r.tcb_statuses = list(&v);
-    }
     if let Some(v) = env("TRISHOOL_ADMISSION_TEE_VARIANTS") {
         r.tee_variants = list(&v);
+    }
+}
+
+/// The dstack verifier's answer is trusted as is, so it must come from this machine, or from
+/// another machine over https pinned to its key (`TRISHOOL_E2E_VERIFIER_PIN`, see
+/// [`crate::verifier_pin`]). Plain http, or unpinned https, to another host could be answered by
+/// anyone on the way. A pin, when set, must be well formed and is always enforced on https.
+pub fn check_verifier(url: &str, pin: &str) -> anyhow::Result<()> {
+    let refuse = || {
+        anyhow::anyhow!(
+            "TRISHOOL_E2E_VERIFIER must be on this machine (http://localhost…) or use https pinned with TRISHOOL_E2E_VERIFIER_PIN; got {url:?}"
+        )
+    };
+    let pinned = !pin.trim().is_empty();
+    if pinned {
+        crate::verifier_pin::parse_pin(pin)?;
+    }
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| refuse())?;
+    let host = parsed.host_str().unwrap_or_default();
+    let on_this_machine = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match parsed.scheme() {
+        "http" | "https" if on_this_machine => Ok(()),
+        "https" if !host.is_empty() && pinned => Ok(()),
+        "https" if !host.is_empty() => Err(anyhow::anyhow!(
+            "TRISHOOL_E2E_VERIFIER is on another machine ({host}), so TRISHOOL_E2E_VERIFIER_PIN must be set to the SHA-256 of its certificate's public key (SPKI)"
+        )),
+        _ => Err(refuse()),
     }
 }
 
@@ -280,7 +314,111 @@ mod tests {
         assert!(release_configured(&s));
         assert_eq!(s.release.key_provider_id, crate::types::TRISHOOL_KMS_ID);
         assert!(s.release.os_image_hash.is_empty() && s.release.compose_hashes.is_empty());
-        assert!(s.release.app_id.is_empty() && s.release.tcb_statuses.is_empty());
+        assert!(s.release.app_id.is_empty());
+    }
+
+    const PIN: &str = "abababababababababababababababababababababababababababababababab";
+
+    #[test]
+    fn the_verifier_may_be_on_this_machine_without_a_pin() {
+        for url in [
+            "http://localhost:8080",
+            "http://LOCALHOST:8080/",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost",
+            "https://localhost:8443",
+        ] {
+            check_verifier(url, "").unwrap_or_else(|e| panic!("{url}: {e}"));
+            check_verifier(url, PIN).unwrap_or_else(|e| panic!("{url} pinned: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_verifier_on_another_machine_needs_pinned_https() {
+        for url in ["https://verifier.example.com", "https://10.0.0.5:8443/"] {
+            check_verifier(url, PIN).unwrap_or_else(|e| panic!("{url}: {e}"));
+            let e = check_verifier(url, "").expect_err(url).to_string();
+            assert!(
+                e.contains("TRISHOOL_E2E_VERIFIER_PIN must be set"),
+                "{url}: {e}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_pin_is_refused_even_on_this_machine() {
+        let e = check_verifier("http://localhost:8080", "not-hex")
+            .expect_err("bad pin")
+            .to_string();
+        assert!(e.contains("TRISHOOL_E2E_VERIFIER_PIN"), "{e}");
+    }
+
+    #[test]
+    fn a_plain_http_verifier_on_another_host_is_refused_even_with_a_pin() {
+        for url in [
+            "http://verifier.example.com:8080",
+            "http://10.0.0.5:8080",
+            "http://192.168.1.2",
+            "http://localhost.example.com:8080",
+            "http://[2001:db8::1]:8080",
+            "http://0.0.0.0:8080",
+            "ftp://localhost/",
+            "localhost:8080",
+            "not a url",
+            "",
+        ] {
+            for pin in ["", PIN] {
+                let e = check_verifier(url, pin).expect_err(url).to_string();
+                assert!(
+                    e.contains("TRISHOOL_E2E_VERIFIER must be on this machine")
+                        && e.contains("https"),
+                    "{url}: {e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn start_up_stops_on_a_remote_verifier_that_is_not_pinned_https() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::isolated(dir.path().to_path_buf());
+        for url in [
+            "http://verifier.example.com:8080",
+            "https://verifier.example.com",
+        ] {
+            let s = Settings {
+                verifier_url: url.into(),
+                ..Settings::default()
+            };
+            save_settings(&paths, &s).unwrap();
+
+            let e = load_settings(&paths).expect_err(url).to_string();
+
+            assert!(e.contains("TRISHOOL_E2E_VERIFIER"), "{url}: {e}");
+        }
+        let pinned = Settings {
+            verifier_url: "https://verifier.example.com".into(),
+            verifier_pin: "ab".repeat(32),
+            ..Settings::default()
+        };
+        save_settings(&paths, &pinned).unwrap();
+        assert_eq!(load_settings(&paths).unwrap().verifier_pin, "ab".repeat(32));
+    }
+
+    #[test]
+    fn an_old_settings_file_with_firmware_statuses_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::isolated(dir.path().to_path_buf());
+        let s = Settings::default();
+        save_settings(&paths, &s).unwrap();
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        let text = text.replace("[release]", "[release]\ntcb_statuses = [\"UpToDate\"]");
+        std::fs::write(paths.settings_file(), text).unwrap();
+
+        let loaded = load_settings(&paths).expect("loads");
+
+        assert_eq!(loaded.release, s.release);
     }
 
     #[test]

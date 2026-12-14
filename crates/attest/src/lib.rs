@@ -4,7 +4,7 @@
 //! The box answers `/attest` for the customer's own nonce. The binding is the ACI statement
 //! `{keyset_digest, nonce, purpose}`: report_data is its SHA-256 then 32 zero bytes, and the GPU
 //! nonce is the same SHA-256. The CPU proof goes through dstack-verifier ([`CpuVerifier`]) with
-//! the platform's join-check rules (OS image, compose, app id, our dstack-kms, TCB), on any TDX
+//! the platform's join-check rules (OS image, compose, app id, our dstack-kms), on any TDX
 //! host; the TDX quote inside that attestation is then read here, refusing a debug TD. The GPUs: a box built after 7 Dec 2026 sends `gpu` as "" and is proven by dstack's boot
 //! record inside the `attestation` body, checked against the measured RTMR3 event; an older
 //! box's GPU evidence goes through NVIDIA NRAS ([`GpuVerifier`]). A box with no GPU (no evidence
@@ -63,9 +63,6 @@ pub struct ApprovedRelease {
     /// dstack-verifier `tee_variant`s accepted. Empty = any TDX host (`dstack-…tdx`).
     #[serde(default)]
     pub tee_variants: Vec<String>,
-    /// TCB statuses accepted. Empty = any (still shown).
-    #[serde(default)]
-    pub tcb_statuses: Vec<String>,
 }
 
 /// A refusal: `code` is the machine word (e.g. `card_expired`, `wrong_compose`).

@@ -42,7 +42,6 @@ fn release() -> ApprovedRelease {
         app_id: "a1".repeat(20),
         key_provider_id: "ee".repeat(33),
         tee_variants: vec![],
-        tcb_statuses: vec!["UpToDate".into()],
     }
 }
 
@@ -1392,10 +1391,10 @@ async fn a_operator_attested_box_is_proven_by_its_operator_card_and_shown_as_not
     assert!(!v.tee);
     assert_eq!(v.trust, "operator-attested (proved by operator)");
     assert_eq!(v.summary, "Operator-attested (proved by operator)");
-    // The hardware and firmware checks are not applicable, never passed.
+    // The hardware check is not applicable, never passed; the proxy states no firmware.
+    assert_eq!(v.checks.len(), 4);
     assert_eq!(v.checks[0].ok, None);
     assert!(v.checks[0].detail.starts_with("Not applicable"));
-    assert_eq!(v.checks[3].ok, None);
     assert_eq!(gw.cards.load(Ordering::SeqCst), 1);
 
     let r = p.chat(false).await;
