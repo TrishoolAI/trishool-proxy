@@ -768,8 +768,11 @@ impl Service {
                         .trim_end_matches('/')
                         .to_owned()
                 },
-                operator_key: Some(settings.operator_key.trim().to_owned())
-                    .filter(|k| !k.is_empty()),
+                operator_key: Some(crate::types::operator_key_for(
+                    &settings.gateway_url,
+                    &settings.operator_key,
+                ))
+                .filter(|k| !k.is_empty()),
                 box_trust: crate::types::BoxTrust::parse(&settings.box_trust),
             },
             i.client.clone(),
