@@ -3931,3 +3931,17 @@ async fn rollout_both_published_is_served_and_marked_ok_in_both_modes() {
         assert_eq!(served_boxes(&gw), vec!["box-b".to_string()]);
     }
 }
+
+#[tokio::test]
+async fn off_verify_again_still_reports_a_failed_box_as_failed() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-x".into()];
+    lock(&gw.compose_of).insert("box-x".into(), "0d".repeat(32));
+    let p = enforcement(&url, pinned_a, "off").await;
+    let got = p.svc.probe().await;
+    assert!(
+        got.is_err() || !got.unwrap().ok,
+        "doctor never calls a failed box proven"
+    );
+    assert!(lock(&gw.sends).is_empty(), "a probe sends nothing");
+}
