@@ -57,7 +57,6 @@ const OTHER_FIELDS: [&str; 17] = [
 /// Fields a receipt may leave out: `cache` (boxes from 7 Dec) and `weights_root` (Hugging Face).
 const OPTIONAL: [&str; 2] = ["cache", "weights_root"];
 const CACHE_SCOPES: [&str; 3] = ["account", "account_and_customer", "none"];
-const UP_TO_DATE: &str = "UpToDate";
 
 pub const STEPS: [(&str, &str); 14] = [
     ("format", "Format"),
@@ -326,13 +325,14 @@ fn quote_step(a: &Attested, served: &Map<String, Value>) -> Outcome {
             "The box's TDX quote says debug mode is on.".into(),
         );
     }
-    if a.tcb_status.as_deref() != Some(UP_TO_DATE) {
-        let status = a.tcb_status.as_deref().unwrap_or("None");
+    // Intel firmware is information, never a failure (VarKrishin, 22 Dec, "align receipts too"):
+    // the status is noted, as the platform's check and trishool-verify print it.
+    let Some(tcb) = a.tcb_status.as_deref() else {
         return (
             Status::Failed,
-            format!("The box's TCB status is {status}, not {UP_TO_DATE}."),
+            "The box's kept quote has no TCB status.".into(),
         );
-    }
+    };
     let verifier = a
         .verifier
         .as_deref()
@@ -340,7 +340,7 @@ fn quote_step(a: &Attested, served: &Map<String, Value>) -> Outcome {
         .unwrap_or("dstack-verifier");
     (
         Status::Passed,
-        format!("Quote valid ({verifier}); TCB {UP_TO_DATE}; debug off."),
+        format!("Quote valid ({verifier}); TCB {tcb}; debug off."),
     )
 }
 

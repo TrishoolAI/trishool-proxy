@@ -487,7 +487,16 @@ fn a_box_proof_that_falls_short_fails_its_check() {
         ),
         (
             Attested {
+                tcb_status: None,
+                ..proven()
+            },
+            f7.clone(),
+            "quote",
+        ),
+        (
+            Attested {
                 tcb_status: Some("OutOfDate".into()),
+                debug_td: Some(true),
                 ..proven()
             },
             f7.clone(),
@@ -513,6 +522,32 @@ fn a_box_proof_that_falls_short_fails_its_check() {
             &allowed,
         );
         assert_eq!(status(&results, step), "failed", "{step}");
+    }
+}
+
+// VarKrishin, 22 Dec ("align receipts too"): Intel firmware is information. A valid quote with debug
+// off passes whatever its TCB status, and the detail names it, as the platform's check does.
+#[test]
+fn firmware_status_is_noted_never_a_failure() {
+    let allowed = ["f7".repeat(32)];
+    for tcb in ["OutOfDate", "ConfigurationNeeded", "SWHardeningNeeded"] {
+        let proof = Attested {
+            tcb_status: Some(tcb.into()),
+            ..proven()
+        };
+        let results = v2::check(
+            &honest(),
+            Some(&proof),
+            Some(&release()),
+            None,
+            &Mine::default(),
+            &allowed,
+        );
+        assert_eq!(status(&results, "quote"), "passed", "{tcb}");
+        assert_eq!(
+            detail(&results, "quote"),
+            format!("Quote valid (dstack-verifier 0.6.6 + NVIDIA NRAS v3); TCB {tcb}; debug off.")
+        );
     }
 }
 
