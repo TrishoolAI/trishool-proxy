@@ -134,14 +134,21 @@ the SHA-256 of exactly what was sealed, to compare with the receipt's `req_sha25
 themselves are never kept or shown (they hold the hint key).
 
 **Admission.** Default: follow Trishool's approved releases through the KMS check above (nothing
-to set). Optional pinning on top: `TRISHOOL_ADMISSION_COMPOSE_HASHES` (and `_OS_IMAGE_HASH`,
+to set), and Trishool's published list (`GET /v1/public/attestations`, read at most once a minute):
+a TEE box's compose hash must be listed and not retired, with the listed OS image where one is
+given (`box_proof_refused:release_not_published` / `release_retired` / `release_os_mismatch`).
+A box whose release is retired after it was proven stops being used at its next request. If the
+list can't be read, new boxes get `503 release_list_unavailable`; boxes already proven keep
+serving. Optional pinning on top: `TRISHOOL_ADMISSION_COMPOSE_HASHES` (and `_OS_IMAGE_HASH`,
 `_APP_ID`), comma-separated; a box outside the pin is refused.
 
 **On failure.** Nothing is ever sent unsealed. A box that fails its proof gets nothing and the
 next box the gateway offers is tried; only if every offered box fails does the request answer 502
 `box_proof_refused:<reason>`. dstack-verifier or NRAS unreachable: 503
 `dstack_verifier_unavailable` / `nras_unavailable` (boxes already proven keep serving).
-Not protected (bad key, gateway down): 503 `not_protected`. Errors are JSON
+API key refused by the gateway (at start or later): 503 `key_refused`. Other not-protected
+states (gateway down at start, release not configured): 503 `not_protected`. `/v1/messages`
+errors use Anthropic's shape with the same `code` inside `error`. Errors are JSON
 `{"error": {"code", "message"}}`; a broken stream ends with an `error` event.
 
 **Health and logs.** `GET /health` (no token): `protected`, and in reseller mode the counts since
