@@ -255,6 +255,12 @@ pub struct Settings {
     /// on each start.
     #[serde(skip)]
     pub reseller: bool,
+    /// Testing mode: proof enforcement OFF (`TRISHOOL_PROOF_ENFORCE=off` or
+    /// `serve --proof-enforce off`; only the exact word `off` turns it off). Every check still
+    /// runs; a box that fails its proof is logged and sent to anyway, and the answer says so.
+    /// Never saved (false = enforced, so a settings file can't switch it off).
+    #[serde(skip)]
+    pub proof_not_enforced: bool,
 }
 
 impl Default for Settings {
@@ -286,6 +292,7 @@ impl Default for Settings {
             appearance: "system".into(),
             notifications: true,
             reseller: false,
+            proof_not_enforced: false,
         }
     }
 }

@@ -104,6 +104,18 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
             "The proof didn't answer this app's challenge, so it could be a replay.",
         ),
         "card_expired" => (1, "The hardware's proof has expired."),
+        "release_retired" => (
+            2,
+            "The software it runs is a release Trishool has retired (taken off its published list).",
+        ),
+        "release_not_published" => (
+            2,
+            "The software it runs is not on Trishool's published list of releases.",
+        ),
+        "release_os_mismatch" => (
+            2,
+            "Its OS image differs from the one Trishool published for its release.",
+        ),
         "wrong_compose" | "wrong_os_image" | "wrong_app_id" | "wrong_key_provider" => (
             2,
             "The software it runs is not a release Trishool published.",
@@ -137,7 +149,7 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
         ),
         "operator_key_unset" | "operator_key_invalid" => (
             0,
-            "This box is vouched for by Trishool's operator, but no valid operator key is set on this computer.",
+            "This box needs a card signed by Trishool (an operator card, or a box card for a box on another KMS), but no valid Trishool operator key is set on this computer to check it.",
         ),
         "operator_card_unavailable" => (
             0,
@@ -377,6 +389,11 @@ impl Inner {
 
     pub fn protection(&self) -> Protection {
         lock(&self.status).protection
+    }
+
+    /// The code of the problem that keeps protection off, if any (e.g. `key_refused`).
+    pub fn problem_code(&self) -> Option<String> {
+        lock(&self.status).problem.as_ref().map(|p| p.code.clone())
     }
 
     pub fn engine(&self) -> Option<Arc<Engine>> {
@@ -817,6 +834,7 @@ impl Service {
                 ))
                 .filter(|k| !k.is_empty()),
                 box_trust: crate::types::BoxTrust::parse(&settings.box_trust),
+                enforce: !settings.proof_not_enforced,
             },
             i.client.clone(),
         );
@@ -827,6 +845,11 @@ impl Service {
         // The gateway answers with this key: that is all "on" needs. Which model and which box
         // are each request's business.
         i.models(true).await.map_err(|p| (p, None))?;
+        if !engine.cfg.enforce {
+            tracing::warn!(
+                "PROOF ENFORCEMENT OFF: TESTING ONLY. Boxes that fail their proof are still checked, logged and SENT TO; answers are marked x-trishool-proof: not-enforced:<code>. Unset TRISHOOL_PROOF_ENFORCE for production."
+            );
+        }
         if let Ok(mut e) = i.engine.write() {
             *e = Some(engine);
         }
@@ -1202,6 +1225,7 @@ mod tests {
             }),
             proven_at_ms: 1,
             trust: Trust::Tee,
+            not_enforced: None,
         }
     }
 
