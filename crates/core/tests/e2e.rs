@@ -142,6 +142,8 @@ struct Gw {
     list_status: Mutex<Option<u16>>,
     /// Published-list fetches.
     list_fetches: AtomicUsize,
+    /// Per box: the byte its quote's MRTD is filled with (another OS build); default 0.
+    mrtd_of: Mutex<std::collections::HashMap<String, u8>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -183,6 +185,7 @@ impl Gw {
         m["quote_invalid"] = json!(lock(&self.quote_invalid).contains(id));
         m["wrong_report"] = json!(lock(&self.wrong_report).contains(id));
         m["verifier_down"] = json!(self.verifier_down.load(Ordering::SeqCst));
+        m["mrtd_byte"] = json!(lock(&self.mrtd_of).get(id).copied().unwrap_or(0));
         m
     }
 
@@ -616,8 +619,12 @@ async fn gw_published(State(gw): State<Arc<Gw>>) -> Response {
         .into_response()
 }
 
+/// A published release: its compose, and the OS measurements (MRTD, RTMR0..2) the fake quote
+/// carries (48 zero bytes each, unless a test changes a box's MRTD).
 fn reference(compose: &str, state: &str) -> Value {
+    let zeros = "00".repeat(48);
     json!({"compose_hash": compose, "os_image_hash": OS_IMAGE, "state": state, "name": format!("rel-{}", &compose[..4]),
+        "mrtd": zeros, "rtmr0": zeros, "rtmr1": zeros, "rtmr2": zeros,
         "retired_at": if state == "retired" { json!("2026-12-22T00:00:00Z") } else { Value::Null }})
 }
 
@@ -657,6 +664,9 @@ fn fake_attestation(
     quote[0..2].copy_from_slice(&4u16.to_le_bytes());
     quote[4..8].copy_from_slice(&0x81u32.to_le_bytes());
     quote[568..600].copy_from_slice(&binding(&statement(keyset_digest, nonce)));
+    // MRTD: the TD report body's bytes 136..184 (after the 48-byte v4 header).
+    let mrtd = measured["mrtd_byte"].as_u64().unwrap_or(0) as u8;
+    quote[48 + 136..48 + 184].fill(mrtd);
     let variant = if phala_cpu {
         "dstack-tdx"
     } else {
@@ -3419,11 +3429,13 @@ async fn scen_e_a_release_not_on_the_published_list_is_refused() {
     assert!(lock(&gw.sends).is_empty());
 }
 
+/// The OS is compared as trishool-verify compares it: MRTD and RTMR0..2 from the verified quote
+/// against the published values (not dstack's OS image hash).
 #[tokio::test]
 async fn scen_e_an_os_other_than_the_published_one_is_refused() {
     let (gw, url) = gateway().await;
     *lock(&gw.offer) = vec!["box-r".into()];
-    lock(&gw.os_of).insert("box-r".into(), "0e".repeat(32));
+    lock(&gw.mrtd_of).insert("box-r".into(), 0x5a);
     let p = protected(&url, partner).await;
     refused_with(
         p.chat(false).await,
@@ -3432,6 +3444,34 @@ async fn scen_e_an_os_other_than_the_published_one_is_refused() {
     )
     .await;
     assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn scen_e_a_release_published_without_its_os_measurements_is_refused() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    for r in lock(&gw.references).iter_mut() {
+        r["mrtd"] = Value::Null;
+    }
+    let p = protected(&url, partner).await;
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:release_os_not_published",
+    )
+    .await;
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn scen_e_dstacks_os_image_hash_alone_is_not_the_release_os_rule() {
+    // Same MRTD/RTMR0..2 as published, another os_image_hash: the release rule passes (as in
+    // trishool-verify); only a customer's own OS pin would refuse it.
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    lock(&gw.os_of).insert("box-r".into(), "0e".repeat(32));
+    let p = protected(&url, partner).await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-r");
 }
 
 /// Retired while its proof is kept: the next request re-reads the list (cached ≤ 60 s) and

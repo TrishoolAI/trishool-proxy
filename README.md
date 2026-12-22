@@ -135,8 +135,10 @@ themselves are never kept or shown (they hold the hint key).
 
 **Admission.** Default: follow Trishool's approved releases through the KMS check above (nothing
 to set), and Trishool's published list (`GET /v1/public/attestations`, read at most once a minute):
-a TEE box's compose hash must be listed and not retired, with the listed OS image where one is
-given (`box_proof_refused:release_not_published` / `release_retired` / `release_os_mismatch`).
+a TEE box's compose hash must be listed and not retired, and the OS measurements in its verified
+quote (MRTD, RTMR0-2) must equal a current entry's — the same rule as `trishool-verify`
+(`box_proof_refused:release_not_published` / `release_retired` / `release_os_not_published` /
+`release_os_mismatch`).
 A box whose release is retired after it was proven stops being used at its next request. If the
 list can't be read, new boxes get `503 release_list_unavailable`; boxes already proven keep
 serving. Optional pinning on top: `TRISHOOL_ADMISSION_COMPOSE_HASHES` (and `_OS_IMAGE_HASH`,
@@ -218,7 +220,9 @@ The client names only a model. The proxy asks the gateway which boxes serve it (
 fetches the first box's proof, checks it here, and seals the request to that box's key. If the
 box fails its proof (for example a canary on a release that isn't published yet), nothing is
 sealed to it and the next box on the gateway's list is tried (up to 3). Only when every offered
-box fails does the client see `502 box_proof_refused:<code>`. A checker outage
+box fails does the client see `502 box_proof_refused:<code>`. A box that failed its proof is
+skipped for 30 s, then proved again, so a refused canary costs one proof, not one per request
+(outages are never remembered; testing mode remembers nothing). A checker outage
 (`dstack_verifier_unavailable`, `nras_unavailable`) is a `503`, retried once; boxes already
 proven keep serving.
 

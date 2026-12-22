@@ -114,7 +114,11 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
         ),
         "release_os_mismatch" => (
             2,
-            "Its OS image differs from the one Trishool published for its release.",
+            "Its OS measurements (MRTD, RTMR0-2) differ from the ones Trishool published for its release.",
+        ),
+        "release_os_not_published" => (
+            2,
+            "Trishool hasn't published the OS measurements (MRTD, RTMR0-2) for its release, so its OS can't be checked.",
         ),
         "wrong_compose" | "wrong_os_image" | "wrong_app_id" | "wrong_key_provider" => (
             2,
