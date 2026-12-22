@@ -12,11 +12,15 @@ use serde_json::{Map, Value, json};
 
 use crate::server::Piece;
 
-pub fn error(status: u16, kind: &str, message: &str) -> Response {
+/// Anthropic's error shape, with the proxy's own `code` kept (the same codes as the OpenAI
+/// routes), so a client can match on it whichever route it uses.
+pub fn error(status: u16, kind: &str, code: &str, message: &str) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     (
         status,
-        axum::Json(json!({"type": "error", "error": {"type": kind, "message": message}})),
+        axum::Json(
+            json!({"type": "error", "error": {"type": kind, "code": code, "message": message}}),
+        ),
     )
         .into_response()
 }
@@ -225,7 +229,7 @@ fn sse_response(stream: impl Stream<Item = Bytes> + Send + 'static) -> Response 
         .body(Body::from_stream(
             stream.map(Ok::<_, std::convert::Infallible>),
         ))
-        .unwrap_or_else(|_| error(500, "api_error", "internal"))
+        .unwrap_or_else(|_| error(500, "api_error", "internal", "internal"))
 }
 
 /// A finished Messages response replayed as its event stream.
@@ -292,7 +296,7 @@ pub fn stream_response(
                 "usage": {"input_tokens": u.get("prompt_tokens").cloned().unwrap_or(json!(0)), "output_tokens": u.get("completion_tokens").cloned().unwrap_or(json!(0))}})),
             event("message_stop", &json!({"type": "message_stop"})),
         ],
-        Piece::Failed(code) => vec![event("error", &json!({"type": "error", "error": {"type": "api_error", "message": crate::server::plain(&code)}}))],
+        Piece::Failed(code) => vec![event("error", &json!({"type": "error", "error": {"type": "api_error", "code": code, "message": crate::server::plain(&code)}}))],
     });
     sse_response(head.chain(body.flat_map(futures_util::stream::iter)))
 }

@@ -136,6 +136,12 @@ struct Gw {
     down: AtomicBool,
     /// Boxes whose keyset card names no sealing key.
     card_no_key: Mutex<HashSet<String>>,
+    /// `GET /v1/public/attestations` `references[]` (release A, `c0…`, live by default).
+    references: Mutex<Vec<Value>>,
+    /// The published list answers this status instead.
+    list_status: Mutex<Option<u16>>,
+    /// Published-list fetches.
+    list_fetches: AtomicUsize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -599,9 +605,26 @@ async fn gw_box_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> Respo
     axum::Json(card).into_response()
 }
 
+/// `GET /v1/public/attestations`: the platform's published releases (public, no key).
+async fn gw_published(State(gw): State<Arc<Gw>>) -> Response {
+    gw.list_fetches.fetch_add(1, Ordering::SeqCst);
+    if let Some(status) = *lock(&gw.list_status) {
+        return gw_error(status, "list_failed");
+    }
+    let references = lock(&gw.references).clone();
+    axum::Json(json!({"boxes": [], "references": references, "models": [], "engines": []}))
+        .into_response()
+}
+
+fn reference(compose: &str, state: &str) -> Value {
+    json!({"compose_hash": compose, "os_image_hash": OS_IMAGE, "state": state, "name": format!("rel-{}", &compose[..4]),
+        "retired_at": if state == "retired" { json!("2026-12-22T00:00:00Z") } else { Value::Null }})
+}
+
 async fn gateway() -> (Arc<Gw>, String) {
     let gw = Arc::new(Gw::default());
     *lock(&gw.offer) = vec!["box-a1".into(), "box-b2".into()];
+    *lock(&gw.references) = vec![reference(&"c0".repeat(32), "live")];
     let app = Router::new()
         .route("/v1/models", get(gw_models))
         .route("/v1/e2e/route", post(gw_route))
@@ -609,6 +632,7 @@ async fn gateway() -> (Arc<Gw>, String) {
         .route("/v1/e2e/chat/completions", post(gw_chat))
         .route("/v1/public/operator-cards/{id}", get(gw_operator_card))
         .route("/v1/public/box-cards/{id}", get(gw_box_card))
+        .route("/v1/public/attestations", get(gw_published))
         .route("/v1/attestations/{id}", get(gw_attestation))
         .with_state(gw.clone());
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1579,7 +1603,9 @@ async fn without_a_pinned_operator_key_a_operator_attested_box_is_refused() {
     .await;
     let v = p.svc.verification().unwrap();
     assert!(
-        v.checks[0].detail.contains("no valid operator key"),
+        v.checks[0]
+            .detail
+            .contains("no valid Trishool operator key"),
         "{}",
         v.checks[0].detail
     );
@@ -3132,6 +3158,7 @@ fn partner(s: &mut Settings) {
 /// box-a on release A (our KMS), the canary box-b on release B, offered in this order.
 fn rollout(gw: &Gw, offer: &[&str]) {
     lock(&gw.compose_of).insert("box-b".into(), RELEASE_B.into());
+    lock(&gw.references).push(reference(RELEASE_B, "upcoming"));
     *lock(&gw.offer) = offer.iter().map(|b| b.to_string()).collect();
 }
 
@@ -3359,31 +3386,171 @@ async fn scen_e_a_release_retired_under_a_kept_proof_is_dropped_at_its_next_proo
     assert_eq!(lock(&gw.sends).len(), sends);
 }
 
-/// (e) A retired release still running on a box that got its keys from OUR KMS: the proxy has
-/// no copy of the published list, so with no pins it is accepted (the KMS gave it keys at boot).
-/// Recorded as a finding, not a guarantee. A customer pin refuses it.
+/// (e) F3 fixed: a release retired on the published list, still running on a box that got its
+/// keys from OUR KMS, is refused (the same rule as trishool-verify), pinned or not.
 #[tokio::test]
-async fn scen_e_a_retired_release_on_our_kms_is_only_refused_when_pinned() {
+async fn scen_e_a_retired_release_on_our_kms_is_refused_by_the_published_list() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    lock(&gw.compose_of).insert("box-r".into(), "0d".repeat(32));
+    lock(&gw.references).push(reference(&"0d".repeat(32), "retired"));
+    let p = protected(&url, partner).await;
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:release_retired",
+    )
+    .await;
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn scen_e_a_release_not_on_the_published_list_is_refused() {
     let (gw, url) = gateway().await;
     *lock(&gw.offer) = vec!["box-r".into()];
     lock(&gw.compose_of).insert("box-r".into(), "0d".repeat(32));
     let p = protected(&url, partner).await;
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:release_not_published",
+    )
+    .await;
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn scen_e_an_os_other_than_the_published_one_is_refused() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    lock(&gw.os_of).insert("box-r".into(), "0e".repeat(32));
+    let p = protected(&url, partner).await;
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:release_os_mismatch",
+    )
+    .await;
+    assert!(lock(&gw.sends).is_empty());
+}
+
+/// Retired while its proof is kept: the next request re-reads the list (cached ≤ 60 s) and
+/// stops using the box.
+#[tokio::test]
+async fn scen_e_a_release_retired_under_a_kept_proof_on_our_kms_stops_being_used() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    let p = protected(&url, partner).await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a1");
+    *lock(&gw.references) = vec![reference(&"c0".repeat(32), "retired")];
+    p.svc.inner().engine().unwrap().forget_published_list();
+    let sends = lock(&gw.sends).len();
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:release_retired",
+    )
+    .await;
+    assert_eq!(lock(&gw.sends).len(), sends);
+}
+
+#[tokio::test]
+async fn scen_e_the_published_list_is_read_once_a_minute_not_per_request() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, partner).await;
+    for n in 0..5 {
+        assert_eq!(served_by(&p, &gw, false, &format!("c-{n}")).await, "box-a1");
+    }
+    assert_eq!(gw.list_fetches.load(Ordering::SeqCst), 1);
+}
+
+/// The published list can't be read: a box not yet proven can't be admitted (503, an outage,
+/// never waived); a box already proven keeps serving.
+#[tokio::test]
+async fn scen_g_published_list_down_is_a_503_for_new_boxes_and_recovers() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    let p = protected(&url, partner).await;
+    *lock(&gw.list_status) = Some(503);
+    refused_with(p.chat(false).await, 503, "release_list_unavailable").await;
+    assert!(lock(&gw.sends).is_empty());
+    *lock(&gw.list_status) = None;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a1");
+    *lock(&gw.list_status) = Some(503);
+    p.svc.inner().engine().unwrap().forget_published_list();
     assert_eq!(
         served_by(&p, &gw, false, "c-1").await,
-        "box-r",
-        "FINDING: accepted"
+        "box-a1",
+        "proven box keeps serving"
     );
+}
 
+#[tokio::test]
+async fn off_a_retired_release_is_sent_and_marked_not_enforced() {
     let (gw, url) = gateway().await;
     *lock(&gw.offer) = vec!["box-r".into()];
     lock(&gw.compose_of).insert("box-r".into(), "0d".repeat(32));
-    let p = protected(&url, |s| {
-        partner(s);
-        s.release.compose_hashes = vec!["c0".repeat(32)];
-    })
-    .await;
-    refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
-    assert!(lock(&gw.sends).is_empty());
+    lock(&gw.references).push(reference(&"0d".repeat(32), "retired"));
+    let p = enforcement(&url, partner, "off").await;
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(proof_header(&r), "not-enforced:release_retired");
+}
+
+// ---------------------------------------------------------------- error-code audit (22 Dec)
+
+#[tokio::test]
+async fn anthropic_errors_keep_the_code() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-x".into()];
+    lock(&gw.compose_of).insert("box-x".into(), "0d".repeat(32));
+    let p = protected(&url, pinned_a).await;
+    let ask = |salt: Option<&str>| {
+        let mut req = p
+            .http
+            .post(format!("{}/v1/messages", p.url))
+            .bearer_auth(&p.token)
+            .json(&json!({"model": "sealed-model", "max_tokens": 16,
+                "messages": [{"role": "user", "content": PROMPT}]}));
+        if let Some(s) = salt {
+            req = req.header("X-Trishool-Cache-Salt", s);
+        }
+        req.send()
+    };
+    let r = ask(None).await.unwrap();
+    assert_eq!(r.status(), 502);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["type"], "error");
+    assert_eq!(body["error"]["type"], "api_error");
+    assert_eq!(body["error"]["code"], "box_proof_refused:wrong_compose");
+    let r = ask(Some("bad salt!")).await.unwrap();
+    assert_eq!(r.status(), 400);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "invalid_cache_salt");
+}
+
+#[tokio::test]
+async fn a_refused_api_key_is_503_key_refused_not_not_protected() {
+    let (_gw, url) = gateway().await;
+    let p = proxy(&url, |_| {}).await;
+    p.svc
+        .inner()
+        .secrets
+        .update(|x| x.api_key = Some("tri-wrong-key-0123456789abcdef".into()))
+        .unwrap();
+    let snap = p.svc.start().await;
+    assert_eq!(snap.problem.unwrap().code, "key_refused");
+    refused_with(p.chat(false).await, 503, "key_refused").await;
+}
+
+#[tokio::test]
+async fn a_key_revoked_mid_session_is_503_key_refused() {
+    for code in ["invalid_api_key", "unauthorized"] {
+        let (gw, url) = gateway().await;
+        let p = protected(&url, partner).await;
+        *lock(&gw.route_fails) = Some((401, code.into()));
+        refused_with(p.chat(false).await, 503, "key_refused").await;
+    }
 }
 
 /// (f) Each bad proof is refused with its own code and nothing is sent.

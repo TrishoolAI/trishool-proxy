@@ -145,13 +145,18 @@ pub fn plain(code: &str) -> String {
         "upstream_unreachable" => "The Trishool gateway can't be reached.",
         "sealed_send_timeout" => "The request took longer than 100 seconds.",
         "box_proof_refused" => "A box failed its proof, so nothing was sent to it.",
+        "key_refused" => {
+            "The gateway refused this proxy's Trishool API key. Nothing was sent. Put a valid key on the proxy (TRISHOOL_API_KEY or `trishool-proxy login`)."
+        }
+        "release_list_unavailable" => {
+            "Trishool's published release list can't be read, so a new box can't be admitted. Nothing was sent."
+        }
         "dstack_verifier_unavailable" => {
             "The hardware checker (dstack-verifier) can't be reached, so no box could be proven. Nothing was sent."
         }
         "nras_unavailable" => {
             "NVIDIA's GPU checker can't be reached, so no box could be proven. Nothing was sent."
         }
-        "receipt_failed" => "The answer's signed receipt didn't check out, so it was held back.",
         "no_sealed_answer" => "The box's answer wasn't a single sealed answer.",
         "sealed_stream_broken" => "The sealed answer stream broke or arrived out of order.",
         "invalid_request" => "The request body isn't a valid chat request.",
@@ -278,6 +283,10 @@ fn parse_body(bytes: &[u8]) -> Result<Map<String, Value>, Response> {
 
 fn engine_or_refuse(state: &Inner) -> Result<Arc<Engine>, Response> {
     if state.protection() != Protection::Protected {
+        // A refused API key is the proxy's own credential: its own code, not a generic 503.
+        if state.problem_code().as_deref() == Some("key_refused") {
+            return Err(error(503, "key_refused"));
+        }
         return Err(error(503, "not_protected"));
     }
     state.engine().ok_or_else(|| error(503, "not_protected"))
@@ -715,7 +724,9 @@ async fn messages(
     };
     let end_user = match end_user_salt(&headers) {
         Ok(u) => u,
-        Err(e) => return anthropic::error(e.status, "invalid_request_error", &plain(&e.code)),
+        Err(e) => {
+            return anthropic::error(e.status, "invalid_request_error", &e.code, &plain(&e.code));
+        }
     };
     let req = match parse_body(&bytes) {
         Ok(b) => Value::Object(b),
@@ -724,7 +735,7 @@ async fn messages(
     let wants_stream = req.get("stream") == Some(&Value::Bool(true));
     let (chat_body, has_tools) = match anthropic::to_chat(&req) {
         Ok(b) => b,
-        Err(e) => return anthropic::error(400, "invalid_request_error", &e),
+        Err(e) => return anthropic::error(400, "invalid_request_error", "invalid_request", &e),
     };
     // Sealed streams carry text only, so tool use goes whole and is replayed as a stream.
     let upstream_stream = wants_stream && !has_tools;
@@ -750,7 +761,7 @@ async fn messages(
         Ok(s) => s,
         Err(e) => {
             started.record(&state, None, None, Some(&e.code));
-            return anthropic::error(e.status, "api_error", &plain(&e.code));
+            return anthropic::error(e.status, "api_error", &e.code, &plain(&e.code));
         }
     };
     // The receipt id travels as a header, as on the OpenAI route.
@@ -770,7 +781,7 @@ async fn messages(
                     axum::Json(message).into_response()
                 }
             }
-            Err(e) => anthropic::error(e.status, "api_error", &plain(&e.code)),
+            Err(e) => anthropic::error(e.status, "api_error", &e.code, &plain(&e.code)),
         };
         return with_receipt_id(r, receipt_id.as_deref(), &sha, &proof);
     }
@@ -822,6 +833,14 @@ pub async fn bind(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn receipt_failed_is_gone_and_new_codes_have_words() {
+        assert_eq!(super::plain("receipt_failed"), "The request failed.");
+        assert!(super::plain("key_refused").contains("API key"));
+        assert!(super::plain("dstack_verifier_unavailable").contains("dstack-verifier"));
+        assert!(super::plain("release_list_unavailable").contains("release list"));
+    }
+
     use super::*;
 
     fn with_salt(values: &[&str]) -> HeaderMap {

@@ -9,6 +9,7 @@
 //! | Proof reuse | until the card's `not_after` − 60 s; one proof per box in flight, shared |
 //! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend on a fresh route, once per changed box, at most 3 resends (all sends stay under the 100 s cap) |
 //! | Next box | on `sealed_box_unavailable`: next on the list or the 409's `X-Trishool-Route`; on a refused proof (`box_proof_refused:*`, nothing sealed): next on the list; ≤ 3 boxes |
+//! | Release | a TEE box's compose must be on the published list (`/v1/public/attestations`, read ≤ once a minute), not retired, same OS image where listed; checked at proof and on each kept-proof use |
 //! | Checker down | `dstack_verifier_unavailable` / `nras_unavailable`: 503, retried once, kept proofs untouched |
 //! | Retry | once, on a fresh route, for 409/502/503/504 and `route_token_refused`; 1 s first on `no_capacity` |
 //! | Route token | sent as `X-Trishool-Route-Token`; renewed first if older than 6 s (it lives 10 s) |
@@ -83,6 +84,62 @@ impl std::fmt::Debug for Route {
             .field("ids", &self.ids)
             .field("token", &self.token.as_ref().map(|_| "<hidden>"))
             .finish()
+    }
+}
+
+/// How long the platform's published release list (`/v1/public/attestations`) is reused.
+pub const LIST_FRESH: Duration = Duration::from_secs(60);
+
+/// A TEE box's release must be on Trishool's published list (the same rule as trishool-verify):
+/// its compose hash listed and not retired, and, where the entry names an OS image, the same OS.
+/// `Err` is the refusal reason. Hex is compared lowercased, without `0x`.
+pub fn release_listed(
+    references: &[Value],
+    compose: &str,
+    os_image: &str,
+) -> Result<(), &'static str> {
+    let hex = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(|s| {
+                s.trim()
+                    .to_ascii_lowercase()
+                    .trim_start_matches("0x")
+                    .to_owned()
+            })
+            .unwrap_or_default()
+    };
+    let compose = compose.trim().to_ascii_lowercase();
+    let compose = compose.trim_start_matches("0x");
+    let os_image = os_image.trim().to_ascii_lowercase();
+    let os_image = os_image.trim_start_matches("0x");
+    if compose.is_empty() {
+        return Err("release_not_published");
+    }
+    let entries: Vec<&Value> = references
+        .iter()
+        .filter(|r| hex(r.get("compose_hash")) == compose)
+        .collect();
+    if entries.is_empty() {
+        return Err("release_not_published");
+    }
+    let current: Vec<&&Value> = entries
+        .iter()
+        .filter(|r| {
+            r.get("state").and_then(Value::as_str) != Some("retired")
+                && r.get("retired_at").is_none_or(Value::is_null)
+        })
+        .collect();
+    if current.is_empty() {
+        return Err("release_retired");
+    }
+    let os_ok = current.iter().any(|r| {
+        let listed = hex(r.get("os_image_hash"));
+        listed.is_empty() || listed == os_image
+    });
+    if os_ok {
+        Ok(())
+    } else {
+        Err("release_os_mismatch")
     }
 }
 
@@ -290,6 +347,8 @@ pub struct Engine {
     deadlines: Mutex<Deadlines>,
     /// Requests sent to a box that failed its proof (enforcement off). Shown on /health.
     not_enforced_sends: std::sync::atomic::AtomicU64,
+    /// The platform's published release list (`references[]`) and when it was read.
+    published: Mutex<Option<(Instant, Arc<Vec<Value>>)>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -315,6 +374,15 @@ pub struct Sent {
     pub response: reqwest::Response,
     /// The longest silence allowed between the answer's pieces.
     pub idle: Duration,
+}
+
+/// The gateway refused this proxy's API key: `503 key_refused` (the proxy's own credential, not
+/// the caller's local token, so never a 401 to the caller).
+fn gateway_error(status: u16, body: &[u8]) -> ProxyError {
+    if status == 401 {
+        return ProxyError::new(503, "key_refused");
+    }
+    ProxyError::new(status, code_of(status, body))
 }
 
 fn code_of(status: u16, body: &[u8]) -> String {
@@ -354,7 +422,50 @@ impl Engine {
             ruled_out_for: Mutex::new(RULED_OUT_FOR),
             deadlines: Mutex::new(Deadlines::default()),
             not_enforced_sends: std::sync::atomic::AtomicU64::new(0),
+            published: Mutex::new(None),
         })
+    }
+
+    /// Drops the kept published list, so the next check reads it again (tests).
+    pub fn forget_published_list(&self) {
+        *lock(&self.published) = None;
+    }
+
+    /// The platform's published release list, read at most once per `LIST_FRESH`.
+    async fn published(&self) -> Result<Arc<Vec<Value>>, ProxyError> {
+        if let Some((at, list)) = lock(&self.published).as_ref()
+            && at.elapsed() < LIST_FRESH
+        {
+            return Ok(list.clone());
+        }
+        let down = || ProxyError::new(503, "release_list_unavailable");
+        let answer = self
+            .client
+            .get(format!("{}/v1/public/attestations", self.cfg.platform))
+            .timeout(OPERATOR_CARD_DEADLINE)
+            .send()
+            .await
+            .map_err(|_| down())?;
+        if answer.status().as_u16() != 200 {
+            return Err(down());
+        }
+        let body: Value = answer.json().await.map_err(|_| down())?;
+        let list = Arc::new(
+            body.get("references")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(down)?,
+        );
+        *lock(&self.published) = Some((Instant::now(), list.clone()));
+        Ok(list)
+    }
+
+    /// A TEE box's measured release (its proof's facts) against the published list.
+    async fn release_check(&self, facts: &Value) -> Result<(), ProxyError> {
+        let list = self.published().await?;
+        let fact = |k: &str| facts.get(k).and_then(Value::as_str).unwrap_or_default();
+        release_listed(&list, fact("compose_hash"), fact("os_image_hash"))
+            .map_err(|code| ProxyError::new(502, format!("box_proof_refused:{code}")))
     }
 
     /// How many requests went to a box that failed its proof (enforcement off).
@@ -508,7 +619,7 @@ impl Engine {
             .map_err(|e| unreachable_or(&e, "upstream_timeout"))?;
         if status != 200 {
             lock(&self.routes).remove(&key);
-            return Err(ProxyError::new(status, code_of(status, &body)));
+            return Err(gateway_error(status, &body));
         }
         let found: Value =
             serde_json::from_slice(&body).map_err(|_| ProxyError::new(502, "bad_route_answer"))?;
@@ -604,6 +715,16 @@ impl Engine {
             }
         }
         let now = now_ms();
+        let kept = lock(&self.boxes).get(server_id).cloned();
+        if let Some(known) = &kept
+            && known.trust.is_tee()
+            && let Err(e) = self.release_check(&known.facts).await
+            && e.code.starts_with("box_proof_refused:")
+        {
+            // Its release was retired (or taken off the list) since it was proven: proved again,
+            // which refuses it. A list that can't be read doesn't end a kept proof.
+            lock(&self.boxes).remove(server_id);
+        }
         if let Some(known) = lock(&self.boxes).get(server_id).cloned()
             && known.not_after_ms.saturating_sub(CARD_MARGIN_MS) > now
         {
@@ -685,7 +806,7 @@ impl Engine {
             .await
             .map_err(|e| unreachable_or(&e, "attest_timeout"))?;
         if status != 200 {
-            return Err(ProxyError::new(status, code_of(status, &body)));
+            return Err(gateway_error(status, &body));
         }
         let found: Value =
             serde_json::from_slice(&body).map_err(|_| ProxyError::new(502, "bad_result"))?;
@@ -774,6 +895,10 @@ impl Engine {
             })
         }
         .await;
+        let checked = match checked {
+            Ok(v) if v.trust.is_tee() => self.release_check(&v.facts).await.map(|()| v),
+            other => other,
+        };
         let verdict = match checked {
             Ok(v) => v,
             Err(e)
@@ -1120,6 +1245,9 @@ impl Engine {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
             let body = response.bytes().await.unwrap_or_default();
+            if status == 401 {
+                return Err(gateway_error(status, &body));
+            }
             let code = code_of(status, &body);
             if BOX_CHANGED.contains(&code.as_str()) {
                 // The box changed: prove it again. Busy or gone is not a change.
@@ -1168,6 +1296,46 @@ pub fn events(data: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_release_rule_matches_trishool_verify() {
+        use serde_json::json;
+        let (c, os) = ("ab".repeat(32), "0e".repeat(32));
+        let live = json!({"compose_hash": format!("0x{}", c.to_uppercase()), "state": "live", "os_image_hash": os, "retired_at": null});
+        let upcoming = json!({"compose_hash": c, "state": "upcoming", "os_image_hash": null});
+        let retired =
+            json!({"compose_hash": c, "state": "retired", "retired_at": "2026-12-22T00:00:00Z"});
+        let retired_at_only =
+            json!({"compose_hash": c, "state": "live", "retired_at": "2026-12-22T00:00:00Z"});
+        assert_eq!(release_listed(std::slice::from_ref(&live), &c, &os), Ok(()));
+        assert_eq!(
+            release_listed(std::slice::from_ref(&upcoming), &c, "ff"),
+            Ok(()),
+            "no OS listed yet"
+        );
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &c, "ff"),
+            Err("release_os_mismatch")
+        );
+        assert_eq!(
+            release_listed(std::slice::from_ref(&retired), &c, &os),
+            Err("release_retired")
+        );
+        assert_eq!(
+            release_listed(&[retired_at_only], &c, &os),
+            Err("release_retired")
+        );
+        assert_eq!(release_listed(&[retired, live.clone()], &c, &os), Ok(()));
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &"cd".repeat(32), &os),
+            Err("release_not_published")
+        );
+        assert_eq!(
+            release_listed(&[live], "", &os),
+            Err("release_not_published")
+        );
+        assert_eq!(release_listed(&[], &c, &os), Err("release_not_published"));
+    }
 
     #[test]
     fn short_names_match_the_website() {
