@@ -9,7 +9,8 @@
 //! | Proof reuse | until the card's `not_after` − 60 s; one proof per box in flight, shared |
 //! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend on a fresh route, once per changed box, at most 3 resends (all sends stay under the 100 s cap) |
 //! | Next box | on `sealed_box_unavailable`: next on the list or the 409's `X-Trishool-Route`; on a refused proof (`box_proof_refused:*`, nothing sealed): next on the list; ≤ 3 boxes |
-//! | Release | a TEE box's compose must be on the published list (`/v1/public/attestations`, read ≤ once a minute), not retired, same OS image where listed; checked at proof and on each kept-proof use |
+//! | Release | a TEE box's compose must be on the published list (`/v1/public/attestations`, read ≤ once a minute), not retired, same MRTD/RTMR0..2 as published (from the verified quote); checked at proof and on each kept-proof use |
+//! | Refused box | a box that failed its proof is skipped in route order for 30 s (`REFUSED_FOR`), then proved again; outages, box-trust passing over and testing mode are never remembered |
 //! | Checker down | `dstack_verifier_unavailable` / `nras_unavailable`: 503, retried once, kept proofs untouched |
 //! | Retry | once, on a fresh route, for 409/502/503/504 and `route_token_refused`; 1 s first on `no_capacity` |
 //! | Route token | sent as `X-Trishool-Route-Token`; renewed first if older than 6 s (it lives 10 s) |
@@ -87,16 +88,25 @@ impl std::fmt::Debug for Route {
     }
 }
 
+/// How long a box that failed its proof is skipped in route order before it is proved again
+/// (F4: a canary on an unpublished release would otherwise cost every request one proof).
+pub const REFUSED_FOR: Duration = Duration::from_secs(30);
+
 /// How long the platform's published release list (`/v1/public/attestations`) is reused.
 pub const LIST_FRESH: Duration = Duration::from_secs(60);
 
-/// A TEE box's release must be on Trishool's published list (the same rule as trishool-verify):
-/// its compose hash listed and not retired, and, where the entry names an OS image, the same OS.
-/// `Err` is the refusal reason. Hex is compared lowercased, without `0x`.
+/// The OS measurements a published release names, compared with the verified quote's.
+pub const OS_FIELDS: [&str; 4] = ["mrtd", "rtmr0", "rtmr1", "rtmr2"];
+
+/// A TEE box's release must be on Trishool's published list, the same rule as trishool-verify:
+/// its compose hash listed and not retired, and the OS measurements in its verified quote
+/// (MRTD, RTMR0..2, in `measured`) equal to a current entry's. `Err` is the refusal reason. Hex
+/// is compared lowercased, without `0x`. (trishool-verify also re-hashes the published
+/// app_compose text; the proxy relies on the listed compose hash.)
 pub fn release_listed(
     references: &[Value],
     compose: &str,
-    os_image: &str,
+    measured: &Value,
 ) -> Result<(), &'static str> {
     let hex = |v: Option<&Value>| {
         v.and_then(Value::as_str)
@@ -110,8 +120,6 @@ pub fn release_listed(
     };
     let compose = compose.trim().to_ascii_lowercase();
     let compose = compose.trim_start_matches("0x");
-    let os_image = os_image.trim().to_ascii_lowercase();
-    let os_image = os_image.trim_start_matches("0x");
     if compose.is_empty() {
         return Err("release_not_published");
     }
@@ -132,11 +140,24 @@ pub fn release_listed(
     if current.is_empty() {
         return Err("release_retired");
     }
-    let os_ok = current.iter().any(|r| {
-        let listed = hex(r.get("os_image_hash"));
-        listed.is_empty() || listed == os_image
+    let full: Vec<&&&Value> = current
+        .iter()
+        .filter(|r| OS_FIELDS.iter().all(|f| !hex(r.get(*f)).is_empty()))
+        .collect();
+    if full.is_empty() {
+        return Err("release_os_not_published");
+    }
+    let mine: Vec<String> = OS_FIELDS.iter().map(|f| hex(measured.get(*f))).collect();
+    if mine.iter().any(String::is_empty) {
+        return Err("release_os_mismatch");
+    }
+    let same = full.iter().any(|r| {
+        OS_FIELDS
+            .iter()
+            .zip(&mine)
+            .all(|(f, m)| hex(r.get(*f)) == *m)
     });
-    if os_ok {
+    if same {
         Ok(())
     } else {
         Err("release_os_mismatch")
@@ -349,6 +370,12 @@ pub struct Engine {
     not_enforced_sends: std::sync::atomic::AtomicU64,
     /// The platform's published release list (`references[]`) and when it was read.
     published: Mutex<Option<(Instant, Arc<Vec<Value>>)>>,
+    /// Boxes that failed their proof (`box_proof_refused:*`, enforcement on), with the code and
+    /// when, on this engine's clock: skipped in route order for `REFUSED_FOR`. Never checker or
+    /// list outages, never box-trust passing over, never in testing mode.
+    refused: Mutex<HashMap<String, (String, Instant)>>,
+    /// Added to `Instant::now()` for the refusal memory (tests move time without sleeping).
+    clock_offset: Mutex<Duration>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -423,7 +450,44 @@ impl Engine {
             deadlines: Mutex::new(Deadlines::default()),
             not_enforced_sends: std::sync::atomic::AtomicU64::new(0),
             published: Mutex::new(None),
+            refused: Mutex::new(HashMap::new()),
+            clock_offset: Mutex::new(Duration::ZERO),
         })
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + *lock(&self.clock_offset)
+    }
+
+    /// Moves the refusal memory's clock forward (tests).
+    pub fn advance_clock(&self, by: Duration) {
+        *lock(&self.clock_offset) += by;
+    }
+
+    /// The boxes remembered as refused right now, with their codes.
+    pub fn remembered_refusals(&self) -> Vec<(String, String)> {
+        let now = self.now();
+        lock(&self.refused)
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) < REFUSED_FOR)
+            .map(|(id, (code, _))| (id.clone(), code.clone()))
+            .collect()
+    }
+
+    /// The refusal this box is remembered by, if it failed its proof under `REFUSED_FOR` ago.
+    fn remembered(&self, server_id: &str) -> Option<ProxyError> {
+        let now = self.now();
+        let mut refused = lock(&self.refused);
+        match refused.get(server_id) {
+            Some((code, at)) if now.duration_since(*at) < REFUSED_FOR => {
+                Some(ProxyError::new(502, code.clone()))
+            }
+            Some(_) => {
+                refused.remove(server_id);
+                None
+            }
+            None => None,
+        }
     }
 
     /// Drops the kept published list, so the next check reads it again (tests).
@@ -464,7 +528,7 @@ impl Engine {
     async fn release_check(&self, facts: &Value) -> Result<(), ProxyError> {
         let list = self.published().await?;
         let fact = |k: &str| facts.get(k).and_then(Value::as_str).unwrap_or_default();
-        release_listed(&list, fact("compose_hash"), fact("os_image_hash"))
+        release_listed(&list, fact("compose_hash"), facts)
             .map_err(|code| ProxyError::new(502, format!("box_proof_refused:{code}")))
     }
 
@@ -760,6 +824,7 @@ impl Engine {
                         // checks it again.
                         Ok(p) if p.not_enforced.is_some() => {}
                         Ok(p) => {
+                            lock(&me.refused).remove(&id);
                             lock(&me.boxes).insert(id, p.clone());
                         }
                         Err(e) => {
@@ -771,6 +836,14 @@ impl Engine {
                             }
                             if ruled_out_by_kind(&e.code) {
                                 lock(&me.ruled_out).insert(id, (e.code.clone(), Instant::now()));
+                            } else if me.cfg.enforce
+                                && e.code.starts_with("box_proof_refused:")
+                                && !passed_over(&e.code)
+                            {
+                                // F4: skipped in route order for REFUSED_FOR. Outages (503) and
+                                // box-trust passing over are never remembered.
+                                let at = me.now();
+                                lock(&me.refused).insert(id, (e.code.clone(), at));
                             }
                         }
                     }
@@ -1108,6 +1181,7 @@ impl Engine {
         let mut tried: Vec<String> = vec![];
         let mut seen: Vec<String> = refused.clone();
         let mut passed: Option<ProxyError> = None;
+        let mut remembered: Option<ProxyError> = None;
         let mut failure = ProxyError::new(503, "no_sealed_box");
         // Only boxes this proxy may use count toward BOX_TRIES (N34): a box its box trust rules
         // out is passed over without using up a try, so [TEE, TEE, plain] still reaches the plain
@@ -1118,6 +1192,11 @@ impl Engine {
                 continue;
             }
             seen.push(id.clone());
+            // F4: failed its proof under REFUSED_FOR ago: skipped without a proof, not a try.
+            if let Some(e) = self.remembered(&id) {
+                remembered = Some(e);
+                continue;
+            }
             match self.send_to(&model, &id, &route, body, hint, proof).await {
                 Ok(sent) => return Ok(sent),
                 // This proxy won't use this kind of box (box trust, or no operator key pinned):
@@ -1158,6 +1237,13 @@ impl Engine {
                     failure = e;
                 }
             }
+        }
+        if tried.is_empty()
+            && let Some(e) = remembered
+        {
+            // Every box on offer is remembered as refused: its refusal, with no proof call.
+            *lock(proof) = Some(Err(e.clone()));
+            return Err(e);
         }
         match passed {
             // Every box on offer was passed over: the setting's own clean 503 when the kind ruled
@@ -1300,41 +1386,68 @@ mod tests {
     #[test]
     fn the_release_rule_matches_trishool_verify() {
         use serde_json::json;
-        let (c, os) = ("ab".repeat(32), "0e".repeat(32));
-        let live = json!({"compose_hash": format!("0x{}", c.to_uppercase()), "state": "live", "os_image_hash": os, "retired_at": null});
-        let upcoming = json!({"compose_hash": c, "state": "upcoming", "os_image_hash": null});
-        let retired =
-            json!({"compose_hash": c, "state": "retired", "retired_at": "2026-12-22T00:00:00Z"});
-        let retired_at_only =
-            json!({"compose_hash": c, "state": "live", "retired_at": "2026-12-22T00:00:00Z"});
-        assert_eq!(release_listed(std::slice::from_ref(&live), &c, &os), Ok(()));
+        let c = "ab".repeat(32);
+        let os = |b: &str| json!({"mrtd": b.repeat(48), "rtmr0": b.repeat(48), "rtmr1": b.repeat(48), "rtmr2": b.repeat(48)});
+        let entry = |state: &str, b: Option<&str>| {
+            let mut e = json!({"compose_hash": format!("0x{}", c.to_uppercase()), "state": state,
+                "retired_at": if state == "retired" { json!("2026-12-22T00:00:00Z") } else { Value::Null }});
+            if let Some(b) = b {
+                for (k, v) in os(b).as_object().unwrap() {
+                    e[k] = v.clone();
+                }
+            }
+            e
+        };
+        let mine = os("0e");
+        let live = entry("live", Some("0e"));
         assert_eq!(
-            release_listed(std::slice::from_ref(&upcoming), &c, "ff"),
-            Ok(()),
-            "no OS listed yet"
+            release_listed(std::slice::from_ref(&live), &c, &mine),
+            Ok(())
         );
         assert_eq!(
-            release_listed(std::slice::from_ref(&live), &c, "ff"),
+            release_listed(&[entry("upcoming", Some("0e"))], &c, &mine),
+            Ok(())
+        );
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &c, &os("0f")),
+            Err("release_os_mismatch")
+        );
+        let mut one_off = mine.clone();
+        one_off["rtmr2"] = json!("11".repeat(48));
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &c, &one_off),
             Err("release_os_mismatch")
         );
         assert_eq!(
-            release_listed(std::slice::from_ref(&retired), &c, &os),
+            release_listed(std::slice::from_ref(&live), &c, &json!({})),
+            Err("release_os_mismatch")
+        );
+        assert_eq!(
+            release_listed(&[entry("upcoming", None)], &c, &mine),
+            Err("release_os_not_published")
+        );
+        assert_eq!(
+            release_listed(&[entry("retired", Some("0e"))], &c, &mine),
             Err("release_retired")
         );
         assert_eq!(
-            release_listed(&[retired_at_only], &c, &os),
-            Err("release_retired")
+            release_listed(&[entry("retired", Some("0e")), live.clone()], &c, &mine),
+            Ok(())
         );
-        assert_eq!(release_listed(&[retired, live.clone()], &c, &os), Ok(()));
         assert_eq!(
-            release_listed(std::slice::from_ref(&live), &"cd".repeat(32), &os),
+            release_listed(&[entry("live", Some("0f")), live.clone()], &c, &mine),
+            Ok(()),
+            "any current entry"
+        );
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &"cd".repeat(32), &mine),
             Err("release_not_published")
         );
         assert_eq!(
-            release_listed(&[live], "", &os),
+            release_listed(std::slice::from_ref(&live), "", &mine),
             Err("release_not_published")
         );
-        assert_eq!(release_listed(&[], &c, &os), Err("release_not_published"));
+        assert_eq!(release_listed(&[], &c, &mine), Err("release_not_published"));
     }
 
     #[test]

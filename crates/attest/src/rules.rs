@@ -206,7 +206,18 @@ const DEBUG_BIT: u8 = 0x01;
 /// The TDX quote inside the attestation dstack-verifier verified, read by us: dstack-verifier
 /// doesn't read the TD attributes. Refused unless it is a TDX quote (version 4, or 5 with a TD
 /// report body), carries this request's report_data, and its TD is not in debug mode.
-pub(crate) fn check_quote(attestation_hex: &str, report: &[u8; 32]) -> Result<(), Refused> {
+/// Offsets inside the TD report body of MRTD and RTMR0..2, 48 bytes each (trishool-verify's
+/// `osOfQuote` reads the same bytes: its offsets add the v4 quote's 48-byte header).
+const OS_MEASUREMENTS: [(&str, usize); 4] = [
+    ("mrtd", 136),
+    ("rtmr0", 328),
+    ("rtmr1", 376),
+    ("rtmr2", 424),
+];
+
+/// Checks the quote (see below) and returns its OS measurements: `{mrtd, rtmr0, rtmr1, rtmr2}`
+/// as lowercase hex, read from the quote dstack-verifier verified.
+pub(crate) fn check_quote(attestation_hex: &str, report: &[u8; 32]) -> Result<Value, Refused> {
     let bad = || refused("quote_not_attested");
     let attestation = attestation(attestation_hex)?;
     let found = map_get(&attestation, "platform")
@@ -252,7 +263,14 @@ pub(crate) fn check_quote(attestation_hex: &str, report: &[u8; 32]) -> Result<()
     if quote[body + TD_ATTRIBUTES_AT] & DEBUG_BIT != 0 {
         return Err(refused("debug_td"));
     }
-    Ok(())
+    let mut os = Map::new();
+    for (name, at) in OS_MEASUREMENTS {
+        os.insert(
+            name.into(),
+            Value::String(hex::encode(&quote[body + at..body + at + 48])),
+        );
+    }
+    Ok(Value::Object(os))
 }
 
 /// A dstack-verifier variant for Intel TDX on any host: `dstack-tdx`, `dstack-gcp-tdx`, and
@@ -625,7 +643,12 @@ mod tests {
     #[test]
     fn the_real_phala_cpu_box_passes_as_tdx_with_no_gpus() {
         check_cpu(&phala_answer(), &phala_report(), &phala_release(), None).expect("cpu rules");
-        check_quote(PHALA_ATTESTATION.trim(), &phala_report()).expect("quote");
+        let os = check_quote(PHALA_ATTESTATION.trim(), &phala_report()).expect("quote");
+        for name in ["mrtd", "rtmr0", "rtmr1", "rtmr2"] {
+            let v = os[name].as_str().unwrap();
+            assert_eq!(v.len(), 96, "{name}");
+            assert!(v.bytes().any(|b| b != b'0'), "{name} read from the quote");
+        }
         assert!(!gpus_measured(PHALA_ATTESTATION.trim()).expect("event log"));
     }
 

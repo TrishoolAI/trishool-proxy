@@ -142,6 +142,8 @@ struct Gw {
     list_status: Mutex<Option<u16>>,
     /// Published-list fetches.
     list_fetches: AtomicUsize,
+    /// Per box: the byte its quote's MRTD is filled with (another OS build); default 0.
+    mrtd_of: Mutex<std::collections::HashMap<String, u8>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -183,6 +185,7 @@ impl Gw {
         m["quote_invalid"] = json!(lock(&self.quote_invalid).contains(id));
         m["wrong_report"] = json!(lock(&self.wrong_report).contains(id));
         m["verifier_down"] = json!(self.verifier_down.load(Ordering::SeqCst));
+        m["mrtd_byte"] = json!(lock(&self.mrtd_of).get(id).copied().unwrap_or(0));
         m
     }
 
@@ -616,8 +619,12 @@ async fn gw_published(State(gw): State<Arc<Gw>>) -> Response {
         .into_response()
 }
 
+/// A published release: its compose, and the OS measurements (MRTD, RTMR0..2) the fake quote
+/// carries (48 zero bytes each, unless a test changes a box's MRTD).
 fn reference(compose: &str, state: &str) -> Value {
+    let zeros = "00".repeat(48);
     json!({"compose_hash": compose, "os_image_hash": OS_IMAGE, "state": state, "name": format!("rel-{}", &compose[..4]),
+        "mrtd": zeros, "rtmr0": zeros, "rtmr1": zeros, "rtmr2": zeros,
         "retired_at": if state == "retired" { json!("2026-12-22T00:00:00Z") } else { Value::Null }})
 }
 
@@ -657,6 +664,9 @@ fn fake_attestation(
     quote[0..2].copy_from_slice(&4u16.to_le_bytes());
     quote[4..8].copy_from_slice(&0x81u32.to_le_bytes());
     quote[568..600].copy_from_slice(&binding(&statement(keyset_digest, nonce)));
+    // MRTD: the TD report body's bytes 136..184 (after the 48-byte v4 header).
+    let mrtd = measured["mrtd_byte"].as_u64().unwrap_or(0) as u8;
+    quote[48 + 136..48 + 184].fill(mrtd);
     let variant = if phala_cpu {
         "dstack-tdx"
     } else {
@@ -3419,11 +3429,13 @@ async fn scen_e_a_release_not_on_the_published_list_is_refused() {
     assert!(lock(&gw.sends).is_empty());
 }
 
+/// The OS is compared as trishool-verify compares it: MRTD and RTMR0..2 from the verified quote
+/// against the published values (not dstack's OS image hash).
 #[tokio::test]
 async fn scen_e_an_os_other_than_the_published_one_is_refused() {
     let (gw, url) = gateway().await;
     *lock(&gw.offer) = vec!["box-r".into()];
-    lock(&gw.os_of).insert("box-r".into(), "0e".repeat(32));
+    lock(&gw.mrtd_of).insert("box-r".into(), 0x5a);
     let p = protected(&url, partner).await;
     refused_with(
         p.chat(false).await,
@@ -3432,6 +3444,34 @@ async fn scen_e_an_os_other_than_the_published_one_is_refused() {
     )
     .await;
     assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn scen_e_a_release_published_without_its_os_measurements_is_refused() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    for r in lock(&gw.references).iter_mut() {
+        r["mrtd"] = Value::Null;
+    }
+    let p = protected(&url, partner).await;
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:release_os_not_published",
+    )
+    .await;
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn scen_e_dstacks_os_image_hash_alone_is_not_the_release_os_rule() {
+    // Same MRTD/RTMR0..2 as published, another os_image_hash: the release rule passes (as in
+    // trishool-verify); only a customer's own OS pin would refuse it.
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    lock(&gw.os_of).insert("box-r".into(), "0e".repeat(32));
+    let p = protected(&url, partner).await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-r");
 }
 
 /// Retired while its proof is kept: the next request re-reads the list (cached ≤ 60 s) and
@@ -3944,4 +3984,139 @@ async fn off_verify_again_still_reports_a_failed_box_as_failed() {
         "doctor never calls a failed box proven"
     );
     assert!(lock(&gw.sends).is_empty(), "a probe sends nothing");
+}
+
+// ---------------------------------------------------------------- F4: a refused box is remembered 30 s
+
+fn engine_of(p: &Proxy) -> Arc<trishool_proxy_core::engine::Engine> {
+    p.svc.inner().engine().unwrap()
+}
+
+fn unpublished_canary_first(gw: &Gw) {
+    rollout(gw, &["box-b", "box-a"]);
+    lock(&gw.kms_of).insert("box-b".into(), PHALA_KMS.into());
+}
+
+#[tokio::test]
+async fn f4_a_refused_canary_is_not_proved_again_for_30_s() {
+    let (gw, url) = gateway().await;
+    unpublished_canary_first(&gw);
+    let p = protected(&url, partner).await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a");
+    assert_eq!(
+        *lock(&gw.attested),
+        vec!["box-b".to_string(), "box-a".to_string()]
+    );
+
+    // Second request (new conversation, fresh route): no proof round trip for the canary.
+    assert_eq!(served_by(&p, &gw, false, "c-2").await, "box-a");
+    assert_eq!(gw.attests.load(Ordering::SeqCst), 2, "no extra proof");
+    assert_eq!(
+        gw.box_cards.load(Ordering::SeqCst),
+        1,
+        "no extra card fetch"
+    );
+
+    // 29 s later: still remembered.
+    engine_of(&p).advance_clock(Duration::from_secs(29));
+    assert_eq!(served_by(&p, &gw, false, "c-3").await, "box-a");
+    assert_eq!(gw.attests.load(Ordering::SeqCst), 2);
+
+    // Past 30 s: tried again. Its card is published meanwhile, so now it serves.
+    lock(&gw.carded_boxes).insert("box-b".into());
+    engine_of(&p).advance_clock(Duration::from_secs(2));
+    assert_eq!(served_by(&p, &gw, false, "c-4").await, "box-b");
+    assert_eq!(gw.attests.load(Ordering::SeqCst), 3, "proved again once");
+}
+
+#[tokio::test]
+async fn f4_a_remembered_box_still_refused_after_30_s_is_remembered_again() {
+    let (gw, url) = gateway().await;
+    unpublished_canary_first(&gw);
+    let p = protected(&url, partner).await;
+    served_by(&p, &gw, false, "c-1").await;
+    engine_of(&p).advance_clock(Duration::from_secs(31));
+    served_by(&p, &gw, false, "c-2").await;
+    served_by(&p, &gw, false, "c-3").await;
+    assert_eq!(
+        lock(&gw.attested).iter().filter(|b| *b == "box-b").count(),
+        2,
+        "once at first, once after 30 s"
+    );
+}
+
+#[tokio::test]
+async fn f4_only_a_remembered_box_offered_answers_its_refusal_without_a_proof() {
+    let (gw, url) = gateway().await;
+    rollout(&gw, &["box-b"]);
+    lock(&gw.kms_of).insert("box-b".into(), PHALA_KMS.into());
+    let p = protected(&url, partner).await;
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:box_card_not_found",
+    )
+    .await;
+    let attests = gw.attests.load(Ordering::SeqCst);
+    refused_with(
+        p.chat_in(false, "c-2").await,
+        502,
+        "box_proof_refused:box_card_not_found",
+    )
+    .await;
+    assert_eq!(
+        gw.attests.load(Ordering::SeqCst),
+        attests,
+        "answered from memory"
+    );
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn f4_checker_and_list_outages_are_never_remembered() {
+    for outage in ["verifier", "list"] {
+        let (gw, url) = gateway().await;
+        *lock(&gw.offer) = vec!["box-a1".into()];
+        let p = protected(&url, partner).await;
+        let set = |down: bool| match outage {
+            "verifier" => gw.verifier_down.store(down, Ordering::SeqCst),
+            _ => *lock(&gw.list_status) = down.then_some(503),
+        };
+        set(true);
+        assert_eq!(p.chat(false).await.status(), 503, "{outage}");
+        set(false);
+        assert_eq!(
+            served_by(&p, &gw, false, "c-2").await,
+            "box-a1",
+            "{outage}: tried at once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn f4_testing_mode_does_not_remember() {
+    let (gw, url) = gateway().await;
+    unpublished_canary_first(&gw);
+    let p = enforcement(&url, partner, "off").await;
+    for n in 1..=3 {
+        let r = p.chat_in(false, &format!("c-{n}")).await;
+        assert_eq!(proof_header(&r), "not-enforced:box_card_not_found");
+    }
+    assert_eq!(gw.attests.load(Ordering::SeqCst), 3, "checked every time");
+}
+
+#[tokio::test]
+async fn f4_a_remembered_refusal_never_blocks_box_trust_passing_over() {
+    // A box passed over by box trust is its own rule (ruled out 10 min); the 30 s memory is
+    // only for proof refusals, and a passed-over box never fills it.
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("box-o".into());
+    *lock(&gw.offer) = vec!["box-o".into(), "box-a1".into()];
+    let p = protected(&url, |s| {
+        partner(s);
+        s.box_trust = "tee_only".into();
+    })
+    .await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a1");
+    assert!(engine_of(&p).remembered_refusals().is_empty());
 }
