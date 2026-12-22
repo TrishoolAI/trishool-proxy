@@ -169,7 +169,21 @@ pub fn plain(code: &str) -> String {
 }
 
 fn proxy_error(e: &ProxyError) -> Response {
-    error(e.status, &e.code)
+    with_rate_limits(error(e.status, &e.code), &e.rate_limits)
+}
+
+/// The gateway's rate-limit headers (`engine::rate_limit_headers`) on a Local API answer, so a
+/// client can slow down as the API asks. Only these names are ever passed on.
+pub fn with_rate_limits(mut r: Response, rate_limits: &[(String, String)]) -> Response {
+    for (name, value) in rate_limits {
+        if let (Ok(n), Ok(v)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(value),
+        ) {
+            r.headers_mut().append(n, v);
+        }
+    }
+    r
 }
 
 fn host_allowed(state: &Inner, host: &str) -> bool {
@@ -670,12 +684,16 @@ async fn chat(
     started.request_sha = request_sha(&sent);
     let sha = started.request_sha.clone();
     let proof = proof_word(&sent);
+    let limits = engine::rate_limit_headers(sent.response.headers());
     if !stream {
         let r = match whole(&state, &started, sent).await {
             Ok(answer) => axum::Json(answer).into_response(),
             Err(e) => proxy_error(&e),
         };
-        return with_receipt_id(r, receipt_id.as_deref(), &sha, &proof);
+        return with_rate_limits(
+            with_receipt_id(r, receipt_id.as_deref(), &sha, &proof),
+            &limits,
+        );
     }
     let chunk_id = format!("chatcmpl-e2e-{}", &started.id[4..]);
     let created = now_ms() / 1000;
@@ -703,7 +721,10 @@ async fn chat(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body))
         .unwrap_or_else(|_| error(500, "internal"));
-    with_receipt_id(response, receipt_id.as_deref(), &sha, &proof)
+    with_rate_limits(
+        with_receipt_id(response, receipt_id.as_deref(), &sha, &proof),
+        &limits,
+    )
 }
 
 async fn count_tokens(bytes: Bytes) -> Response {
@@ -761,7 +782,10 @@ async fn messages(
         Ok(s) => s,
         Err(e) => {
             started.record(&state, None, None, Some(&e.code));
-            return anthropic::error(e.status, "api_error", &e.code, &plain(&e.code));
+            return with_rate_limits(
+                anthropic::error(e.status, "api_error", &e.code, &plain(&e.code)),
+                &e.rate_limits,
+            );
         }
     };
     // The receipt id travels as a header, as on the OpenAI route.
@@ -770,6 +794,7 @@ async fn messages(
     started.request_sha = request_sha(&sent);
     let sha = started.request_sha.clone();
     let proof = proof_word(&sent);
+    let limits = engine::rate_limit_headers(sent.response.headers());
     if !upstream_stream {
         let msg_id = format!("msg_{}", &started.id[4..]);
         let r = match whole(&state, &started, sent).await {
@@ -783,15 +808,21 @@ async fn messages(
             }
             Err(e) => anthropic::error(e.status, "api_error", &e.code, &plain(&e.code)),
         };
-        return with_receipt_id(r, receipt_id.as_deref(), &sha, &proof);
+        return with_rate_limits(
+            with_receipt_id(r, receipt_id.as_deref(), &sha, &proof),
+            &limits,
+        );
     }
     let msg_id = format!("msg_{}", &started.id[4..]);
     let pieces = stream_pieces(state, started, sent);
-    with_receipt_id(
-        anthropic::stream_response(pieces, model, msg_id),
-        receipt_id.as_deref(),
-        &sha,
-        &proof,
+    with_rate_limits(
+        with_receipt_id(
+            anthropic::stream_response(pieces, model, msg_id),
+            receipt_id.as_deref(),
+            &sha,
+            &proof,
+        ),
+        &limits,
     )
 }
 

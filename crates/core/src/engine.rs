@@ -182,6 +182,9 @@ pub struct ProxyError {
     pub token: Option<String>,
     /// The box that changed (`BOX_CHANGED`), so each changed box gets its one resend (N67).
     pub box_id: Option<String>,
+    /// The gateway's rate-limit headers on the refusal ([`rate_limit_headers`]), passed on.
+    /// Boxed: keeps every `Result<_, ProxyError>` small.
+    pub rate_limits: Box<[(String, String)]>,
 }
 
 impl ProxyError {
@@ -192,8 +195,41 @@ impl ProxyError {
             route: vec![],
             token: None,
             box_id: None,
+            rate_limits: Box::default(),
         }
     }
+
+    fn with_rate_limits(mut self, rate_limits: Vec<(String, String)>) -> Self {
+        self.rate_limits = rate_limits.into_boxed_slice();
+        self
+    }
+}
+
+/// The most rate-limit headers passed on from one gateway answer.
+const RATE_LIMIT_HEADERS_MAX: usize = 16;
+/// The longest rate-limit header value passed on.
+const RATE_LIMIT_VALUE_MAX: usize = 128;
+
+/// The API's rate-limit headers on a gateway answer, the only gateway headers passed on to the
+/// client besides the receipt id: `x-ratelimit-*` and `Retry-After` (partner E2E, 22 Dec 2026).
+/// Each value must be short printable ASCII; anything else is dropped, and at most
+/// `RATE_LIMIT_HEADERS_MAX` are kept. Names come back lowercase.
+pub fn rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            let n = name.as_str();
+            n == "retry-after" || (n.starts_with("x-ratelimit-") && n.len() <= 64)
+        })
+        .filter_map(|(name, value)| {
+            let v = value.to_str().ok()?;
+            (!v.is_empty()
+                && v.len() <= RATE_LIMIT_VALUE_MAX
+                && v.bytes().all(|b| (0x20..0x7f).contains(&b)))
+            .then(|| (name.as_str().to_owned(), v.to_owned()))
+        })
+        .take(RATE_LIMIT_HEADERS_MAX)
+        .collect()
 }
 
 /// A box this proxy proved itself.
@@ -677,13 +713,14 @@ impl Engine {
             .await
             .map_err(|e| unreachable_or(&e, "upstream_timeout"))?;
         let status = answer.status().as_u16();
+        let rate_limits = rate_limit_headers(answer.headers());
         let body = answer
             .bytes()
             .await
             .map_err(|e| unreachable_or(&e, "upstream_timeout"))?;
         if status != 200 {
             lock(&self.routes).remove(&key);
-            return Err(gateway_error(status, &body));
+            return Err(gateway_error(status, &body).with_rate_limits(rate_limits));
         }
         let found: Value =
             serde_json::from_slice(&body).map_err(|_| ProxyError::new(502, "bad_route_answer"))?;
@@ -1285,6 +1322,7 @@ impl Engine {
                     route: renewed.ids,
                     token: renewed.token,
                     box_id: None,
+                    rate_limits: Box::default(),
                 });
             }
             token = renewed.token;
@@ -1330,9 +1368,10 @@ impl Engine {
                 .get(ROUTE_TOKEN_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
+            let rate_limits = rate_limit_headers(response.headers());
             let body = response.bytes().await.unwrap_or_default();
             if status == 401 {
-                return Err(gateway_error(status, &body));
+                return Err(gateway_error(status, &body).with_rate_limits(rate_limits));
             }
             let code = code_of(status, &body);
             if BOX_CHANGED.contains(&code.as_str()) {
@@ -1351,6 +1390,7 @@ impl Engine {
                 route,
                 token,
                 box_id,
+                rate_limits: rate_limits.into_boxed_slice(),
             });
         }
         if proven.not_enforced.is_some() {
@@ -1448,6 +1488,43 @@ mod tests {
             Err("release_not_published")
         );
         assert_eq!(release_listed(&[], &c, &mine), Err("release_not_published"));
+    }
+
+    #[test]
+    fn only_short_printable_rate_limit_headers_are_passed_on() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let mut h = HeaderMap::new();
+        let mut put = |k: &str, v: &[u8]| {
+            h.append(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_bytes(v).unwrap(),
+            );
+        };
+        put("X-RateLimit-Remaining-Requests", b"59");
+        put("Retry-After", b"7");
+        put("x-ratelimit-reset-tokens", "1m\u{e9}".as_bytes());
+        put("x-ratelimit-limit-tokens", "9".repeat(129).as_bytes());
+        put("x-ratelimit-limit-requests", b"");
+        put("set-cookie", b"a=b");
+        put("x-receipt-id", b"rcpt-1");
+        put("ratelimit-limit", b"60");
+        let got = rate_limit_headers(&h);
+        assert_eq!(
+            got,
+            vec![
+                ("x-ratelimit-remaining-requests".to_owned(), "59".to_owned()),
+                ("retry-after".to_owned(), "7".to_owned()),
+            ]
+        );
+
+        let mut many = HeaderMap::new();
+        for i in 0..40 {
+            many.insert(
+                HeaderName::from_bytes(format!("x-ratelimit-n{i}").as_bytes()).unwrap(),
+                HeaderValue::from_static("1"),
+            );
+        }
+        assert_eq!(rate_limit_headers(&many).len(), RATE_LIMIT_HEADERS_MAX);
     }
 
     #[test]

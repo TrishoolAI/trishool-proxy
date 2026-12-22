@@ -144,6 +144,9 @@ struct Gw {
     list_fetches: AtomicUsize,
     /// Per box: the byte its quote's MRTD is filled with (another OS build); default 0.
     mrtd_of: Mutex<std::collections::HashMap<String, u8>>,
+    /// Route and send answers carry the API's rate-limit headers (and `Retry-After` on a 429),
+    /// plus headers the proxy must never pass on.
+    rate_limits: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -232,8 +235,39 @@ async fn gw_models(h: HeaderMap) -> Response {
         .into_response()
 }
 
+/// The API's rate-limit headers on a gateway answer, when the test asks for them: the proxy
+/// passes these on, and only these (never a cookie or another header of the gateway's).
+fn with_rate_limits(gw: &Gw, mut r: Response) -> Response {
+    if gw.rate_limits.load(Ordering::SeqCst) {
+        let is_429 = r.status() == StatusCode::TOO_MANY_REQUESTS;
+        let h = r.headers_mut();
+        for (k, v) in [
+            ("x-ratelimit-limit-requests", "60"),
+            (
+                "x-ratelimit-remaining-requests",
+                if is_429 { "0" } else { "59" },
+            ),
+            ("x-ratelimit-reset-requests", "7s"),
+            ("x-ratelimit-limit-tokens", "100000"),
+            ("set-cookie", "gw_session=abc"),
+            ("x-gateway-internal", "do-not-pass"),
+        ] {
+            h.insert(k, v.parse().unwrap());
+        }
+        if is_429 {
+            h.insert("retry-after", "7".parse().unwrap());
+        }
+    }
+    r
+}
+
 async fn gw_route(State(gw): State<Arc<Gw>>, h: HeaderMap) -> Response {
-    keep_headers(&gw, &h);
+    let r = gw_route_answer(&gw, h).await;
+    with_rate_limits(&gw, r)
+}
+
+async fn gw_route_answer(gw: &Arc<Gw>, h: HeaderMap) -> Response {
+    keep_headers(gw, &h);
     if !authed(&h) {
         return gw_error(401, "unauthorized");
     }
@@ -330,7 +364,12 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
 }
 
 async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Response {
-    keep_headers(&gw, &h);
+    let r = gw_chat_answer(&gw, h, body).await;
+    with_rate_limits(&gw, r)
+}
+
+async fn gw_chat_answer(gw: &Arc<Gw>, h: HeaderMap, body: Bytes) -> Response {
+    keep_headers(gw, &h);
     if !authed(&h) {
         return gw_error(401, "unauthorized");
     }
@@ -1129,6 +1168,124 @@ async fn anthropic_messages_pass_the_receipt_id_through() {
             "stream={stream}"
         );
     }
+}
+
+// ---------------------------------------------------------------- rate limits pass through
+
+// A partner E2E test (22 Dec 2026): the API's `x-ratelimit-*` headers (and `Retry-After` on a
+// 429) never reached the client. They pass through on the OpenAI and Anthropic routes, whole and
+// streamed, refused or answered; no other gateway header does.
+
+const RATE_LIMITS: [(&str, &str); 3] = [
+    ("x-ratelimit-limit-requests", "60"),
+    ("x-ratelimit-reset-requests", "7s"),
+    ("x-ratelimit-limit-tokens", "100000"),
+];
+
+fn assert_rate_limits(h: &reqwest::header::HeaderMap, remaining: &str, what: &str) {
+    for (k, v) in RATE_LIMITS {
+        assert_eq!(
+            h.get(k).map(|v| v.to_str().unwrap()),
+            Some(v),
+            "{k} on {what}"
+        );
+    }
+    assert_eq!(
+        h.get("x-ratelimit-remaining-requests")
+            .map(|v| v.to_str().unwrap()),
+        Some(remaining),
+        "{what}"
+    );
+    assert!(h.get("set-cookie").is_none(), "a gateway cookie on {what}");
+    assert!(h.get("x-gateway-internal").is_none(), "{what}");
+}
+
+async fn anthropic_call(p: &Proxy, stream: bool) -> reqwest::Response {
+    p.http
+        .post(format!("{}/v1/messages", p.url))
+        .header("x-api-key", &p.token)
+        .json(
+            &json!({"model": "sealed-model", "max_tokens": 64, "stream": stream,
+            "messages": [{"role": "user", "content": PROMPT}]}),
+        )
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn openai_answers_pass_the_rate_limit_headers_through() {
+    let (gw, url) = gateway().await;
+    gw.rate_limits.store(true, Ordering::SeqCst);
+    let p = protected(&url, |_| {}).await;
+    for stream in [false, true] {
+        let r = p.chat(stream).await;
+        assert_eq!(r.status(), 200);
+        assert_rate_limits(r.headers(), "59", &format!("openai stream={stream}"));
+        assert!(r.headers().get("retry-after").is_none());
+        assert_eq!(r.headers()["x-trishool-proof"], "ok");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("sealed box"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn anthropic_answers_pass_the_rate_limit_headers_through() {
+    let (gw, url) = gateway().await;
+    gw.rate_limits.store(true, Ordering::SeqCst);
+    let p = protected(&url, |_| {}).await;
+    for stream in [false, true] {
+        let r = anthropic_call(&p, stream).await;
+        assert_eq!(r.status(), 200);
+        assert_rate_limits(r.headers(), "59", &format!("anthropic stream={stream}"));
+        assert_eq!(r.headers()["x-trishool-proof"], "ok");
+    }
+}
+
+#[tokio::test]
+async fn a_429_passes_retry_after_and_the_rate_limit_headers_through() {
+    for on_route in [false, true] {
+        let (gw, url) = gateway().await;
+        gw.rate_limits.store(true, Ordering::SeqCst);
+        let fail = Some((429, "rate_limited".to_owned()));
+        if on_route {
+            *lock(&gw.route_fails) = fail;
+        } else {
+            *lock(&gw.chat_fails) = fail;
+        }
+        let p = protected(&url, |_| {}).await;
+        for stream in [false, true] {
+            let what = format!("openai stream={stream} on_route={on_route}");
+            let r = p.chat(stream).await;
+            let h = r.headers().clone();
+            refused_with(r, 429, "rate_limited").await;
+            assert_rate_limits(&h, "0", &what);
+            assert_eq!(h["retry-after"], "7", "{what}");
+
+            let what = format!("anthropic stream={stream} on_route={on_route}");
+            let r = anthropic_call(&p, stream).await;
+            assert_eq!(r.status(), 429, "{what}");
+            assert_rate_limits(r.headers(), "0", &what);
+            assert_eq!(r.headers()["retry-after"], "7", "{what}");
+            let body: Value = r.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "rate_limited", "{what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn without_rate_limit_headers_from_the_gateway_none_are_made_up() {
+    let (_gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 200);
+    assert!(
+        r.headers()
+            .keys()
+            .all(|k| !k.as_str().starts_with("x-ratelimit-") && k != "retry-after"),
+        "{:?}",
+        r.headers()
+    );
 }
 
 #[tokio::test]
