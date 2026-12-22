@@ -247,6 +247,14 @@ pub struct Settings {
     /// "system" | "light" | "dark"
     pub appearance: String,
     pub notifications: bool,
+    /// Reseller mode (`trishool-proxy serve --reseller` or `TRISHOOL_RESELLER=1`): the server
+    /// profile a reseller runs beside its own servers. Every Local API guard stays as it is
+    /// (Host, Origin, local token, not protected). What changes: the keychain is never used,
+    /// nothing per request is written to disk (counts stay in memory, in `/health` and in the
+    /// logs) and logs are JSON. Never saved: it comes from the command line or the environment
+    /// on each start.
+    #[serde(skip)]
+    pub reseller: bool,
 }
 
 impl Default for Settings {
@@ -277,6 +285,7 @@ impl Default for Settings {
             tee_only: None,
             appearance: "system".into(),
             notifications: true,
+            reseller: false,
         }
     }
 }

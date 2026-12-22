@@ -19,6 +19,9 @@ const KEEP: usize = 5000;
 pub struct UsageLog {
     file: PathBuf,
     receipts_dir: PathBuf,
+    /// Write records and receipts to disk. Off in reseller mode: one file line and one receipt
+    /// file per request would grow without end on a server; counts stay in memory and the logs.
+    persist: bool,
     inner: Mutex<Inner>,
 }
 
@@ -57,15 +60,35 @@ impl UsageLog {
         Self {
             file,
             receipts_dir,
+            persist: true,
             inner: Mutex::new(Inner { records, session }),
         }
     }
 
+    /// A log that writes nothing to disk (reseller mode): the newest records and the session
+    /// totals live in memory only; receipts are not kept (each answer carries its receipt id,
+    /// and a whole answer its receipt, to the caller).
+    pub fn in_memory() -> Self {
+        Self {
+            file: PathBuf::new(),
+            receipts_dir: PathBuf::new(),
+            persist: false,
+            inner: Mutex::new(Inner {
+                records: VecDeque::new(),
+                session: SessionTotals {
+                    since_ms: now_ms(),
+                    ..Default::default()
+                },
+            }),
+        }
+    }
+
     pub fn record(&self, r: UsageRecord) {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.file)
+        if self.persist
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.file)
             && let Ok(line) = serde_json::to_string(&r)
         {
             let _ = writeln!(f, "{line}");
@@ -88,6 +111,9 @@ impl UsageLog {
 
     /// Keeps a request's receipt as the box signed it, for the detail panel (never checked here).
     pub fn keep_receipt(&self, id: &str, receipt: &Value) {
+        if !self.persist {
+            return;
+        }
         if !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -103,6 +129,9 @@ impl UsageLog {
     }
 
     pub fn receipt(&self, id: &str) -> Option<Value> {
+        if !self.persist {
+            return None;
+        }
         if !id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -138,6 +167,9 @@ impl UsageLog {
     pub fn clear(&self) -> std::io::Result<()> {
         if let Ok(mut inner) = self.inner.lock() {
             inner.records.clear();
+        }
+        if !self.persist {
+            return Ok(());
         }
         let _ = std::fs::remove_dir_all(&self.receipts_dir);
         match std::fs::remove_file(&self.file) {
@@ -209,6 +241,22 @@ pub fn to_csv(records: &[UsageRecord]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_in_memory_log_counts_but_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd_files = std::fs::read_dir(dir.path()).unwrap().count();
+        let log = UsageLog::in_memory();
+        log.record(rec("req-1", 1));
+        log.keep_receipt("req-1", &serde_json::json!({"receipt_id": "r"}));
+        assert_eq!(log.session().requests, 1);
+        assert_eq!(log.list(10, None).len(), 1);
+        assert!(log.receipt("req-1").is_none(), "receipts are not kept");
+        assert!(log.clear().is_ok());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), cwd_files);
+        assert!(!std::path::Path::new("usage.jsonl").exists());
+        assert!(!std::path::Path::new("receipts").exists());
+    }
 
     fn rec(id: &str, at: u64) -> UsageRecord {
         UsageRecord {

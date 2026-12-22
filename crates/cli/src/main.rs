@@ -42,6 +42,12 @@ enum Command {
         /// Listen only; don't start protection.
         #[arg(long)]
         no_protect: bool,
+        /// Reseller mode: the server profile run beside a reseller's own servers. The API key
+        /// comes from TRISHOOL_API_KEY or TRISHOOL_API_KEY_FILE (or a saved owner-only file),
+        /// never the keychain; nothing per request is written to disk; logs are JSON lines with
+        /// ids and counts only. Every Local API guard stays on.
+        #[arg(long, env = "TRISHOOL_RESELLER")]
+        reseller: bool,
     },
     /// Is protection on, and where do tools connect?
     Status,
@@ -143,19 +149,26 @@ enum SettingsCmd {
 fn main() {
     let cli = Cli::parse();
     let verbose = matches!(cli.command, Command::Serve { .. });
-    tracing_subscriber::fmt()
+    let reseller = matches!(cli.command, Command::Serve { reseller: true, .. });
+    let filter = tracing_subscriber::EnvFilter::try_from_env("TRISHOOL_LOG").unwrap_or_else(|_| {
+        if verbose {
+            "info".into()
+        } else {
+            "warn".into()
+        }
+    });
+    let logs = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("TRISHOOL_LOG").unwrap_or_else(|_| {
-                if verbose {
-                    "info".into()
-                } else {
-                    "warn".into()
-                }
-            }),
-        )
-        .init();
+        .with_env_filter(filter);
+    if reseller {
+        // One JSON object per line: ids, codes and counts, never content.
+        logs.json()
+            .flatten_event(true)
+            .with_current_span(false)
+            .init();
+    } else {
+        logs.with_ansi(std::io::stderr().is_terminal()).init();
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
         Err(e) => fail(&format!("couldn't start: {e}")),
@@ -191,10 +204,15 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(dir) => Paths::single(dir),
         None => Paths::default_for_app()?,
     };
-    let svc = Service::open(paths).context("couldn't open the proxy's folders")?;
+    let reseller = matches!(cli.command, Command::Serve { reseller: true, .. });
+    let svc = Service::open_with(paths, |s| s.reseller |= reseller)
+        .context("couldn't open the proxy's folders")?;
     let j = cli.json;
     match cli.command {
-        Command::Serve { no_protect } => serve(&svc, no_protect).await,
+        Command::Serve { no_protect, .. } if svc.settings().reseller => {
+            serve_reseller(&svc, no_protect).await
+        }
+        Command::Serve { no_protect, .. } => serve(&svc, no_protect).await,
         Command::Status => status(&svc, j).await,
         Command::Login { stdin } => {
             let key = read_key(stdin)?;
@@ -390,6 +408,51 @@ async fn serve(svc: &Service, no_protect: bool) -> anyhow::Result<i32> {
         }
     }
     eprintln!("Stopping.");
+    svc.stop();
+    svc.stop_serving();
+    Ok(0)
+}
+
+/// `serve --reseller`: as `serve`, with every message a JSON log line, and no start without an
+/// API key (there is no one to type `login` on a server).
+async fn serve_reseller(svc: &Service, no_protect: bool) -> anyhow::Result<i32> {
+    if !svc.snapshot().signed_in {
+        bail!(
+            "reseller mode needs an API key: set TRISHOOL_API_KEY, or TRISHOOL_API_KEY_FILE to an owner-only file"
+        );
+    }
+    let addr = svc.serve().await.map_err(|p| problem(&p))?;
+    let s = svc.settings();
+    tracing::info!(%addr, gateway = %s.gateway_url, box_trust = %s.box_trust,
+        compose_pinned = !s.release.compose_hashes.is_empty(),
+        os_image_pinned = !s.release.os_image_hash.is_empty(),
+        "reseller mode: local API listening");
+    let report = |snap: &Snapshot| match &snap.problem {
+        None => tracing::info!(protection = ?snap.protection, "protection"),
+        Some(p) => tracing::warn!(protection = ?snap.protection, code = %p.code, "protection"),
+    };
+    if !no_protect {
+        report(&svc.start().await);
+    }
+    let stop = shutdown();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            () = &mut stop => break,
+            () = tokio::time::sleep(RETRY_EVERY) => {
+                let snap = svc.snapshot();
+                if !no_protect && matches!(snap.protection, Protection::Failed | Protection::Offline) {
+                    report(&svc.start().await);
+                }
+            }
+        }
+    }
+    let session = svc.snapshot().session;
+    tracing::info!(
+        requests = session.requests,
+        errors = session.errors,
+        "stopping"
+    );
     svc.stop();
     svc.stop_serving();
     Ok(0)

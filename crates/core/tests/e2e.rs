@@ -111,6 +111,8 @@ struct Gw {
     route_delay: Mutex<Duration>,
     /// The answer sends its 200, headers and first line, then never another byte (a stalled box).
     stall_answer: AtomicBool,
+    /// Every header the gateway saw in clear on route, proof and send calls ("name: value").
+    clear_headers: Mutex<Vec<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -152,6 +154,16 @@ fn gw_error(status: u16, code: &str) -> Response {
         .into_response()
 }
 
+fn keep_headers(gw: &Gw, h: &HeaderMap) {
+    let mut kept = lock(&gw.clear_headers);
+    for (name, value) in h {
+        kept.push(format!(
+            "{name}: {}",
+            String::from_utf8_lossy(value.as_bytes())
+        ));
+    }
+}
+
 fn authed(h: &HeaderMap) -> bool {
     h.get("authorization").and_then(|v| v.to_str().ok()) == Some(&format!("Bearer {KEY}"))
 }
@@ -165,6 +177,7 @@ async fn gw_models(h: HeaderMap) -> Response {
 }
 
 async fn gw_route(State(gw): State<Arc<Gw>>, h: HeaderMap) -> Response {
+    keep_headers(&gw, &h);
     if !authed(&h) {
         return gw_error(401, "unauthorized");
     }
@@ -176,6 +189,7 @@ async fn gw_route(State(gw): State<Arc<Gw>>, h: HeaderMap) -> Response {
 }
 
 async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Response {
+    keep_headers(&gw, &h);
     if !authed(&h) {
         return gw_error(401, "unauthorized");
     }
@@ -246,6 +260,7 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
 }
 
 async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Response {
+    keep_headers(&gw, &h);
     if !authed(&h) {
         return gw_error(401, "unauthorized");
     }
@@ -642,6 +657,10 @@ fn free_port() -> u16 {
 }
 
 async fn proxy(gateway_url: &str, tweak: impl FnOnce(&mut Settings)) -> Proxy {
+    proxy_in(gateway_url, tweak, false).await
+}
+
+async fn proxy_in(gateway_url: &str, tweak: impl FnOnce(&mut Settings), reseller: bool) -> Proxy {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::isolated(dir.path().to_path_buf());
     paths.ensure().unwrap();
@@ -653,7 +672,7 @@ async fn proxy(gateway_url: &str, tweak: impl FnOnce(&mut Settings)) -> Proxy {
     };
     tweak(&mut s);
     config::save_settings(&paths, &s).unwrap();
-    let svc = Service::open(paths).unwrap();
+    let svc = Service::open_with(paths, |s| s.reseller = reseller).unwrap();
     svc.use_checkers(Arc::new(FakeCpu), Arc::new(FakeGpu));
     svc.inner()
         .secrets
@@ -2565,4 +2584,332 @@ async fn a_whole_answer_that_stalls_after_its_200_ends_as_broken() {
         .expect("the request ended by itself");
 
     refused_with(r, 502, "sealed_stream_broken").await;
+}
+
+// ---------------------------------------------------------------- reseller mode (#260, #265)
+//
+// A reseller runs `serve --reseller` beside its servers and names each end user with
+// `X-Trishool-Cache-Salt`. The proxy still only proxies: the gateway picks the box, the proxy
+// proves it, seals, opens the answer and passes the receipt on.
+
+const SALT_A: &str = "end-user-a";
+const SALT_B: &str = "end-user-b";
+
+async fn reseller(gw_url: &str) -> Proxy {
+    let p = proxy_in(gw_url, |_| {}, true).await;
+    let snap = p.svc.start().await;
+    assert_eq!(snap.protection, Protection::Protected, "{:?}", snap.problem);
+    assert!(p.svc.settings().reseller);
+    p
+}
+
+/// Long enough for a prefix hint (over 1,024 tokens of 3 characters).
+fn long_prompt() -> String {
+    format!("{PROMPT}. ").repeat(110)
+}
+
+impl Proxy {
+    async fn chat_as(&self, stream: bool, salt: Option<&str>, prompt: &str) -> reqwest::Response {
+        let mut req = self
+            .http
+            .post(format!("{}/v1/chat/completions", self.url))
+            .bearer_auth(&self.token)
+            .json(&json!({"model": "sealed-model", "stream": stream,
+                "messages": [{"role": "user", "content": prompt}]}));
+        if let Some(s) = salt {
+            req = req.header("X-Trishool-Cache-Salt", s);
+        }
+        req.send().await.unwrap()
+    }
+}
+
+/// Everything the gateway saw in clear: headers on every call and the bodies it carried.
+fn seen_in_clear(gw: &Gw) -> String {
+    let mut all = lock(&gw.clear_headers).join("\n");
+    all.push('\n');
+    all.push_str(&lock(&gw.carried).join("\n"));
+    all
+}
+
+/// The box-signed v2 receipt checks out for this answer: the box's key signed it, it names the
+/// box that was proven and the answer that came back.
+fn receipt_checks(receipt: &Value, server_id: &str, answer: &str) {
+    use ed25519_dalek::{Signature, Verifier};
+    let mut unsigned = receipt.as_object().unwrap().clone();
+    let signature = unsigned.remove("signature").unwrap();
+    let signature = URL_SAFE_NO_PAD.decode(signature.as_str().unwrap()).unwrap();
+    let signed = trishool_receipts::v2::signed_bytes(&unsigned);
+    session_key()
+        .verifying_key()
+        .verify(&signed, &Signature::from_slice(&signature).unwrap())
+        .expect("the box's signature checks");
+    assert_eq!(receipt["box"]["server_id"], server_id);
+    assert_eq!(
+        receipt["resp_sha256"],
+        trishool_receipts::answer_sha256(answer, None).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_reseller_request_is_sealed_its_answer_opens_and_its_receipt_checks() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    let p = reseller(&url).await;
+
+    let r = p.chat_as(false, Some(SALT_A), PROMPT).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], ANSWER);
+    receipt_checks(&body["trishool_receipt"], "box-a1", ANSWER);
+
+    let r = p.chat_as(true, Some(SALT_B), PROMPT).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-receipt-id"], RECEIPT_ID);
+    let streamed = r.text().await.unwrap();
+    assert!(streamed.contains("Hello from "), "{streamed}");
+    assert!(streamed.ends_with("data: [DONE]\n\n"), "{streamed}");
+
+    // Proven before sealing, once; the gateway carried sealed bytes only.
+    assert_eq!(lock(&gw.attested).len(), 1);
+    assert_eq!(lock(&gw.sends).len(), 2);
+    let clear = seen_in_clear(&gw);
+    assert!(!clear.contains(PROMPT), "the gateway never sees the prompt");
+    assert!(!clear.contains(ANSWER));
+    // Nothing per request on disk in reseller mode: no usage lines, no receipt files.
+    let files: Vec<_> = walk(p.dir.path())
+        .into_iter()
+        .filter_map(|f| f.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .collect();
+    assert!(
+        files
+            .iter()
+            .all(|f| f == "settings.toml" || f == "credentials.json"),
+        "{files:?}"
+    );
+    assert!(!p.written().contains(PROMPT));
+    // ...and the counts are kept in memory.
+    assert_eq!(p.svc.snapshot().session.requests, 2);
+}
+
+#[tokio::test]
+async fn a_reseller_proxy_sends_nothing_when_the_proof_fails() {
+    let (gw, url) = gateway().await;
+    lock(&gw.bad).insert("box-a1".into());
+    lock(&gw.bad).insert("box-b2".into());
+    let p = reseller(&url).await;
+    refused_with(
+        p.chat_as(false, Some(SALT_A), PROMPT).await,
+        502,
+        "box_proof_refused:wrong_compose",
+    )
+    .await;
+    let r = p.chat_as(true, Some(SALT_A), PROMPT).await;
+    assert_eq!(r.status(), 502);
+    assert!(
+        lock(&gw.sends).is_empty(),
+        "nothing is sent to an unproven box"
+    );
+    assert!(lock(&gw.carried).is_empty());
+}
+
+#[tokio::test]
+async fn the_end_users_salt_is_sealed_inside_and_never_sent_in_clear() {
+    let (gw, url) = gateway().await;
+    let p = reseller(&url).await;
+    assert_eq!(
+        p.chat_as(false, Some(SALT_A), &long_prompt())
+            .await
+            .status(),
+        200
+    );
+    let opened = lock(&gw.opened)[0].clone();
+    let salt = trishool_proxy_core::server::cache_salt_for(KEY, SALT_A);
+    assert_eq!(
+        opened["cache_salt"],
+        salt.as_str(),
+        "inside the sealed body"
+    );
+    assert!(opened.get("trishool_prefix_key").is_some(), "{opened}");
+    let clear = seen_in_clear(&gw);
+    assert!(
+        clear.contains("x-trishool-prefix: v2,"),
+        "the hint did go out"
+    );
+    assert!(!clear.to_ascii_lowercase().contains("x-trishool-cache-salt"));
+    assert!(
+        !clear.contains(SALT_A),
+        "the end user's id never travels in clear"
+    );
+    assert!(!clear.contains(&salt), "nor the salt made from it");
+}
+
+#[tokio::test]
+async fn two_end_users_get_different_hints_and_one_end_user_keeps_the_same_hint() {
+    let (gw, url) = gateway().await;
+    let p = reseller(&url).await;
+    let prompt = long_prompt();
+    for salt in [SALT_A, SALT_A, SALT_B] {
+        assert_eq!(p.chat_as(false, Some(salt), &prompt).await.status(), 200);
+    }
+    let keys: Vec<Value> = lock(&gw.opened)
+        .iter()
+        .map(|o| o["trishool_prefix_key"].clone())
+        .collect();
+    assert_eq!(keys[0], keys[1], "one end user's repeats share a cache key");
+    assert_ne!(keys[0], keys[2], "two end users never do");
+    let salts: Vec<Value> = lock(&gw.opened)
+        .iter()
+        .map(|o| o["cache_salt"].clone())
+        .collect();
+    assert_eq!(salts[0], salts[1]);
+    assert_ne!(salts[0], salts[2]);
+    let hints: HashSet<String> = lock(&gw.clear_headers)
+        .iter()
+        .filter_map(|h| h.strip_prefix("x-trishool-prefix: "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        hints.len(),
+        2,
+        "same prompt, two end users, two hints: {hints:?}"
+    );
+}
+
+#[tokio::test]
+async fn without_the_header_the_install_salt_is_used_as_before() {
+    let (gw, url) = gateway().await;
+    let p = reseller(&url).await;
+    // No install salt and no header: no cache_salt at all, as today.
+    assert_eq!(p.chat_as(false, None, PROMPT).await.status(), 200);
+    assert!(lock(&gw.opened)[0].get("cache_salt").is_none());
+    p.svc
+        .inner()
+        .secrets
+        .update(|s| s.cache_salt = Some("install-salt".into()))
+        .unwrap();
+    assert_eq!(p.chat_as(false, None, PROMPT).await.status(), 200);
+    assert_eq!(lock(&gw.opened)[1]["cache_salt"], "install-salt");
+    // With the header, the end user's salt is keyed by the install's own.
+    assert_eq!(p.chat_as(false, Some(SALT_A), PROMPT).await.status(), 200);
+    assert_eq!(
+        lock(&gw.opened)[2]["cache_salt"],
+        trishool_proxy_core::server::cache_salt_for("install-salt", SALT_A).as_str()
+    );
+}
+
+#[tokio::test]
+async fn the_header_wins_over_a_cache_salt_in_the_body() {
+    let (gw, url) = gateway().await;
+    let p = reseller(&url).await;
+    let r = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .bearer_auth(&p.token)
+        .header("X-Trishool-Cache-Salt", SALT_A)
+        .json(
+            &json!({"model": "sealed-model", "cache_salt": "someone-elses",
+            "messages": [{"role": "user", "content": PROMPT}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        lock(&gw.opened)[0]["cache_salt"],
+        trishool_proxy_core::server::cache_salt_for(KEY, SALT_A).as_str()
+    );
+}
+
+#[tokio::test]
+async fn a_bad_cache_salt_header_is_refused_with_400_and_nothing_is_sent() {
+    let (gw, url) = gateway().await;
+    let p = reseller(&url).await;
+    let long = "x".repeat(129);
+    for bad in ["", "has space", "semi;colon", "quote\"", long.as_str()] {
+        refused_with(
+            p.chat_as(false, Some(bad), PROMPT).await,
+            400,
+            "invalid_cache_salt",
+        )
+        .await;
+    }
+    let twice = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .bearer_auth(&p.token)
+        .header("X-Trishool-Cache-Salt", SALT_A)
+        .header("X-Trishool-Cache-Salt", SALT_B)
+        .json(&Proxy::chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    refused_with(twice, 400, "invalid_cache_salt").await;
+    let anthropic = p
+        .http
+        .post(format!("{}/v1/messages", p.url))
+        .header("x-api-key", &p.token)
+        .header("X-Trishool-Cache-Salt", "has space")
+        .json(&json!({"model": "sealed-model", "max_tokens": 16,
+            "messages": [{"role": "user", "content": PROMPT}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anthropic.status(), 400);
+    assert_eq!(
+        gw.routes.load(Ordering::SeqCst),
+        0,
+        "no route was even asked for"
+    );
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn reseller_health_shows_counts_only_and_every_guard_stays_on() {
+    let (_gw, url) = gateway().await;
+    let p = reseller(&url).await;
+    assert_eq!(p.chat_as(false, Some(SALT_A), PROMPT).await.status(), 200);
+    let health = p
+        .http
+        .get(format!("{}/health", p.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+    let text = health.text().await.unwrap();
+    let h: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(h["reseller"], true);
+    assert_eq!(h["protected"], true);
+    assert_eq!(h["requests"], 1);
+    assert_eq!(h["errors"], 0);
+    assert_eq!(h["prompt_tokens"], 9);
+    assert_eq!(h["boxes_proven"], 1);
+    assert!(!text.contains(PROMPT) && !text.contains(SALT_A));
+    // The Local API guards are the same as anywhere else.
+    let no_token = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .json(&Proxy::chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_token.status(), 401);
+    let rebound = p
+        .http
+        .get(format!("{}/health", p.url))
+        .header("Host", "evil.example:8787")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rebound.status(), 421);
+    let page = p
+        .http
+        .post(format!("{}/v1/chat/completions", p.url))
+        .bearer_auth(&p.token)
+        .header("Origin", "https://evil.example")
+        .json(&Proxy::chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 403);
 }

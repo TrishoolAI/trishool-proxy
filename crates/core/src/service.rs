@@ -474,11 +474,26 @@ pub struct Service {
 impl Service {
     /// Opens (or creates) everything under `paths`. Doesn't start protection.
     pub fn open(paths: Paths) -> anyhow::Result<Self> {
+        Self::open_with(paths, |_| {})
+    }
+
+    /// [`Service::open`] with a last change to the settings for this run only (never saved): the
+    /// command line's `serve --reseller`. Reseller mode never uses the keychain and keeps usage
+    /// in memory only.
+    pub fn open_with(mut paths: Paths, tweak: impl FnOnce(&mut Settings)) -> anyhow::Result<Self> {
         paths.ensure()?;
         let mut settings = config::load_settings(&paths)?;
         config::apply_env(&mut settings);
+        tweak(&mut settings);
+        if settings.reseller {
+            paths.keychain = false;
+        }
         let secrets = SecretStore::open(&paths)?;
-        let usage = UsageLog::open(&paths.data_dir);
+        let usage = if settings.reseller {
+            UsageLog::in_memory()
+        } else {
+            UsageLog::open(&paths.data_dir)
+        };
         let agents = Agents::open(&paths.data_dir);
         let client = reqwest::Client::builder()
             .user_agent(concat!("trishool-proxy/", env!("CARGO_PKG_VERSION")))
@@ -876,7 +891,9 @@ impl Service {
     }
 
     /// Saves settings. A changed port or network setting restarts the listener.
-    pub async fn save_settings(&self, next: Settings) -> Result<Snapshot, Problem> {
+    pub async fn save_settings(&self, mut next: Settings) -> Result<Snapshot, Problem> {
+        // Reseller mode is fixed for the life of the process (command line or environment).
+        next.reseller = self.inner.settings().reseller;
         if next.allow_network_access
             && next.client_hosts.is_empty()
             && !next
@@ -1103,6 +1120,40 @@ fn failed_verification(code: &str) -> Verification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reseller_profile_is_for_this_run_only_and_keeps_nothing_per_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::single(dir.path().to_path_buf());
+        let svc = Service::open_with(paths.clone(), |s| s.reseller = true).unwrap();
+        assert!(svc.settings().reseller);
+        // Never the keychain: the owner-only file, even though these paths would allow one.
+        assert_eq!(svc.inner.secrets.backend(), crate::secrets::Backend::File);
+        assert!(dir.path().join("credentials.json").exists());
+        svc.inner.usage.record(crate::types::UsageRecord {
+            id: "req-1".into(),
+            at_ms: 1,
+            agent: "default".into(),
+            model: "m".into(),
+            box_id: String::new(),
+            stream: false,
+            prompt_tokens: 3,
+            completion_tokens: 4,
+            latency_ms: 1,
+            status: "ok".into(),
+            error_code: None,
+            trust: None,
+            receipt_id: None,
+        });
+        assert!(!dir.path().join("usage.jsonl").exists());
+        assert_eq!(svc.snapshot().session.prompt_tokens, 3);
+        // It is never saved: the settings file reads back without it.
+        config::save_settings(&paths, &svc.settings()).unwrap();
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        assert!(!text.contains("reseller"), "{text}");
+        let isolated = Paths::isolated(dir.path().to_path_buf());
+        assert!(!Service::open(isolated).unwrap().settings().reseller);
+    }
 
     fn tee_box(variant: &str, gpus: usize) -> ProvenBox {
         let gpus_fact = if gpus == 0 {

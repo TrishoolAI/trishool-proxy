@@ -6,6 +6,9 @@
 //!   its owner (0600), like Phala's `credentials.toml`. Chosen with `TRISHOOL_SECRETS=file`, or
 //!   automatically when the keychain can't be reached.
 //! - `TRISHOOL_API_KEY` in the environment wins over both and is never written anywhere.
+//!   `TRISHOOL_API_KEY_FILE` names a file holding the key instead (Docker/Kubernetes secrets):
+//!   it must be readable by its owner only, else start-up stops. Never copied anywhere.
+//! - `TRISHOOL_LOCAL_TOKEN` (24 characters or more) is the default local token on every start.
 //!
 //! The UI never reads the API key back: it gets only its last 4 characters.
 
@@ -104,9 +107,19 @@ pub fn last4(key: &str) -> String {
 impl SecretStore {
     pub fn open(paths: &Paths) -> anyhow::Result<Self> {
         let file = paths.config_dir.join("credentials.json");
-        let env_key = std::env::var("TRISHOOL_API_KEY")
+        let env_key = match std::env::var("TRISHOOL_API_KEY")
             .ok()
-            .filter(|k| !k.trim().is_empty());
+            .filter(|k| !k.trim().is_empty())
+        {
+            Some(k) => Some(k.trim().to_owned()),
+            None => match std::env::var("TRISHOOL_API_KEY_FILE")
+                .ok()
+                .filter(|p| !p.trim().is_empty())
+            {
+                Some(p) => Some(read_key_file(std::path::Path::new(p.trim()))?),
+                None => None,
+            },
+        };
         let wants_file = std::env::var("TRISHOOL_SECRETS").is_ok_and(|v| v == "file");
         let (backend, secrets) = if wants_file || !paths.keychain || !cfg!(feature = "keychain") {
             (Backend::File, read_file(&file)?)
@@ -157,14 +170,19 @@ impl SecretStore {
     }
 
     fn ensure_default_token(&self) -> anyhow::Result<()> {
-        if self.get().tokens.contains_key(DEFAULT_AGENT) {
+        // A token handed in by the environment (Docker, resellers) is used as is, on every start.
+        let given = std::env::var("TRISHOOL_LOCAL_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty());
+        if given.as_ref().is_some_and(|t| t.len() < 24) {
+            tracing::warn!("TRISHOOL_LOCAL_TOKEN is shorter than 24 characters; it is not used");
+        }
+        let given = given.filter(|t| t.len() >= 24);
+        let current = self.get().tokens.get(DEFAULT_AGENT).cloned();
+        if current.is_some() && (given.is_none() || given == current) {
             return Ok(());
         }
-        // A token handed in by the environment (Docker) is used as is.
-        let token = std::env::var("TRISHOOL_LOCAL_TOKEN")
-            .ok()
-            .filter(|t| t.len() >= 24)
-            .unwrap_or_else(|| new_token(DEFAULT_AGENT));
+        let token = given.unwrap_or_else(|| new_token(DEFAULT_AGENT));
         self.update(|s| {
             s.tokens.insert(DEFAULT_AGENT.into(), token);
         })?;
@@ -189,6 +207,41 @@ fn constant_eq(a: &[u8], b: &[u8]) -> bool {
         return false;
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The API key from a file (`TRISHOOL_API_KEY_FILE`). The file must be readable by its owner only
+/// (no group or other bits on Unix), as `credentials.json` is; anything else stops start-up
+/// rather than run on a key others on the machine can read.
+pub fn read_key_file(path: &std::path::Path) -> anyhow::Result<String> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        anyhow::anyhow!(
+            "TRISHOOL_API_KEY_FILE {} can't be read: {e}",
+            path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            anyhow::bail!(
+                "TRISHOOL_API_KEY_FILE {} is readable by others; make it owner-only (chmod 600)",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    let key = std::fs::read_to_string(path).map_err(|e| {
+        anyhow::anyhow!(
+            "TRISHOOL_API_KEY_FILE {} can't be read: {e}",
+            path.display()
+        )
+    })?;
+    let key = key.trim().to_owned();
+    if key.is_empty() {
+        anyhow::bail!("TRISHOOL_API_KEY_FILE {} is empty", path.display());
+    }
+    Ok(key)
 }
 
 fn read_file(path: &PathBuf) -> anyhow::Result<Secrets> {
@@ -268,5 +321,31 @@ mod tests {
         }
         assert!(mask(&token).starts_with("sk-tri-local-••••"));
         assert_eq!(mask("sk-tri-codex-ab-cd-efgh"), "sk-tri-codex-••••efgh");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_must_be_owner_only_and_not_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        std::fs::write(&path, "  tri-key-1234\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let refused = read_key_file(&path).unwrap_err().to_string();
+        assert!(refused.contains("readable by others"), "{refused}");
+        assert!(
+            !refused.contains("tri-key-1234"),
+            "the key is never in an error"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_key_file(&path).unwrap(), "tri-key-1234");
+        std::fs::write(&path, "\n").unwrap();
+        assert!(
+            read_key_file(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("empty")
+        );
+        assert!(read_key_file(&dir.path().join("missing")).is_err());
     }
 }
