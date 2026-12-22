@@ -10,6 +10,7 @@
 //! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend on a fresh route, once per changed box, at most 3 resends (all sends stay under the 100 s cap) |
 //! | Next box | on `sealed_box_unavailable`: next on the list or the 409's `X-Trishool-Route`; on a refused proof (`box_proof_refused:*`, nothing sealed): next on the list; ≤ 3 boxes |
 //! | Release | a TEE box's compose must be on the published list (`/v1/public/attestations`, read ≤ once a minute), not retired, same OS image where listed; checked at proof and on each kept-proof use |
+//! | Refused box | a box that failed its proof is skipped in route order for 30 s (`REFUSED_FOR`), then proved again; outages, box-trust passing over and testing mode are never remembered |
 //! | Checker down | `dstack_verifier_unavailable` / `nras_unavailable`: 503, retried once, kept proofs untouched |
 //! | Retry | once, on a fresh route, for 409/502/503/504 and `route_token_refused`; 1 s first on `no_capacity` |
 //! | Route token | sent as `X-Trishool-Route-Token`; renewed first if older than 6 s (it lives 10 s) |
@@ -86,6 +87,10 @@ impl std::fmt::Debug for Route {
             .finish()
     }
 }
+
+/// How long a box that failed its proof is skipped in route order before it is proved again
+/// (F4: a canary on an unpublished release would otherwise cost every request one proof).
+pub const REFUSED_FOR: Duration = Duration::from_secs(30);
 
 /// How long the platform's published release list (`/v1/public/attestations`) is reused.
 pub const LIST_FRESH: Duration = Duration::from_secs(60);
@@ -349,6 +354,12 @@ pub struct Engine {
     not_enforced_sends: std::sync::atomic::AtomicU64,
     /// The platform's published release list (`references[]`) and when it was read.
     published: Mutex<Option<(Instant, Arc<Vec<Value>>)>>,
+    /// Boxes that failed their proof (`box_proof_refused:*`, enforcement on), with the code and
+    /// when, on this engine's clock: skipped in route order for `REFUSED_FOR`. Never checker or
+    /// list outages, never box-trust passing over, never in testing mode.
+    refused: Mutex<HashMap<String, (String, Instant)>>,
+    /// Added to `Instant::now()` for the refusal memory (tests move time without sleeping).
+    clock_offset: Mutex<Duration>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -423,7 +434,44 @@ impl Engine {
             deadlines: Mutex::new(Deadlines::default()),
             not_enforced_sends: std::sync::atomic::AtomicU64::new(0),
             published: Mutex::new(None),
+            refused: Mutex::new(HashMap::new()),
+            clock_offset: Mutex::new(Duration::ZERO),
         })
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + *lock(&self.clock_offset)
+    }
+
+    /// Moves the refusal memory's clock forward (tests).
+    pub fn advance_clock(&self, by: Duration) {
+        *lock(&self.clock_offset) += by;
+    }
+
+    /// The boxes remembered as refused right now, with their codes.
+    pub fn remembered_refusals(&self) -> Vec<(String, String)> {
+        let now = self.now();
+        lock(&self.refused)
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) < REFUSED_FOR)
+            .map(|(id, (code, _))| (id.clone(), code.clone()))
+            .collect()
+    }
+
+    /// The refusal this box is remembered by, if it failed its proof under `REFUSED_FOR` ago.
+    fn remembered(&self, server_id: &str) -> Option<ProxyError> {
+        let now = self.now();
+        let mut refused = lock(&self.refused);
+        match refused.get(server_id) {
+            Some((code, at)) if now.duration_since(*at) < REFUSED_FOR => {
+                Some(ProxyError::new(502, code.clone()))
+            }
+            Some(_) => {
+                refused.remove(server_id);
+                None
+            }
+            None => None,
+        }
     }
 
     /// Drops the kept published list, so the next check reads it again (tests).
@@ -760,6 +808,7 @@ impl Engine {
                         // checks it again.
                         Ok(p) if p.not_enforced.is_some() => {}
                         Ok(p) => {
+                            lock(&me.refused).remove(&id);
                             lock(&me.boxes).insert(id, p.clone());
                         }
                         Err(e) => {
@@ -771,6 +820,14 @@ impl Engine {
                             }
                             if ruled_out_by_kind(&e.code) {
                                 lock(&me.ruled_out).insert(id, (e.code.clone(), Instant::now()));
+                            } else if me.cfg.enforce
+                                && e.code.starts_with("box_proof_refused:")
+                                && !passed_over(&e.code)
+                            {
+                                // F4: skipped in route order for REFUSED_FOR. Outages (503) and
+                                // box-trust passing over are never remembered.
+                                let at = me.now();
+                                lock(&me.refused).insert(id, (e.code.clone(), at));
                             }
                         }
                     }
@@ -1108,6 +1165,7 @@ impl Engine {
         let mut tried: Vec<String> = vec![];
         let mut seen: Vec<String> = refused.clone();
         let mut passed: Option<ProxyError> = None;
+        let mut remembered: Option<ProxyError> = None;
         let mut failure = ProxyError::new(503, "no_sealed_box");
         // Only boxes this proxy may use count toward BOX_TRIES (N34): a box its box trust rules
         // out is passed over without using up a try, so [TEE, TEE, plain] still reaches the plain
@@ -1118,6 +1176,11 @@ impl Engine {
                 continue;
             }
             seen.push(id.clone());
+            // F4: failed its proof under REFUSED_FOR ago: skipped without a proof, not a try.
+            if let Some(e) = self.remembered(&id) {
+                remembered = Some(e);
+                continue;
+            }
             match self.send_to(&model, &id, &route, body, hint, proof).await {
                 Ok(sent) => return Ok(sent),
                 // This proxy won't use this kind of box (box trust, or no operator key pinned):
@@ -1158,6 +1221,13 @@ impl Engine {
                     failure = e;
                 }
             }
+        }
+        if tried.is_empty()
+            && let Some(e) = remembered
+        {
+            // Every box on offer is remembered as refused: its refusal, with no proof call.
+            *lock(proof) = Some(Err(e.clone()));
+            return Err(e);
         }
         match passed {
             // Every box on offer was passed over: the setting's own clean 503 when the kind ruled
