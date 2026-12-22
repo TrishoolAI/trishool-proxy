@@ -16,6 +16,9 @@ use trishool_proxy_core::{Problem, Protection, Service, Snapshot};
 
 /// How often a failed or offline proxy tries to prove the gateway again.
 const RETRY_EVERY: Duration = Duration::from_secs(30);
+/// Reseller mode retries sooner: a server waiting on its verifier or the gateway should be back
+/// within seconds.
+const RESELLER_RETRY_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +45,13 @@ enum Command {
         /// Listen only; don't start protection.
         #[arg(long)]
         no_protect: bool,
+        /// Reseller mode: the server profile run beside a reseller's own servers. The API key
+        /// comes from TRISHOOL_API_KEY or TRISHOOL_API_KEY_FILE (or a saved owner-only file),
+        /// never the keychain; nothing per request is written to disk; logs are JSON lines with
+        /// ids and counts only. Every Local API guard stays on.
+        #[arg(long, env = "TRISHOOL_RESELLER",
+            value_parser = clap::builder::BoolishValueParser::new())]
+        reseller: bool,
     },
     /// Is protection on, and where do tools connect?
     Status,
@@ -66,12 +76,17 @@ enum Command {
         limit: usize,
     },
     /// One request's signed receipt, as the box signed it (checked on the website, not here).
+    /// ID is the proxy's request id (`req-…`) or the receipt id (`rcpt-…`).
     Receipt { id: String },
     /// Connect coding agents to the proxy.
     #[command(subcommand)]
     Agents(AgentsCmd),
     /// Check everything step by step, including which hardware was proven.
-    Doctor,
+    Doctor {
+        /// Prove a box for this model (default: the first sealed model).
+        #[arg(long)]
+        model: Option<String>,
+    },
     /// Show or change settings.
     #[command(subcommand)]
     Settings(SettingsCmd),
@@ -143,19 +158,26 @@ enum SettingsCmd {
 fn main() {
     let cli = Cli::parse();
     let verbose = matches!(cli.command, Command::Serve { .. });
-    tracing_subscriber::fmt()
+    let reseller = matches!(cli.command, Command::Serve { reseller: true, .. });
+    let filter = tracing_subscriber::EnvFilter::try_from_env("TRISHOOL_LOG").unwrap_or_else(|_| {
+        if verbose {
+            "info".into()
+        } else {
+            "warn".into()
+        }
+    });
+    let logs = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("TRISHOOL_LOG").unwrap_or_else(|_| {
-                if verbose {
-                    "info".into()
-                } else {
-                    "warn".into()
-                }
-            }),
-        )
-        .init();
+        .with_env_filter(filter);
+    if reseller {
+        // One JSON object per line: ids, codes and counts, never content.
+        logs.json()
+            .flatten_event(true)
+            .with_current_span(false)
+            .init();
+    } else {
+        logs.with_ansi(std::io::stderr().is_terminal()).init();
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
         Err(e) => fail(&format!("couldn't start: {e}")),
@@ -191,10 +213,15 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         Some(dir) => Paths::single(dir),
         None => Paths::default_for_app()?,
     };
-    let svc = Service::open(paths).context("couldn't open the proxy's folders")?;
+    let reseller = matches!(cli.command, Command::Serve { reseller: true, .. });
+    let svc = Service::open_with(paths, |s| s.reseller |= reseller)
+        .context("couldn't open the proxy's folders")?;
     let j = cli.json;
     match cli.command {
-        Command::Serve { no_protect } => serve(&svc, no_protect).await,
+        Command::Serve { no_protect, .. } if svc.settings().reseller => {
+            serve_reseller(&svc, no_protect).await
+        }
+        Command::Serve { no_protect, .. } => serve(&svc, no_protect).await,
         Command::Status => status(&svc, j).await,
         Command::Login { stdin } => {
             let key = read_key(stdin)?;
@@ -332,7 +359,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             Ok(0)
         }
         Command::Agents(cmd) => agents(&svc, cmd, j).await,
-        Command::Doctor => doctor(&svc, j).await,
+        Command::Doctor { model } => doctor(&svc, j, model.as_deref()).await,
         Command::Settings(cmd) => settings(&svc, cmd, j).await,
     }
 }
@@ -390,6 +417,56 @@ async fn serve(svc: &Service, no_protect: bool) -> anyhow::Result<i32> {
         }
     }
     eprintln!("Stopping.");
+    svc.stop();
+    svc.stop_serving();
+    Ok(0)
+}
+
+/// `serve --reseller`: as `serve`, with every message a JSON log line, and no start without an
+/// API key (there is no one to type `login` on a server).
+async fn serve_reseller(svc: &Service, no_protect: bool) -> anyhow::Result<i32> {
+    if !svc.snapshot().signed_in {
+        bail!(
+            "reseller mode needs an API key: set TRISHOOL_API_KEY, or TRISHOOL_API_KEY_FILE to an owner-only file"
+        );
+    }
+    let addr = svc.serve().await.map_err(|p| problem(&p))?;
+    let s = svc.settings();
+    tracing::info!(%addr, gateway = %s.gateway_url, box_trust = %s.box_trust,
+        compose_pinned = !s.release.compose_hashes.is_empty(),
+        os_image_pinned = !s.release.os_image_hash.is_empty(),
+        "reseller mode: local API listening");
+    if s.allow_network_access && s.client_hosts.is_empty() {
+        tracing::warn!(
+            "TRISHOOL_CLIENT_HOSTS is empty: only Host 127.0.0.1, localhost or [::1] is accepted; list the names or IPs your servers use"
+        );
+    }
+    let report = |snap: &Snapshot| match &snap.problem {
+        None => tracing::info!(protection = ?snap.protection, "protection"),
+        Some(p) => tracing::warn!(protection = ?snap.protection, code = %p.code, "protection"),
+    };
+    if !no_protect {
+        report(&svc.start().await);
+    }
+    let stop = shutdown();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            () = &mut stop => break,
+            () = tokio::time::sleep(RESELLER_RETRY_EVERY) => {
+                let snap = svc.snapshot();
+                if !no_protect && matches!(snap.protection, Protection::Failed | Protection::Offline) {
+                    report(&svc.start().await);
+                }
+            }
+        }
+    }
+    let session = svc.snapshot().session;
+    tracing::info!(
+        requests = session.requests,
+        errors = session.errors,
+        "stopping"
+    );
     svc.stop();
     svc.stop_serving();
     Ok(0)
@@ -549,7 +626,7 @@ async fn agents(svc: &Service, cmd: AgentsCmd, j: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
+async fn doctor(svc: &Service, j: bool, model: Option<&str>) -> anyhow::Result<i32> {
     let mut steps: Vec<Value> = vec![];
     let mut step = |name: &str, ok: bool, detail: String| {
         if !j {
@@ -595,7 +672,11 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
         let on = proved.protection == Protection::Protected;
         good &= step("Protection", on, describe(&proved));
         // A pass means one real box was proven for a sealed model, as a request would prove it.
-        let probe = if on { Some(svc.probe().await) } else { None };
+        let probe = if on {
+            Some(svc.probe_model(model).await)
+        } else {
+            None
+        };
         if let Some(probe) = &probe {
             good &= step(
                 "Proof",

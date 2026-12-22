@@ -11,6 +11,7 @@
 //! | `TRISHOOL_PORT`, `TRISHOOL_LISTEN` | Local API port and bind address |
 //! | `TRISHOOL_ALLOW_NETWORK_ACCESS=1` | allow a non-loopback bind |
 //! | `TRISHOOL_CLIENT_HOSTS` | extra Host values, comma-separated |
+//! | `TRISHOOL_RESELLER=1` | reseller mode (as `serve --reseller`): no keychain, no per-request files, JSON logs |
 //! | `TRISHOOL_E2E_HINT=0` | no prefix hint |
 //! | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL: on this machine (`http://localhost`, `127.0.0.1`, `::1`), or another machine over `https://` with a pin; anything else stops start-up |
 //! | `TRISHOOL_E2E_VERIFIER_PIN` | SHA-256 (hex) of the verifier certificate's public key (SPKI); required for a verifier on another machine |
@@ -203,6 +204,9 @@ pub fn apply_env(s: &mut Settings) {
     }
     if let Some(v) = env("TRISHOOL_ALLOW_NETWORK_ACCESS") {
         s.allow_network_access = matches!(v.as_str(), "1" | "true" | "yes");
+    }
+    if let Some(v) = env("TRISHOOL_RESELLER") {
+        s.reseller = matches!(v.trim(), "1" | "true" | "yes");
     }
     if let Some(v) = env("TRISHOOL_CLIENT_HOSTS") {
         s.client_hosts = list(&v);

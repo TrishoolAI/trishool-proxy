@@ -474,11 +474,26 @@ pub struct Service {
 impl Service {
     /// Opens (or creates) everything under `paths`. Doesn't start protection.
     pub fn open(paths: Paths) -> anyhow::Result<Self> {
+        Self::open_with(paths, |_| {})
+    }
+
+    /// [`Service::open`] with a last change to the settings for this run only (never saved): the
+    /// command line's `serve --reseller`. Reseller mode never uses the keychain and keeps usage
+    /// in memory only.
+    pub fn open_with(mut paths: Paths, tweak: impl FnOnce(&mut Settings)) -> anyhow::Result<Self> {
         paths.ensure()?;
         let mut settings = config::load_settings(&paths)?;
         config::apply_env(&mut settings);
+        tweak(&mut settings);
+        if settings.reseller {
+            paths.keychain = false;
+        }
         let secrets = SecretStore::open(&paths)?;
-        let usage = UsageLog::open(&paths.data_dir);
+        let usage = if settings.reseller {
+            UsageLog::in_memory()
+        } else {
+            UsageLog::open(&paths.data_dir)
+        };
         let agents = Agents::open(&paths.data_dir);
         let client = reqwest::Client::builder()
             .user_agent(concat!("trishool-proxy/", env!("CARGO_PKG_VERSION")))
@@ -587,6 +602,11 @@ impl Service {
     /// Proves one box for the first sealed model, as a request would, and sends nothing: what
     /// Verify again and `doctor` show. Needs protection on.
     pub async fn probe(&self) -> Result<Verification, Problem> {
+        self.probe_model(None).await
+    }
+
+    /// [`Service::probe`] for this model (`doctor --model`), or the first sealed one.
+    pub async fn probe_model(&self, model: Option<&str>) -> Result<Verification, Problem> {
         let Some(engine) = self.inner.engine() else {
             return Err(problem(
                 "not_protected",
@@ -595,7 +615,10 @@ impl Service {
             ));
         };
         let models = self.inner.models(false).await?;
-        let Some(model) = models.iter().find(|m| m.sealed) else {
+        let Some(model) = models
+            .iter()
+            .find(|m| m.sealed && model.is_none_or(|wanted| m.id == wanted))
+        else {
             return Err(problem(
                 "no_sealed_model",
                 "No sealed model is offered, so no box could be checked.",
@@ -744,6 +767,26 @@ impl Service {
                     );
                     (p, Some(failed_verification("dstack_verifier_unavailable")))
                 })?;
+                // A server must not say it is protected while no box could be proven: in
+                // reseller mode the verifier has to answer first (any HTTP answer will do).
+                if settings.reseller
+                    && client
+                        .get(&settings.verifier_url)
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                        .is_err()
+                {
+                    let p = problem(
+                        "dstack_verifier_unavailable",
+                        format!(
+                            "The dstack-verifier at {} doesn't answer, so no box can be proven.",
+                            settings.verifier_url
+                        ),
+                        "Start it (the Docker image runs one), or set TRISHOOL_E2E_VERIFIER.",
+                    );
+                    return Err((p, Some(failed_verification("dstack_verifier_unavailable"))));
+                }
                 (
                     Arc::new(DstackVerifierHttp::new(&settings.verifier_url, client)),
                     i.gpu.clone(),
@@ -876,7 +919,9 @@ impl Service {
     }
 
     /// Saves settings. A changed port or network setting restarts the listener.
-    pub async fn save_settings(&self, next: Settings) -> Result<Snapshot, Problem> {
+    pub async fn save_settings(&self, mut next: Settings) -> Result<Snapshot, Problem> {
+        // Reseller mode is fixed for the life of the process (command line or environment).
+        next.reseller = self.inner.settings().reseller;
         if next.allow_network_access
             && next.client_hosts.is_empty()
             && !next
@@ -953,8 +998,8 @@ impl Service {
             .usage
             .list(usize::MAX, None)
             .into_iter()
-            .find(|r| r.id == id)?;
-        let kept = self.inner.usage.receipt(id);
+            .find(|r| r.id == id || r.receipt_id.as_deref() == Some(id))?;
+        let kept = self.inner.usage.receipt(&record.id);
         let receipt = kept
             .as_ref()
             .and_then(|k| k.get("receipt").cloned())
@@ -1103,6 +1148,40 @@ fn failed_verification(code: &str) -> Verification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reseller_profile_is_for_this_run_only_and_keeps_nothing_per_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::single(dir.path().to_path_buf());
+        let svc = Service::open_with(paths.clone(), |s| s.reseller = true).unwrap();
+        assert!(svc.settings().reseller);
+        // Never the keychain: the owner-only file, even though these paths would allow one.
+        assert_eq!(svc.inner.secrets.backend(), crate::secrets::Backend::File);
+        assert!(dir.path().join("credentials.json").exists());
+        svc.inner.usage.record(crate::types::UsageRecord {
+            id: "req-1".into(),
+            at_ms: 1,
+            agent: "default".into(),
+            model: "m".into(),
+            box_id: String::new(),
+            stream: false,
+            prompt_tokens: 3,
+            completion_tokens: 4,
+            latency_ms: 1,
+            status: "ok".into(),
+            error_code: None,
+            trust: None,
+            receipt_id: None,
+        });
+        assert!(!dir.path().join("usage.jsonl").exists());
+        assert_eq!(svc.snapshot().session.prompt_tokens, 3);
+        // It is never saved: the settings file reads back without it.
+        config::save_settings(&paths, &svc.settings()).unwrap();
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        assert!(!text.contains("reseller"), "{text}");
+        let isolated = Paths::isolated(dir.path().to_path_buf());
+        assert!(!Service::open(isolated).unwrap().settings().reseller);
+    }
 
     fn tee_box(variant: &str, gpus: usize) -> ProvenBox {
         let gpus_fact = if gpus == 0 {

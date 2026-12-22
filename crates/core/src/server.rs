@@ -9,6 +9,12 @@
 //!    local token; the token names the agent for the usage log. Else 401.
 //! 4. Inference needs verified protection; else 503 `not_protected`.
 //!
+//! Per-end-user cache salt: a reseller serving many end users from one key sends
+//! `X-Trishool-Cache-Salt: <opaque id>` per request. The proxy turns it into this end user's
+//! `cache_salt` (keyed with the install's own salt, or the API key: see [`cache_salt_for`]), puts
+//! it inside the sealed body and derives the prefix hint from it; the header itself never leaves
+//! this machine. No header: the install's own salt, as before. A malformed header is a 400.
+//!
 //! Endpoints: `POST /v1/chat/completions` (sealed), `POST /v1/messages` (Anthropic, sealed),
 //! `POST /v1/messages/count_tokens` (estimate), `GET /v1/models`, `GET /health`. Anything else
 //! is 404 and never forwarded. The real API key never leaves the proxy; prompts, answers and
@@ -58,6 +64,50 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// The reseller's per-end-user cache salt header (an opaque id per end user).
+pub const CACHE_SALT_HEADER: &str = "x-trishool-cache-salt";
+const END_USER_SALT_LABEL: &[u8] = b"trishool-end-user-cache-salt-v1";
+const MAX_END_USER_SALT: usize = 128;
+
+/// The end user's id from `X-Trishool-Cache-Salt`: `Ok(None)` when absent, `Err` when it is
+/// sent more than once, empty, longer than 128 bytes or outside `A-Z a-z 0-9 . _ : @ + / = -`.
+pub fn end_user_salt(headers: &HeaderMap) -> Result<Option<String>, ProxyError> {
+    let mut values = headers.get_all(CACHE_SALT_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let bad = || ProxyError::new(400, "invalid_cache_salt");
+    if values.next().is_some() {
+        return Err(bad());
+    }
+    let id = value.to_str().map_err(|_| bad())?;
+    let ok = !id.is_empty()
+        && id.len() <= MAX_END_USER_SALT
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:@+/=-".contains(&b));
+    if ok {
+        Ok(Some(id.to_owned()))
+    } else {
+        Err(bad())
+    }
+}
+
+/// The `cache_salt` sealed for one end user:
+/// `hex(HMAC-SHA256(key = install salt or API key, "trishool-end-user-cache-salt-v1" 0x00 id))`.
+/// Keyed per install, so two resellers' end users with the same id never share a box's prefix
+/// cache, and the box never sees the reseller's raw end-user id.
+pub fn cache_salt_for(base: &str, end_user: &str) -> String {
+    use hmac::{Hmac, Mac};
+    let Ok(mut mac) = Hmac::<sha2::Sha256>::new_from_slice(base.as_bytes()) else {
+        unreachable!("HMAC takes a key of any length")
+    };
+    mac.update(END_USER_SALT_LABEL);
+    mac.update(&[0]);
+    mac.update(end_user.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
 pub fn error(status: u16, code: &str) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     (
@@ -99,6 +149,9 @@ pub fn plain(code: &str) -> String {
         "no_sealed_answer" => "The box's answer wasn't a single sealed answer.",
         "sealed_stream_broken" => "The sealed answer stream broke or arrived out of order.",
         "invalid_request" => "The request body isn't a valid chat request.",
+        "invalid_cache_salt" => {
+            "X-Trishool-Cache-Salt must be one value of 1 to 128 characters: letters, digits and . _ : @ + / = -"
+        }
         _ => "The request failed.",
     }
     .to_owned()
@@ -167,15 +220,32 @@ async fn guard(State(state): State<AppState>, mut req: Request, next: Next) -> R
     next.run(req).await
 }
 
+/// No token needed. Reseller mode adds counts (never content): requests, errors, tokens since
+/// start, and how many boxes are proven right now; and answers 503 until protected.
 async fn health(State(state): State<AppState>) -> Response {
     let protection = state.protection();
-    axum::Json(json!({
+    let mut body = json!({
         "ok": true,
         "protected": protection == Protection::Protected,
         "protection": protection,
         "version": crate::VERSION,
-    }))
-    .into_response()
+    });
+    if state.settings().reseller {
+        let session = state.usage.session();
+        body["reseller"] = json!(true);
+        body["requests"] = json!(session.requests);
+        body["errors"] = json!(session.errors);
+        body["prompt_tokens"] = json!(session.prompt_tokens);
+        body["completion_tokens"] = json!(session.completion_tokens);
+        body["since_ms"] = json!(session.since_ms);
+        body["boxes_proven"] = json!(state.engine().map_or(0, |e| e.proven_boxes().len()));
+        // Ready only once protected: a load balancer or `docker run --health` sends nothing
+        // before the proxy can prove a box.
+        if protection != Protection::Protected {
+            return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+        }
+    }
+    axum::Json(body).into_response()
 }
 
 async fn models(State(state): State<AppState>) -> Response {
@@ -216,6 +286,16 @@ pub enum Piece {
 
 /// The gateway's receipt id header, passed through to the client on every answer.
 pub const RECEIPT_ID_HEADER: &str = "x-receipt-id";
+/// SHA-256 (hex) of the exact JSON this proxy sealed: the receipt's `req_sha256`. The proxy adds
+/// fields before sealing (its response key, `max_tokens`, cache salt, hint key), so the client's
+/// own body never hashes to it; this lets a receipt's request hash be matched without keeping or
+/// showing the sealed bytes (they hold the hint key).
+pub const REQUEST_SHA_HEADER: &str = "x-trishool-request-sha256";
+
+fn request_sha(sent: &engine::Sent) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(&sent.sealed.plaintext))
+}
 
 /// The gateway's `x-receipt-id`, read before the answer body is consumed. Kept only when it looks
 /// like an id (at most 128 of `A-Z a-z 0-9 _ -`); anything else is dropped, never stored.
@@ -236,9 +316,12 @@ pub fn is_receipt_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn with_receipt_id(mut r: Response, receipt_id: Option<&str>) -> Response {
+fn with_receipt_id(mut r: Response, receipt_id: Option<&str>, request_sha: &str) -> Response {
     if let Some(v) = receipt_id.and_then(|id| header::HeaderValue::from_str(id).ok()) {
         r.headers_mut().insert(RECEIPT_ID_HEADER, v);
+    }
+    if let Ok(v) = header::HeaderValue::from_str(request_sha) {
+        r.headers_mut().insert(REQUEST_SHA_HEADER, v);
     }
     r
 }
@@ -252,6 +335,10 @@ struct Started {
     at_ms: u64,
     /// The gateway's receipt id, once the answer's headers named one.
     receipt_id: Option<String>,
+    /// The request carried a per-end-user cache salt (the value is never kept or logged).
+    end_user_salt: bool,
+    /// SHA-256 of the sealed JSON, once sealed.
+    request_sha: String,
 }
 
 impl Started {
@@ -289,7 +376,13 @@ impl Started {
         });
         state.bump();
         tracing::info!(id = %self.id, agent = %self.agent, model = %self.model,
-            box_id = %proven.map(|p| p.server_id.as_str()).unwrap_or(""), error = ?error,
+            box_id = %proven.map(|p| p.server_id.as_str()).unwrap_or(""),
+            trust = proven.map(|p| crate::engine::trust_word(p.trust)).unwrap_or(""),
+            stream = self.stream, end_user_salt = self.end_user_salt,
+            prompt_tokens = n("prompt_tokens"), completion_tokens = n("completion_tokens"),
+            receipt_id = self.receipt_id.as_deref().unwrap_or(""),
+            status = if error.is_some() { "error" } else { "ok" },
+            error = error.unwrap_or(""),
             ms = self.at.elapsed().as_millis() as u64, "request");
     }
 }
@@ -300,12 +393,13 @@ fn request_id() -> String {
     format!("req-{}", hex::encode(raw))
 }
 
-/// Prepares and sends a chat body: defaults, hint, route, proof, seal.
+/// Prepares and sends a chat body: defaults, cache salt, hint, route, proof, seal.
 async fn send_chat(
     state: &Inner,
     engine: &Arc<Engine>,
     mut body: Map<String, Value>,
     conversation: Option<&str>,
+    end_user: Option<&str>,
 ) -> Result<engine::Sent, ProxyError> {
     if !body.get("model").is_some_and(Value::is_string) {
         return Err(ProxyError::new(400, "invalid_request:model"));
@@ -313,8 +407,22 @@ async fn send_chat(
     if body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_none() {
         body.insert("max_tokens".into(), json!(DEFAULT_MAX_TOKENS));
     }
-    if let Some(salt) = state.secrets.get().cache_salt {
-        body.entry("cache_salt").or_insert(Value::String(salt));
+    let install_salt = state.secrets.get().cache_salt;
+    match end_user {
+        // The end user's salt wins over anything the body carries: one end user can't pick
+        // another's cache.
+        Some(id) => {
+            let base = install_salt.unwrap_or_else(|| engine.cfg.api_key.clone());
+            body.insert(
+                "cache_salt".into(),
+                Value::String(cache_salt_for(&base, id)),
+            );
+        }
+        None => {
+            if let Some(salt) = install_salt {
+                body.entry("cache_salt").or_insert(Value::String(salt));
+            }
+        }
     }
     let hint = engine.hint_headers(&mut body, conversation);
     engine.send(body, hint).await
@@ -411,6 +519,10 @@ async fn whole(
             "trishool_request_id".into(),
             Value::String(started.id.clone()),
         );
+        obj.insert(
+            "trishool_request_sha256".into(),
+            Value::String(started.request_sha.clone()),
+        );
     }
     Ok(answer)
 }
@@ -482,6 +594,10 @@ async fn chat(
         Ok(e) => e,
         Err(r) => return r,
     };
+    let end_user = match end_user_salt(&headers) {
+        Ok(u) => u,
+        Err(e) => return proxy_error(&e),
+    };
     let body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(r) => return r,
@@ -500,11 +616,13 @@ async fn chat(
         at: Instant::now(),
         at_ms: now_ms(),
         receipt_id: None,
+        end_user_salt: end_user.is_some(),
+        request_sha: String::new(),
     };
     let conversation = headers
         .get("x-trishool-conversation-id")
         .and_then(|v| v.to_str().ok());
-    let sent = match send_chat(&state, &engine, body, conversation).await {
+    let sent = match send_chat(&state, &engine, body, conversation, end_user.as_deref()).await {
         Ok(s) => s,
         Err(e) => {
             started.record(&state, None, None, Some(&e.code));
@@ -513,12 +631,14 @@ async fn chat(
     };
     let receipt_id = receipt_id_of(&sent);
     started.receipt_id = receipt_id.clone();
+    started.request_sha = request_sha(&sent);
+    let sha = started.request_sha.clone();
     if !stream {
         let r = match whole(&state, &started, sent).await {
             Ok(answer) => axum::Json(answer).into_response(),
             Err(e) => proxy_error(&e),
         };
-        return with_receipt_id(r, receipt_id.as_deref());
+        return with_receipt_id(r, receipt_id.as_deref(), &sha);
     }
     let chunk_id = format!("chatcmpl-e2e-{}", &started.id[4..]);
     let created = now_ms() / 1000;
@@ -546,7 +666,7 @@ async fn chat(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body))
         .unwrap_or_else(|_| error(500, "internal"));
-    with_receipt_id(response, receipt_id.as_deref())
+    with_receipt_id(response, receipt_id.as_deref(), &sha)
 }
 
 async fn count_tokens(bytes: Bytes) -> Response {
@@ -558,11 +678,16 @@ async fn count_tokens(bytes: Bytes) -> Response {
 async fn messages(
     State(state): State<AppState>,
     axum::Extension(Agent(agent)): axum::Extension<Agent>,
+    headers: HeaderMap,
     bytes: Bytes,
 ) -> Response {
     let engine = match engine_or_refuse(&state) {
         Ok(e) => e,
         Err(r) => return r,
+    };
+    let end_user = match end_user_salt(&headers) {
+        Ok(u) => u,
+        Err(e) => return anthropic::error(e.status, "invalid_request_error", &plain(&e.code)),
     };
     let req = match parse_body(&bytes) {
         Ok(b) => Value::Object(b),
@@ -590,8 +715,10 @@ async fn messages(
         at: Instant::now(),
         at_ms: now_ms(),
         receipt_id: None,
+        end_user_salt: end_user.is_some(),
+        request_sha: String::new(),
     };
-    let sent = match send_chat(&state, &engine, body, None).await {
+    let sent = match send_chat(&state, &engine, body, None, end_user.as_deref()).await {
         Ok(s) => s,
         Err(e) => {
             started.record(&state, None, None, Some(&e.code));
@@ -601,6 +728,8 @@ async fn messages(
     // The receipt id travels as a header, as on the OpenAI route.
     let receipt_id = receipt_id_of(&sent);
     started.receipt_id = receipt_id.clone();
+    started.request_sha = request_sha(&sent);
+    let sha = started.request_sha.clone();
     if !upstream_stream {
         let msg_id = format!("msg_{}", &started.id[4..]);
         let r = match whole(&state, &started, sent).await {
@@ -614,13 +743,14 @@ async fn messages(
             }
             Err(e) => anthropic::error(e.status, "api_error", &plain(&e.code)),
         };
-        return with_receipt_id(r, receipt_id.as_deref());
+        return with_receipt_id(r, receipt_id.as_deref(), &sha);
     }
     let msg_id = format!("msg_{}", &started.id[4..]);
     let pieces = stream_pieces(state, started, sent);
     with_receipt_id(
         anthropic::stream_response(pieces, model, msg_id),
         receipt_id.as_deref(),
+        &sha,
     )
 }
 
@@ -658,4 +788,83 @@ pub async fn bind(
             })?;
     let local = listener.local_addr().unwrap_or(addr);
     Ok((listener, local))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_salt(values: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append(CACHE_SALT_HEADER, header::HeaderValue::from_str(v).unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn a_good_end_user_salt_is_read_and_a_missing_one_is_none() {
+        assert_eq!(end_user_salt(&HeaderMap::new()).unwrap(), None);
+        for good in ["u-1", "user_42", "a.b:c@d+e/f=g", &"x".repeat(128)] {
+            assert_eq!(
+                end_user_salt(&with_salt(&[good])).unwrap().as_deref(),
+                Some(good)
+            );
+        }
+    }
+
+    #[test]
+    fn a_bad_end_user_salt_is_a_400() {
+        let long = "x".repeat(129);
+        for bad in [
+            "",
+            "has space",
+            "semi;colon",
+            "tab\t",
+            "quote\"",
+            long.as_str(),
+        ] {
+            let e = end_user_salt(&with_salt(&[bad])).unwrap_err();
+            assert_eq!(
+                (e.status, e.code.as_str()),
+                (400, "invalid_cache_salt"),
+                "{bad:?}"
+            );
+        }
+        let e = end_user_salt(&with_salt(&["a", "b"])).unwrap_err();
+        assert_eq!(e.code, "invalid_cache_salt", "sent twice");
+        let mut raw = HeaderMap::new();
+        raw.insert(
+            CACHE_SALT_HEADER,
+            header::HeaderValue::from_bytes(b"caf\xc3\xa9").unwrap(),
+        );
+        assert!(end_user_salt(&raw).is_err(), "not ASCII");
+        assert!(plain("invalid_cache_salt").contains("128"));
+    }
+
+    #[test]
+    fn the_end_user_salt_is_keyed_per_install() {
+        let a = cache_salt_for("install", "u-1");
+        assert_eq!(a, cache_salt_for("install", "u-1"), "stable");
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, cache_salt_for("install", "u-2"), "per end user");
+        assert_ne!(a, cache_salt_for("another-install", "u-1"), "per install");
+        assert!(!a.contains("u-1"));
+    }
+
+    #[test]
+    fn two_salts_give_two_hints_and_one_salt_the_same_hint() {
+        let mut body = Map::new();
+        body.insert(
+            "messages".into(),
+            json!([{"role": "user", "content": "the plan ".repeat(500)}]),
+        );
+        let hint_for = |end_user: &str| {
+            let key = crate::hint::hint_key(&cache_salt_for("install", end_user));
+            crate::hint::hint(&crate::hint::body_cuts(&body), &key).unwrap()
+        };
+        assert_eq!(hint_for("u-1"), hint_for("u-1"));
+        assert_ne!(hint_for("u-1"), hint_for("u-2"));
+    }
 }

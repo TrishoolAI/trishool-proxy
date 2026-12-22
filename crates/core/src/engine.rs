@@ -38,6 +38,8 @@ pub const RULED_OUT_FOR: Duration = Duration::from_secs(600);
 pub const OPERATOR_CARD_DEADLINE: Duration = Duration::from_secs(15);
 pub const BOX_TRIES: usize = 3;
 pub const ROUTE_TTL: Duration = Duration::from_secs(3);
+/// Kept routes beyond which the expired ones are dropped on the next insert.
+const ROUTES_BEFORE_PRUNE: usize = 1024;
 pub const SEND_DEADLINE: Duration = Duration::from_secs(100);
 /// One whole route or proof call to the gateway, headers and body. The gateway gives up on a box's
 /// proof after about 20 s (its attest wait, 15 s, plus a 5 s backstop), so this is a backstop for
@@ -435,7 +437,14 @@ impl Engine {
     }
 
     fn keep_route(&self, model: &str, hint: &[(String, String)], route: Route) {
-        lock(&self.routes).insert(
+        let mut routes = lock(&self.routes);
+        // Server traffic (resellers) brings a new hint with nearly every prompt: drop the expired
+        // routes before the map grows, so it stays as small as the last few seconds of traffic.
+        if routes.len() >= ROUTES_BEFORE_PRUNE {
+            let now = Instant::now();
+            routes.retain(|_, (_, until)| *until > now);
+        }
+        routes.insert(
             Self::route_key(model, hint),
             (route, Instant::now() + ROUTE_TTL),
         );
@@ -600,6 +609,7 @@ impl Engine {
                             lock(&me.boxes).insert(id, p.clone());
                         }
                         Err(e) => {
+                            tracing::warn!(box_id = %id, code = %e.code, "box not proven; nothing sent to it");
                             // A refused proof ends a kept one (fail closed); the network failing
                             // does not.
                             if e.code.starts_with("box_proof_refused:") {
@@ -724,9 +734,7 @@ impl Engine {
         let Some(e2e_key) = verdict.e2e_key.clone() else {
             return Err(ProxyError::new(502, "card_has_no_e2e_key"));
         };
-        tracing::info!(box_id = %id, gpus = verdict.gpu_count, tcb = ?verdict.tcb_status,
-            trust = trust_word(verdict.trust), "box proven");
-        Ok(ProvenBox {
+        let proven = ProvenBox {
             server_id: id,
             model: model.to_owned(),
             e2e_key,
@@ -736,7 +744,15 @@ impl Engine {
             facts: verdict.facts,
             proven_at_ms: now_ms(),
             trust: verdict.trust,
-        })
+        };
+        let view = proven.to_view();
+        tracing::info!(box_id = %proven.server_id, model = %proven.model, gpus = proven.gpu_count,
+            trust = trust_word(proven.trust),
+            compose_hash = view.compose_hash.as_deref().unwrap_or(""),
+            os_image_hash = view.os_image_hash.as_deref().unwrap_or(""),
+            release_id = view.release_id.as_deref().unwrap_or(""),
+            card_expires_ms = proven.not_after_ms, "box proven");
+        Ok(proven)
     }
 
     /// The platform's signed card for a box (`operator-cards` or `box-cards`; public, no API key
