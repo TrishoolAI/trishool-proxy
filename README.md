@@ -45,7 +45,7 @@ trishool-proxy token show --reveal       # the local token your tools use
 | `usage`, `usage export [PATH] --format csv\|json`, `usage clear --yes` | History: counts only, never content |
 | `receipt ID` | One request's signed receipt, as the box signed it |
 | `agents list`, `agents connect ID [--model M] [--dry-run] [--revision R]`, `agents disconnect ID` | Point coding agents at the proxy, each with its own token |
-| `doctor` | Every step, and proves one box for a sealed model (sends nothing): fails if none can be proven |
+| `doctor [--model M]` | Every step, and proves one box for a sealed model, or for `M` (sends nothing): fails if none can be proven |
 | `settings show`, `settings set KEY VALUE`, `settings reset` | Settings (`--json` everywhere) |
 
 `--home DIR` (or `TRISHOOL_PROXY_HOME`) keeps everything in one folder.

@@ -602,6 +602,11 @@ impl Service {
     /// Proves one box for the first sealed model, as a request would, and sends nothing: what
     /// Verify again and `doctor` show. Needs protection on.
     pub async fn probe(&self) -> Result<Verification, Problem> {
+        self.probe_model(None).await
+    }
+
+    /// [`Service::probe`] for this model (`doctor --model`), or the first sealed one.
+    pub async fn probe_model(&self, model: Option<&str>) -> Result<Verification, Problem> {
         let Some(engine) = self.inner.engine() else {
             return Err(problem(
                 "not_protected",
@@ -610,7 +615,10 @@ impl Service {
             ));
         };
         let models = self.inner.models(false).await?;
-        let Some(model) = models.iter().find(|m| m.sealed) else {
+        let Some(model) = models
+            .iter()
+            .find(|m| m.sealed && model.is_none_or(|wanted| m.id == wanted))
+        else {
             return Err(problem(
                 "no_sealed_model",
                 "No sealed model is offered, so no box could be checked.",

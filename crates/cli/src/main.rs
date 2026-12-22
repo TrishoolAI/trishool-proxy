@@ -77,7 +77,11 @@ enum Command {
     #[command(subcommand)]
     Agents(AgentsCmd),
     /// Check everything step by step, including which hardware was proven.
-    Doctor,
+    Doctor {
+        /// Prove a box for this model (default: the first sealed model).
+        #[arg(long)]
+        model: Option<String>,
+    },
     /// Show or change settings.
     #[command(subcommand)]
     Settings(SettingsCmd),
@@ -350,7 +354,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             Ok(0)
         }
         Command::Agents(cmd) => agents(&svc, cmd, j).await,
-        Command::Doctor => doctor(&svc, j).await,
+        Command::Doctor { model } => doctor(&svc, j, model.as_deref()).await,
         Command::Settings(cmd) => settings(&svc, cmd, j).await,
     }
 }
@@ -617,7 +621,7 @@ async fn agents(svc: &Service, cmd: AgentsCmd, j: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
+async fn doctor(svc: &Service, j: bool, model: Option<&str>) -> anyhow::Result<i32> {
     let mut steps: Vec<Value> = vec![];
     let mut step = |name: &str, ok: bool, detail: String| {
         if !j {
@@ -663,7 +667,11 @@ async fn doctor(svc: &Service, j: bool) -> anyhow::Result<i32> {
         let on = proved.protection == Protection::Protected;
         good &= step("Protection", on, describe(&proved));
         // A pass means one real box was proven for a sealed model, as a request would prove it.
-        let probe = if on { Some(svc.probe().await) } else { None };
+        let probe = if on {
+            Some(svc.probe_model(model).await)
+        } else {
+            None
+        };
         if let Some(probe) = &probe {
             good &= step(
                 "Proof",
