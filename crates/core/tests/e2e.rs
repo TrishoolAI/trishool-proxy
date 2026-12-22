@@ -113,6 +113,29 @@ struct Gw {
     stall_answer: AtomicBool,
     /// Every header the gateway saw in clear on route, proof and send calls ("name: value").
     clear_headers: Mutex<Vec<String>>,
+    // ---- rollout scenarios (22 Dec)
+    /// Per box: the compose hash it measures (its release); default `c0…`.
+    compose_of: Mutex<std::collections::HashMap<String, String>>,
+    /// Per box: the OS image it measures; default `OS_IMAGE`.
+    os_of: Mutex<std::collections::HashMap<String, String>>,
+    /// Per box: the KMS its keys come from; default ours (`release().key_provider_id`).
+    kms_of: Mutex<std::collections::HashMap<String, String>>,
+    /// Boxes whose quote dstack-verifier says is not valid (a tampered quote).
+    quote_invalid: Mutex<HashSet<String>>,
+    /// Boxes whose verified report_data binds another nonce (a replayed proof).
+    wrong_report: Mutex<HashSet<String>>,
+    /// dstack-verifier doesn't answer.
+    verifier_down: AtomicBool,
+    /// Box cards live this many ms instead of an hour.
+    box_card_life_ms: Mutex<Option<u64>>,
+    /// `/v1/e2e/route` answers this (status, code) instead of a route.
+    route_fails: Mutex<Option<(u16, String)>>,
+    /// `/v1/e2e/chat/completions` answers this (status, code) instead of an answer.
+    chat_fails: Mutex<Option<(u16, String)>>,
+    /// The gateway is down behind its edge: every call answers a bare 502 page.
+    down: AtomicBool,
+    /// Boxes whose keyset card names no sealing key.
+    card_no_key: Mutex<HashSet<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -138,6 +161,25 @@ impl Gw {
         lock(&self.boxes).retain(|(i, _)| i != id);
     }
 
+    /// What this box measures, for the fake dstack-verifier: its release (compose, OS), its KMS,
+    /// and any fault the test set.
+    fn measured(&self, id: &str) -> Value {
+        let mut m = json!({});
+        if let Some(c) = lock(&self.compose_of).get(id) {
+            m["compose"] = json!(c);
+        }
+        if let Some(o) = lock(&self.os_of).get(id) {
+            m["os"] = json!(o);
+        }
+        if let Some(k) = lock(&self.kms_of).get(id) {
+            m["kms"] = json!(k);
+        }
+        m["quote_invalid"] = json!(lock(&self.quote_invalid).contains(id));
+        m["wrong_report"] = json!(lock(&self.wrong_report).contains(id));
+        m["verifier_down"] = json!(self.verifier_down.load(Ordering::SeqCst));
+        m
+    }
+
     fn token(&self) -> String {
         let mut issued = lock(&self.issued);
         let t = format!("rt-{}", issued.len() + 1);
@@ -152,6 +194,11 @@ fn gw_error(status: u16, code: &str) -> Response {
         axum::Json(json!({"error": {"code": code}})),
     )
         .into_response()
+}
+
+/// What the edge answers while the gateway behind it is down: a bare 502 page, no JSON.
+fn bad_gateway_page() -> Response {
+    (StatusCode::BAD_GATEWAY, "<html>502 Bad Gateway</html>").into_response()
 }
 
 fn keep_headers(gw: &Gw, h: &HeaderMap) {
@@ -182,6 +229,12 @@ async fn gw_route(State(gw): State<Arc<Gw>>, h: HeaderMap) -> Response {
         return gw_error(401, "unauthorized");
     }
     gw.routes.fetch_add(1, Ordering::SeqCst);
+    if gw.down.load(Ordering::SeqCst) {
+        return bad_gateway_page();
+    }
+    if let Some((status, code)) = lock(&gw.route_fails).clone() {
+        return gw_error(status, &code);
+    }
     let delay = *lock(&gw.route_delay);
     tokio::time::sleep(delay).await;
     let ids = lock(&gw.offer).clone();
@@ -194,6 +247,9 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
         return gw_error(401, "unauthorized");
     }
     gw.attests.fetch_add(1, Ordering::SeqCst);
+    if gw.down.load(Ordering::SeqCst) {
+        return bad_gateway_page();
+    }
     let delay = *lock(&gw.attest_delay);
     tokio::time::sleep(delay).await;
     let asked: Value = serde_json::from_slice(&body).unwrap();
@@ -202,7 +258,11 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
     let nonce = asked["nonce"].as_str().unwrap();
     let life = lock(&gw.proof_life_s).unwrap_or(3600);
     let not_after = trishool_proxy_core::usage::now_ms() / 1000 + life;
-    let card = json!({"e2e_key": gw.test_box(&id).e2e_key(), "not_after": not_after, "subject": {"model_release_id": "rel-1"}}).to_string();
+    let card = if lock(&gw.card_no_key).contains(&id) {
+        json!({"not_after": not_after, "subject": {"model_release_id": "rel-1"}}).to_string()
+    } else {
+        json!({"e2e_key": gw.test_box(&id).e2e_key(), "not_after": not_after, "subject": {"model_release_id": "rel-1"}}).to_string()
+    };
     let digest = format!("sha256:{}", hex::encode(Sha256::digest(card.as_bytes())));
     // The proof binds `digest` (this card); the gateway then hands over another key.
     let card = if lock(&gw.unbound_key).contains(&id) {
@@ -229,6 +289,7 @@ async fn gw_attest(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Resp
         &digest,
         lock(&gw.bad).contains(&id),
         phala_cpu && event_log,
+        &gw.measured(&id),
     );
     if phala_cpu {
         return axum::Json(json!({
@@ -276,6 +337,12 @@ async fn gw_chat(State(gw): State<Arc<Gw>>, h: HeaderMap, body: Bytes) -> Respon
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     lock(&gw.sends).push((id.clone(), token.clone()));
+    if gw.down.load(Ordering::SeqCst) {
+        return bad_gateway_page();
+    }
+    if let Some((status, code)) = lock(&gw.chat_fails).clone() {
+        return gw_error(status, &code);
+    }
     if gw.refuse_token_once.swap(false, Ordering::SeqCst)
         || !token.as_ref().is_some_and(|t| lock(&gw.issued).contains(t))
     {
@@ -516,11 +583,14 @@ async fn gw_box_card(State(gw): State<Arc<Gw>>, Path(id): Path<String>) -> Respo
     let e2e_raw = URL_SAFE_NO_PAD.decode(gw.test_box(&id).e2e_key()).unwrap();
     let card = json!({
         "purpose": "trishool.box_card.v1", "server_id": id, "tee": "tdx", "trust": "tee",
-        "profile": "phala", "os_image_hash": OS_IMAGE,
-        "compose_hash": if gw.card_wrong_compose.load(Ordering::SeqCst) { "c1".repeat(32) } else { "c0".repeat(32) },
-        "key_provider_id": release().key_provider_id,
+        "profile": "phala",
+        "os_image_hash": lock(&gw.os_of).get(&id).cloned().unwrap_or_else(|| OS_IMAGE.to_owned()),
+        "compose_hash": if gw.card_wrong_compose.load(Ordering::SeqCst) { "c1".repeat(32) }
+            else { lock(&gw.compose_of).get(&id).cloned().unwrap_or_else(|| "c0".repeat(32)) },
+        "key_provider_id": lock(&gw.kms_of).get(&id).cloned().unwrap_or_else(|| release().key_provider_id),
         "e2e_key_sha256": hex::encode(sha2::Sha256::digest(e2e_raw)),
-        "checked_at_ms": now, "issued_at_ms": now, "not_after_ms": now + 3_600_000,
+        "checked_at_ms": now, "issued_at_ms": now,
+        "not_after_ms": now + lock(&gw.box_card_life_ms).unwrap_or(3_600_000),
     });
     let sig =
         vector_seed("operator_private_seed_hex").sign(&trishool_attest::canonical(&card).unwrap());
@@ -551,7 +621,13 @@ async fn gateway() -> (Arc<Gw>, String) {
 
 /// A dstack attestation (MessagePack, hex) with an honest version 4 TDX quote for this nonce, plus
 /// a `fake` entry carrying what the fake checker needs to answer like dstack-verifier would.
-fn fake_attestation(nonce: &str, keyset_digest: &str, bad: bool, phala_cpu: bool) -> String {
+fn fake_attestation(
+    nonce: &str,
+    keyset_digest: &str,
+    bad: bool,
+    phala_cpu: bool,
+    measured: &Value,
+) -> String {
     use rmpv::Value as M;
     let mut quote = vec![0u8; 632];
     quote[0..2].copy_from_slice(&4u16.to_le_bytes());
@@ -562,8 +638,11 @@ fn fake_attestation(nonce: &str, keyset_digest: &str, bad: bool, phala_cpu: bool
     } else {
         "dstack-gcp-tdx"
     };
-    let fake =
-        json!({"nonce": nonce, "kd": keyset_digest, "bad": bad, "variant": variant}).to_string();
+    let mut fake = json!({"nonce": nonce, "kd": keyset_digest, "bad": bad, "variant": variant});
+    for (k, v) in measured.as_object().unwrap() {
+        fake[k] = v.clone();
+    }
+    let fake = fake.to_string();
     let doc = M::Map(vec![
         (
             M::from("platform"),
@@ -606,22 +685,31 @@ impl CpuVerifier for FakeCpu {
             .find(|(k, _)| k.as_str() == Some("fake"))
             .unwrap();
         let quote: Value = serde_json::from_str(fake.1.as_str().unwrap()).unwrap();
-        let report = binding(&statement(
-            quote["kd"].as_str().unwrap(),
-            quote["nonce"].as_str().unwrap(),
-        ));
+        if quote["verifier_down"] == json!(true) {
+            return Box::pin(async { Err(Refused::new("dstack_verifier_unavailable")) });
+        }
+        let nonce = if quote["wrong_report"] == json!(true) {
+            "9f".repeat(32)
+        } else {
+            quote["nonce"].as_str().unwrap().to_owned()
+        };
+        let report = binding(&statement(quote["kd"].as_str().unwrap(), &nonce));
+        let text =
+            |k: &str, default: String| quote[k].as_str().map(str::to_owned).unwrap_or(default);
         let compose = if quote["bad"] == json!(true) {
             "dd".repeat(32)
         } else {
-            "c0".repeat(32)
+            text("compose", "c0".repeat(32))
         };
-        let answer = json!({"is_valid": true, "details": {
-            "quote_verified": true, "event_log_verified": true, "os_image_hash_verified": true,
+        let quote_ok = quote["quote_invalid"] != json!(true);
+        let answer = json!({"is_valid": quote_ok, "details": {
+            "quote_verified": quote_ok, "event_log_verified": true, "os_image_hash_verified": true,
             "tee_variant": quote["variant"],
             "report_data": format!("{}{}", hex::encode(report), "00".repeat(32)),
             "tcb_status": "UpToDate",
-            "key_provider": {"name": "kms", "id": release().key_provider_id},
-            "app_info": {"app_id": release().app_id, "compose_hash": compose, "os_image_hash": OS_IMAGE},
+            "key_provider": {"name": "kms", "id": text("kms", release().key_provider_id)},
+            "app_info": {"app_id": release().app_id, "compose_hash": compose,
+                "os_image_hash": text("os", OS_IMAGE.to_owned())},
         }});
         Box::pin(async move { Ok(answer) })
     }
@@ -661,6 +749,15 @@ async fn proxy(gateway_url: &str, tweak: impl FnOnce(&mut Settings)) -> Proxy {
 }
 
 async fn proxy_in(gateway_url: &str, tweak: impl FnOnce(&mut Settings), reseller: bool) -> Proxy {
+    proxy_open(gateway_url, tweak, |s| s.reseller = reseller).await
+}
+
+/// As `proxy_in`, with `open` applied to settings that are never saved (reseller, enforcement).
+async fn proxy_open(
+    gateway_url: &str,
+    tweak: impl FnOnce(&mut Settings),
+    open: impl FnOnce(&mut Settings),
+) -> Proxy {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::isolated(dir.path().to_path_buf());
     paths.ensure().unwrap();
@@ -672,7 +769,7 @@ async fn proxy_in(gateway_url: &str, tweak: impl FnOnce(&mut Settings), reseller
     };
     tweak(&mut s);
     config::save_settings(&paths, &s).unwrap();
-    let svc = Service::open_with(paths, |s| s.reseller = reseller).unwrap();
+    let svc = Service::open_with(paths, open).unwrap();
     svc.use_checkers(Arc::new(FakeCpu), Arc::new(FakeGpu));
     svc.inner()
         .secrets
@@ -1196,6 +1293,7 @@ async fn a_token_older_than_six_seconds_is_renewed_before_sending() {
 async fn a_box_with_the_wrong_software_is_never_sent_anything() {
     let (gw, url) = gateway().await;
     lock(&gw.bad).insert("box-a1".into());
+    *lock(&gw.offer) = vec!["box-a1".into()];
     let p = protected(&url, |_| {}).await;
     refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
     let v = p.svc.verification().unwrap();
@@ -1998,6 +2096,7 @@ async fn the_panel_shows_each_requests_own_proof_not_a_passed_over_boxs_refusal(
 async fn a_refused_requests_panel_keeps_the_time_it_was_refused() {
     let (gw, url) = gateway().await;
     lock(&gw.bad).insert("box-a1".into());
+    *lock(&gw.offer) = vec!["box-a1".into()];
     let p = protected(&url, |_| {}).await;
     refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
     let first = p.svc.verification().unwrap();
@@ -3011,4 +3110,657 @@ async fn reseller_mode_is_not_protected_while_the_verifier_does_not_answer() {
     let snap = svc.start().await;
     assert_eq!(snap.protection, Protection::Failed);
     assert_eq!(snap.problem.unwrap().code, "dstack_verifier_unavailable");
+}
+
+// ---------------------------------------------------------------- rollout scenarios (22 Dec)
+// A new release goes to a canary box first, then in waves: for a while one model is served by
+// boxes on release A and boxes on release B. The client names only the model; the gateway picks
+// the box; the proxy proves whichever box it is sent to before sealing anything to it.
+
+const RELEASE_B: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+const PHALA_KMS: &str = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1";
+
+/// A partner's settings (X67): no compose, OS or app id pins; only the operator key (for box
+/// cards) and our KMS id.
+fn partner(s: &mut Settings) {
+    pinned(s);
+    s.release.compose_hashes.clear();
+    s.release.os_image_hash.clear();
+    s.release.app_id.clear();
+}
+
+/// box-a on release A (our KMS), the canary box-b on release B, offered in this order.
+fn rollout(gw: &Gw, offer: &[&str]) {
+    lock(&gw.compose_of).insert("box-b".into(), RELEASE_B.into());
+    *lock(&gw.offer) = offer.iter().map(|b| b.to_string()).collect();
+}
+
+async fn served_by(p: &Proxy, gw: &Gw, stream: bool, conversation: &str) -> String {
+    let before = lock(&gw.sends).len();
+    let r = p.chat_in(stream, conversation).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("Hello from") && text.contains("sealed box"),
+        "{text}"
+    );
+    let sends = lock(&gw.sends)[before..].to_vec();
+    sends.last().unwrap().0.clone()
+}
+
+#[tokio::test]
+async fn scen_a_happy_path_whole_and_streamed_names_only_the_model() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, partner).await;
+    assert_eq!(
+        gw.attests.load(Ordering::SeqCst),
+        0,
+        "turning on proves nothing"
+    );
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a1");
+    assert_eq!(served_by(&p, &gw, true, "c-1").await, "box-a1");
+    // The proxy asked the gateway which box serves the model, then proved that box itself.
+    assert_eq!(*lock(&gw.attested), vec!["box-a1".to_string()]);
+    assert!(
+        lock(&gw.opened)
+            .iter()
+            .all(|o| o["model"] == "sealed-model")
+    );
+}
+
+#[tokio::test]
+async fn scen_b_rollout_both_published_releases_are_served_whichever_box_is_routed() {
+    for (offer, first) in [(["box-a", "box-b"], "box-a"), (["box-b", "box-a"], "box-b")] {
+        let (gw, url) = gateway().await;
+        rollout(&gw, &offer);
+        let p = protected(&url, partner).await;
+        assert_eq!(served_by(&p, &gw, false, "c-1").await, first);
+        assert_eq!(served_by(&p, &gw, true, "c-1").await, first);
+        // The gateway moves the conversation to the other box: proven, then served.
+        let other = if first == "box-a" { "box-b" } else { "box-a" };
+        *lock(&gw.offer) = vec![other.into()];
+        assert_eq!(served_by(&p, &gw, false, "c-2").await, other);
+    }
+}
+
+#[tokio::test]
+async fn scen_b_rollout_canary_on_phala_kms_with_its_published_card_is_served() {
+    let (gw, url) = gateway().await;
+    rollout(&gw, &["box-b", "box-a"]);
+    lock(&gw.kms_of).insert("box-b".into(), PHALA_KMS.into());
+    lock(&gw.carded_boxes).insert("box-b".into());
+    let p = protected(&url, partner).await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-b");
+    assert_eq!(gw.box_cards.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn scen_b_rollout_a_customer_pinning_both_releases_is_served_by_both() {
+    let (gw, url) = gateway().await;
+    rollout(&gw, &["box-b", "box-a"]);
+    let p = protected(&url, |s| {
+        partner(s);
+        s.release.compose_hashes = vec!["c0".repeat(32), RELEASE_B.into()];
+    })
+    .await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-b");
+    *lock(&gw.offer) = vec!["box-a".into()];
+    assert_eq!(served_by(&p, &gw, false, "c-2").await, "box-a");
+}
+
+/// (c) The canary's release B is not published yet: on Phala's KMS it has no box card. The
+/// canary is refused and never sent anything; the request is served by box-a on release A.
+#[tokio::test]
+async fn scen_c_canary_without_a_box_card_is_refused_and_the_request_falls_back_to_box_a() {
+    for stream in [false, true] {
+        let (gw, url) = gateway().await;
+        rollout(&gw, &["box-b", "box-a"]);
+        lock(&gw.kms_of).insert("box-b".into(), PHALA_KMS.into());
+        let p = protected(&url, partner).await;
+
+        assert_eq!(served_by(&p, &gw, stream, "c-1").await, "box-a");
+
+        assert!(
+            served_boxes(&gw).iter().all(|b| b == "box-a"),
+            "nothing ever sent to the canary"
+        );
+        assert!(
+            lock(&gw.attested).contains(&"box-b".to_string()),
+            "canary was checked"
+        );
+    }
+}
+
+/// (c) A customer who pins only release A: the canary on release B is refused, box-a serves.
+#[tokio::test]
+async fn scen_c_canary_on_an_unpinned_release_is_refused_and_the_request_falls_back_to_box_a() {
+    let (gw, url) = gateway().await;
+    rollout(&gw, &["box-b", "box-a"]);
+    let p = protected(&url, |s| {
+        partner(s);
+        s.release.compose_hashes = vec!["c0".repeat(32)];
+    })
+    .await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a");
+    assert!(served_boxes(&gw).iter().all(|b| b == "box-a"));
+}
+
+/// (c) Only the unpublished canary is offered: a clear refusal code, nothing sent.
+#[tokio::test]
+async fn scen_c_only_the_unpublished_canary_offered_is_a_502_naming_the_missing_card() {
+    let (gw, url) = gateway().await;
+    rollout(&gw, &["box-b"]);
+    lock(&gw.kms_of).insert("box-b".into(), PHALA_KMS.into());
+    let p = protected(&url, partner).await;
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:box_card_not_found",
+    )
+    .await;
+    assert!(lock(&gw.sends).is_empty());
+}
+
+/// (d) box-a's proof is kept; the gateway now routes the model to a new box-c. box-c is proven
+/// before anything is sealed to it, and box-a's kept proof is never used for box-c.
+#[tokio::test]
+async fn scen_d_a_box_replaced_mid_session_is_proven_before_anything_is_sent_to_it() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a".into()];
+    let p = protected(&url, partner).await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a");
+    *lock(&gw.offer) = vec!["box-c".into()];
+    // Past the 3 s route reuse, same conversation.
+    tokio::time::sleep(Duration::from_millis(3_100)).await;
+
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-c");
+
+    assert_eq!(
+        *lock(&gw.attested),
+        vec!["box-a".to_string(), "box-c".to_string()]
+    );
+    // The box opened it: it was sealed to box-c's own key, not box-a's.
+    assert_eq!(lock(&gw.opened).len(), 2);
+}
+
+/// (d) The replacement box fails its proof: nothing is sent to it, and nothing to the old box
+/// the gateway no longer offers.
+#[tokio::test]
+async fn scen_d_a_replacement_box_that_fails_its_proof_is_never_sent_anything() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-a".into()];
+    let p = protected(&url, partner).await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a");
+    lock(&gw.quote_invalid).insert("box-c".into());
+    *lock(&gw.offer) = vec!["box-c".into()];
+    tokio::time::sleep(Duration::from_millis(3_100)).await;
+    let sends = lock(&gw.sends).len();
+
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:cpu_proof_invalid",
+    )
+    .await;
+
+    assert_eq!(lock(&gw.sends).len(), sends, "nothing sent");
+}
+
+/// (e) A retired release on Phala's KMS: the platform no longer issues its box card.
+#[tokio::test]
+async fn scen_e_a_retired_release_on_phala_kms_is_refused_and_nothing_is_sent() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    lock(&gw.kms_of).insert("box-r".into(), PHALA_KMS.into());
+    let p = protected(&url, partner).await;
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:box_card_not_found",
+    )
+    .await;
+    assert!(lock(&gw.sends).is_empty());
+}
+
+/// (e) Retired while its proof is kept: still used until the kept proof nears its end (at most
+/// the box card's hour), then the background re-proof fails and the box is dropped.
+#[tokio::test]
+async fn scen_e_a_release_retired_under_a_kept_proof_is_dropped_at_its_next_proof() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    lock(&gw.kms_of).insert("box-r".into(), PHALA_KMS.into());
+    lock(&gw.carded_boxes).insert("box-r".into());
+    // A card near its end: the next use re-proves it in the background.
+    *lock(&gw.box_card_life_ms) = Some(120_000);
+    let p = protected(&url, partner).await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-r");
+    lock(&gw.carded_boxes).clear(); // retired: no card any more
+
+    // Still served from the kept proof (fail-closed happens at the re-proof, not mid-answer).
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-r");
+    let engine = p.svc.inner().engine().unwrap();
+    for _ in 0..50 {
+        if engine.proven_boxes().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        engine.proven_boxes().is_empty(),
+        "the failed re-proof dropped it"
+    );
+    let sends = lock(&gw.sends).len();
+    refused_with(
+        p.chat(false).await,
+        502,
+        "box_proof_refused:box_card_not_found",
+    )
+    .await;
+    assert_eq!(lock(&gw.sends).len(), sends);
+}
+
+/// (e) A retired release still running on a box that got its keys from OUR KMS: the proxy has
+/// no copy of the published list, so with no pins it is accepted (the KMS gave it keys at boot).
+/// Recorded as a finding, not a guarantee. A customer pin refuses it.
+#[tokio::test]
+async fn scen_e_a_retired_release_on_our_kms_is_only_refused_when_pinned() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    lock(&gw.compose_of).insert("box-r".into(), "0d".repeat(32));
+    let p = protected(&url, partner).await;
+    assert_eq!(
+        served_by(&p, &gw, false, "c-1").await,
+        "box-r",
+        "FINDING: accepted"
+    );
+
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-r".into()];
+    lock(&gw.compose_of).insert("box-r".into(), "0d".repeat(32));
+    let p = protected(&url, |s| {
+        partner(s);
+        s.release.compose_hashes = vec!["c0".repeat(32)];
+    })
+    .await;
+    refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
+    assert!(lock(&gw.sends).is_empty());
+}
+
+/// (f) Each bad proof is refused with its own code and nothing is sent.
+#[tokio::test]
+async fn scen_f_bad_proofs_are_refused_with_their_own_code_and_nothing_is_sent() {
+    type Fault = fn(&Gw);
+    type Tweak = fn(&mut Settings);
+    type Case = (&'static str, Fault, Tweak, &'static str);
+    let cases: [Case; 6] = [
+        (
+            "wrong compose (pinned)",
+            |gw| {
+                lock(&gw.compose_of).insert("box-x".into(), "0d".repeat(32));
+            },
+            |s| {
+                partner(s);
+                s.release.compose_hashes = vec!["c0".repeat(32)];
+            },
+            "wrong_compose",
+        ),
+        (
+            "wrong OS (pinned)",
+            |gw| {
+                lock(&gw.os_of).insert("box-x".into(), "0e".repeat(32));
+            },
+            |s| {
+                partner(s);
+                s.release.os_image_hash = OS_IMAGE.into();
+            },
+            "wrong_os_image",
+        ),
+        (
+            "tampered quote",
+            |gw| {
+                lock(&gw.quote_invalid).insert("box-x".into());
+            },
+            partner,
+            "cpu_proof_invalid",
+        ),
+        (
+            "wrong report_data",
+            |gw| {
+                lock(&gw.wrong_report).insert("box-x".into());
+            },
+            partner,
+            "report_data_mismatch",
+        ),
+        (
+            "expired keyset card",
+            |gw| {
+                *lock(&gw.proof_life_s) = Some(0);
+            },
+            partner,
+            "card_expired",
+        ),
+        (
+            "card names another compose",
+            |gw| {
+                lock(&gw.kms_of).insert("box-x".into(), PHALA_KMS.into());
+                lock(&gw.carded_boxes).insert("box-x".into());
+                gw.card_wrong_compose.store(true, Ordering::SeqCst);
+            },
+            partner,
+            "box_card_mismatch",
+        ),
+    ];
+    for (name, fault, settings, code) in cases {
+        let (gw, url) = gateway().await;
+        *lock(&gw.offer) = vec!["box-x".into()];
+        fault(&gw);
+        let p = protected(&url, settings).await;
+        for stream in [false, true] {
+            let r = p.chat(stream).await;
+            assert_eq!(r.status(), 502, "{name}");
+            let body: Value = r.json().await.unwrap();
+            assert_eq!(
+                body["error"]["code"],
+                format!("box_proof_refused:{code}"),
+                "{name}"
+            );
+        }
+        assert!(lock(&gw.sends).is_empty(), "{name}: nothing sent");
+        assert!(lock(&gw.carried).is_empty(), "{name}: nothing carried");
+    }
+}
+
+/// (g) dstack-verifier down: a 503 that says so (our outage, not the box's fault); the request
+/// is served once it is back.
+#[tokio::test]
+async fn scen_g_verifier_down_is_a_503_and_recovers_when_it_is_back() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, partner).await;
+    gw.verifier_down.store(true, Ordering::SeqCst);
+    refused_with(p.chat(false).await, 503, "dstack_verifier_unavailable").await;
+    assert!(lock(&gw.sends).is_empty());
+    gw.verifier_down.store(false, Ordering::SeqCst);
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a1");
+}
+
+/// (g) A verifier outage never ends a kept proof: requests to a proven box keep flowing.
+#[tokio::test]
+async fn scen_g_verifier_down_does_not_stop_a_box_already_proven() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, partner).await;
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a1");
+    gw.verifier_down.store(true, Ordering::SeqCst);
+    assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a1");
+}
+
+/// (g) Gateway down behind its edge (bare 502 page) mid-session, then back.
+#[tokio::test]
+async fn scen_g_gateway_down_is_a_502_with_nothing_sent_and_recovers() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, partner).await;
+    gw.down.store(true, Ordering::SeqCst);
+    refused_with(p.chat(false).await, 502, "http_502").await;
+    assert!(lock(&gw.carried).is_empty());
+    gw.down.store(false, Ordering::SeqCst);
+    assert_eq!(served_by(&p, &gw, false, "c-2").await, "box-a1");
+}
+
+/// (g) Gateway silent: the route call times out (504) instead of hanging.
+#[tokio::test]
+async fn scen_g_a_silent_gateway_times_out_with_504() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, partner).await;
+    short_deadlines(&p, SHORT, LONG, LONG);
+    *lock(&gw.route_delay) = Duration::from_secs(5);
+    let r = tokio::time::timeout(Duration::from_secs(10), p.chat(false))
+        .await
+        .expect("ended by itself");
+    refused_with(r, 504, "upstream_timeout").await;
+}
+
+/// (g) The gateway's 429 reaches the client as a 429, not retried into another error.
+#[tokio::test]
+async fn scen_g_a_429_from_the_gateway_is_passed_through() {
+    for on_route in [true, false] {
+        let (gw, url) = gateway().await;
+        let p = protected(&url, partner).await;
+        let fail = Some((429, "rate_limited".to_string()));
+        if on_route {
+            *lock(&gw.route_fails) = fail;
+        } else {
+            *lock(&gw.chat_fails) = fail;
+        }
+        refused_with(p.chat(false).await, 429, "rate_limited").await;
+    }
+}
+
+// ---------------------------------------------------------------- testing mode: enforcement off
+// TRISHOOL_PROOF_ENFORCE=off (VarKrishin, 22 Dec): every check still runs ("waiver = log, not
+// skip"); a box that fails its proof is logged and sent to anyway, the answer says so.
+
+async fn enforcement(gw_url: &str, tweak: impl FnOnce(&mut Settings), value: &str) -> Proxy {
+    let value = value.to_owned();
+    let p = proxy_open(gw_url, tweak, move |s| {
+        s.proof_not_enforced = !config::proof_enforced(&value);
+    })
+    .await;
+    let snap = p.svc.start().await;
+    assert_eq!(snap.protection, Protection::Protected, "{:?}", snap.problem);
+    p
+}
+
+fn pinned_a(s: &mut Settings) {
+    partner(s);
+    s.release.compose_hashes = vec!["c0".repeat(32)];
+}
+
+async fn health_of(p: &Proxy) -> Value {
+    p.http
+        .get(format!("{}/health", p.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+fn proof_header(r: &reqwest::Response) -> String {
+    r.headers()
+        .get("x-trishool-proof")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn off_a_wrong_compose_box_is_still_sent_and_the_answer_says_not_enforced() {
+    for stream in [false, true] {
+        let (gw, url) = gateway().await;
+        *lock(&gw.offer) = vec!["box-x".into()];
+        lock(&gw.compose_of).insert("box-x".into(), "0d".repeat(32));
+        let p = enforcement(&url, pinned_a, "off").await;
+
+        let r = p.chat(stream).await;
+
+        assert_eq!(r.status(), 200);
+        assert_eq!(proof_header(&r), "not-enforced:wrong_compose");
+        assert!(r.text().await.unwrap().contains("sealed box"));
+        assert_eq!(served_boxes(&gw), vec!["box-x".to_string()]);
+        let h = health_of(&p).await;
+        assert_eq!(h["enforce"], false);
+        assert_eq!(h["not_enforced_sends"], 1);
+        // The panel never shows a failed box as proven.
+        assert!(!p.svc.verification().unwrap().ok);
+    }
+}
+
+#[tokio::test]
+async fn on_the_same_wrong_compose_box_is_refused_with_502_as_today() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-x".into()];
+    lock(&gw.compose_of).insert("box-x".into(), "0d".repeat(32));
+    let p = enforcement(&url, pinned_a, "on").await;
+    refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
+    assert!(lock(&gw.sends).is_empty());
+    let h = health_of(&p).await;
+    assert_eq!(h["enforce"], true);
+    assert_eq!(h["not_enforced_sends"], 0);
+}
+
+#[tokio::test]
+async fn an_unknown_enforcement_value_keeps_enforcement_on() {
+    for value in ["OFF", "Off", "0", "false", "no", "disable", "of", ""] {
+        let (gw, url) = gateway().await;
+        *lock(&gw.offer) = vec!["box-x".into()];
+        lock(&gw.compose_of).insert("box-x".into(), "0d".repeat(32));
+        let p = enforcement(&url, pinned_a, value).await;
+        refused_with(p.chat(false).await, 502, "box_proof_refused:wrong_compose").await;
+        assert!(lock(&gw.sends).is_empty(), "{value:?}");
+        assert_eq!(health_of(&p).await["enforce"], true, "{value:?}");
+    }
+}
+
+#[tokio::test]
+async fn off_never_skips_the_check_each_request_proves_again_and_the_counter_moves() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-x".into()];
+    lock(&gw.compose_of).insert("box-x".into(), "0d".repeat(32));
+    let p = enforcement(&url, pinned_a, "off").await;
+    for n in 1..=3 {
+        let r = p.chat_in(false, &format!("c-{n}")).await;
+        assert_eq!(proof_header(&r), "not-enforced:wrong_compose");
+        assert_eq!(
+            gw.attests.load(Ordering::SeqCst),
+            n,
+            "checked again, never kept"
+        );
+        assert_eq!(health_of(&p).await["not_enforced_sends"], n);
+    }
+}
+
+#[tokio::test]
+async fn a_box_that_passes_is_marked_ok_in_both_modes_and_off_counts_nothing() {
+    for value in ["on", "off"] {
+        let (gw, url) = gateway().await;
+        let p = enforcement(&url, partner, value).await;
+        for stream in [false, true] {
+            let r = p.chat(stream).await;
+            assert_eq!(r.status(), 200);
+            assert_eq!(proof_header(&r), "ok", "{value}");
+        }
+        assert_eq!(health_of(&p).await["not_enforced_sends"], 0);
+        assert_eq!(
+            gw.attests.load(Ordering::SeqCst),
+            1,
+            "a passing proof is kept"
+        );
+    }
+}
+
+#[tokio::test]
+async fn off_with_no_sealing_key_still_cannot_send() {
+    let (gw, url) = gateway().await;
+    *lock(&gw.offer) = vec!["box-x".into()];
+    lock(&gw.card_no_key).insert("box-x".into());
+    lock(&gw.compose_of).insert("box-x".into(), "0d".repeat(32));
+    let p = enforcement(&url, pinned_a, "off").await;
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 502);
+    assert!(lock(&gw.sends).is_empty());
+}
+
+#[tokio::test]
+async fn off_never_relaxes_box_trust_outages_or_the_local_guards() {
+    let (gw, url) = gateway().await;
+    lock(&gw.operator_boxes).insert("box-a1".into());
+    *lock(&gw.offer) = vec!["box-a1".into()];
+    let p = enforcement(
+        &url,
+        |s| {
+            partner(s);
+            s.box_trust = "tee_only".into();
+        },
+        "off",
+    )
+    .await;
+    refused_with(p.chat(false).await, 503, "no_tee_box").await;
+
+    let (gw, url) = gateway().await;
+    let p = enforcement(&url, partner, "off").await;
+    gw.verifier_down.store(true, Ordering::SeqCst);
+    refused_with(p.chat(false).await, 503, "dstack_verifier_unavailable").await;
+    gw.verifier_down.store(false, Ordering::SeqCst);
+
+    let body = Proxy::chat_body(false);
+    let url = format!("{}/v1/chat/completions", p.url);
+    let no_token = p.http.post(&url).json(&body).send().await.unwrap();
+    assert_eq!(no_token.status(), 401);
+    let page = p
+        .http
+        .post(&url)
+        .bearer_auth(&p.token)
+        .header("Origin", "https://evil.example")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), 403);
+    let host = p
+        .http
+        .post(&url)
+        .bearer_auth(&p.token)
+        .header("Host", "evil.example:8787")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host.status(), 421);
+    let salt = p
+        .http
+        .post(&url)
+        .bearer_auth(&p.token)
+        .header("X-Trishool-Cache-Salt", "bad salt!")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(salt.status(), 400);
+    assert!(
+        lock(&gw.sends).is_empty(),
+        "none of these reached the gateway"
+    );
+    // Every send is still sealed: the gateway carried no prompt.
+    assert_eq!(p.chat(false).await.status(), 200);
+    assert!(lock(&gw.carried).iter().all(|c| !c.contains(PROMPT)));
+}
+
+/// The rollout in both modes: an unpublished canary first on the list.
+#[tokio::test]
+async fn rollout_unpublished_canary_on_falls_back_to_box_a_off_sends_to_the_canary_marked() {
+    for (value, want_box, want_proof) in [
+        ("on", "box-a", "ok"),
+        ("off", "box-b", "not-enforced:box_card_not_found"),
+    ] {
+        let (gw, url) = gateway().await;
+        rollout(&gw, &["box-b", "box-a"]);
+        lock(&gw.kms_of).insert("box-b".into(), PHALA_KMS.into());
+        let p = enforcement(&url, partner, value).await;
+        let r = p.chat(false).await;
+        assert_eq!(r.status(), 200, "{value}");
+        assert_eq!(proof_header(&r), want_proof, "{value}");
+        assert_eq!(served_boxes(&gw), vec![want_box.to_string()], "{value}");
+    }
+}
+
+#[tokio::test]
+async fn rollout_both_published_is_served_and_marked_ok_in_both_modes() {
+    for value in ["on", "off"] {
+        let (gw, url) = gateway().await;
+        rollout(&gw, &["box-b", "box-a"]);
+        let p = enforcement(&url, partner, value).await;
+        let r = p.chat(false).await;
+        assert_eq!(proof_header(&r), "ok", "{value}");
+        assert_eq!(served_boxes(&gw), vec!["box-b".to_string()]);
+    }
 }

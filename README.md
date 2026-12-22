@@ -175,6 +175,7 @@ answer, a salt, a key or a token. Nothing per request is written to disk in rese
 | `TRISHOOL_OPERATOR_KEY` | Trishool's operator key (from `GET /v1/public/operator-key`). Built in for production and dev: it follows the gateway, so set it only to override. Checks operator cards and box cards; empty on a gateway that isn't ours = both are refused |
 | `TRISHOOL_PLATFORM_URL` | Where operator cards are served (default: the gateway URL) |
 | `TRISHOOL_BOX_TRUST` | Which kinds of box to seal to: `all` (default), `tee_only` or `non_tee_only`. Anything else refuses every box (`box_trust_unknown`). Not shown in the app; Trishool staff set box trust per account or key so the gateway doesn't offer the other kind |
+| `TRISHOOL_PROOF_ENFORCE` | `on` (default) or `off`: testing only, see [Testing mode](#testing-mode). Anything but the exact word `off` is on |
 | `TRISHOOL_TEE_ONLY=1` | Older alias for `TRISHOOL_BOX_TRUST=tee_only` (off only for a clear no: `0`, `false`, `no`, `off`). If both are set and disagree, every box is refused |
 | `TRISHOOL_LOG` | Log filter, e.g. `info` |
 
@@ -201,6 +202,33 @@ it; Trishool's gateway still can't.
 A refused box is passed over for the next one the gateway offers; nothing is ever sealed to it.
 `TRISHOOL_TEE_ONLY=1` still works as `tee_only`; set alone to a clear no it turns `tee_only` off.
 A settings file from before box trust with `tee_only = true` reads as `tee_only`.
+
+## Which box, and when a box fails its proof
+
+The client names only a model. The proxy asks the gateway which boxes serve it (best first),
+fetches the first box's proof, checks it here, and seals the request to that box's key. If the
+box fails its proof (for example a canary on a release that isn't published yet), nothing is
+sealed to it and the next box on the gateway's list is tried (up to 3). Only when every offered
+box fails does the client see `502 box_proof_refused:<code>`. A checker outage
+(`dstack_verifier_unavailable`, `nras_unavailable`) is a `503`, retried once; boxes already
+proven keep serving.
+
+## Testing mode
+
+`TRISHOOL_PROOF_ENFORCE=off` (or `serve --proof-enforce off`) is for testing only. Default is on;
+anything but the exact word `off` (`OFF`, `0`, `false`, a typo) keeps it on. It is never saved.
+
+| | Enforcement on (default) | Enforcement off (testing) |
+|---|---|---|
+| Every proof check | runs | runs (never skipped, never kept on failure: checked again on each request) |
+| Box fails its proof | not sent; next box, else `502 box_proof_refused:<code>` | WARN log with the exact code; **sent anyway** |
+| Answer header `x-trishool-proof` | `ok` | `ok`, or `not-enforced:<code>` |
+| `/health` | `"enforce": true` | `"enforce": false`, `"not_enforced_sends": <n>` |
+| No sealing key in the box's card | refused | refused (nothing can be sealed) |
+| Box trust, checker outages, local token, Host, browser Origin, cache-salt check, sealing | enforced | enforced |
+
+At start-up it logs `PROOF ENFORCEMENT OFF: TESTING ONLY` (and `serve` prints a banner). Never
+run it this way with real data.
 
 ## What is never kept, logged or shown
 

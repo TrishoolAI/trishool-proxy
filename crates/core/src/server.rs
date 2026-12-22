@@ -145,6 +145,12 @@ pub fn plain(code: &str) -> String {
         "upstream_unreachable" => "The Trishool gateway can't be reached.",
         "sealed_send_timeout" => "The request took longer than 100 seconds.",
         "box_proof_refused" => "A box failed its proof, so nothing was sent to it.",
+        "dstack_verifier_unavailable" => {
+            "The hardware checker (dstack-verifier) can't be reached, so no box could be proven. Nothing was sent."
+        }
+        "nras_unavailable" => {
+            "NVIDIA's GPU checker can't be reached, so no box could be proven. Nothing was sent."
+        }
         "receipt_failed" => "The answer's signed receipt didn't check out, so it was held back.",
         "no_sealed_answer" => "The box's answer wasn't a single sealed answer.",
         "sealed_stream_broken" => "The sealed answer stream broke or arrived out of order.",
@@ -229,6 +235,8 @@ async fn health(State(state): State<AppState>) -> Response {
         "protected": protection == Protection::Protected,
         "protection": protection,
         "version": crate::VERSION,
+        "enforce": !state.settings().proof_not_enforced,
+        "not_enforced_sends": state.engine().map_or(0, |e| e.not_enforced_sends()),
     });
     if state.settings().reseller {
         let session = state.usage.session();
@@ -316,7 +324,26 @@ pub fn is_receipt_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn with_receipt_id(mut r: Response, receipt_id: Option<&str>, request_sha: &str) -> Response {
+/// Says on every answer whether the box it came from passed its proof: `ok`, or (enforcement
+/// off, testing only) `not-enforced:<refusal code>`.
+pub const PROOF_HEADER: &str = "x-trishool-proof";
+
+fn proof_word(sent: &engine::Sent) -> String {
+    match &sent.proven.not_enforced {
+        Some(code) => format!("not-enforced:{code}"),
+        None => "ok".into(),
+    }
+}
+
+fn with_receipt_id(
+    mut r: Response,
+    receipt_id: Option<&str>,
+    request_sha: &str,
+    proof: &str,
+) -> Response {
+    if let Ok(v) = header::HeaderValue::from_str(proof) {
+        r.headers_mut().insert(PROOF_HEADER, v);
+    }
     if let Some(v) = receipt_id.and_then(|id| header::HeaderValue::from_str(id).ok()) {
         r.headers_mut().insert(RECEIPT_ID_HEADER, v);
     }
@@ -633,12 +660,13 @@ async fn chat(
     started.receipt_id = receipt_id.clone();
     started.request_sha = request_sha(&sent);
     let sha = started.request_sha.clone();
+    let proof = proof_word(&sent);
     if !stream {
         let r = match whole(&state, &started, sent).await {
             Ok(answer) => axum::Json(answer).into_response(),
             Err(e) => proxy_error(&e),
         };
-        return with_receipt_id(r, receipt_id.as_deref(), &sha);
+        return with_receipt_id(r, receipt_id.as_deref(), &sha, &proof);
     }
     let chunk_id = format!("chatcmpl-e2e-{}", &started.id[4..]);
     let created = now_ms() / 1000;
@@ -666,7 +694,7 @@ async fn chat(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body))
         .unwrap_or_else(|_| error(500, "internal"));
-    with_receipt_id(response, receipt_id.as_deref(), &sha)
+    with_receipt_id(response, receipt_id.as_deref(), &sha, &proof)
 }
 
 async fn count_tokens(bytes: Bytes) -> Response {
@@ -730,6 +758,7 @@ async fn messages(
     started.receipt_id = receipt_id.clone();
     started.request_sha = request_sha(&sent);
     let sha = started.request_sha.clone();
+    let proof = proof_word(&sent);
     if !upstream_stream {
         let msg_id = format!("msg_{}", &started.id[4..]);
         let r = match whole(&state, &started, sent).await {
@@ -743,7 +772,7 @@ async fn messages(
             }
             Err(e) => anthropic::error(e.status, "api_error", &plain(&e.code)),
         };
-        return with_receipt_id(r, receipt_id.as_deref(), &sha);
+        return with_receipt_id(r, receipt_id.as_deref(), &sha, &proof);
     }
     let msg_id = format!("msg_{}", &started.id[4..]);
     let pieces = stream_pieces(state, started, sent);
@@ -751,6 +780,7 @@ async fn messages(
         anthropic::stream_response(pieces, model, msg_id),
         receipt_id.as_deref(),
         &sha,
+        &proof,
     )
 }
 

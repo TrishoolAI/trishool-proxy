@@ -817,6 +817,7 @@ impl Service {
                 ))
                 .filter(|k| !k.is_empty()),
                 box_trust: crate::types::BoxTrust::parse(&settings.box_trust),
+                enforce: !settings.proof_not_enforced,
             },
             i.client.clone(),
         );
@@ -827,6 +828,11 @@ impl Service {
         // The gateway answers with this key: that is all "on" needs. Which model and which box
         // are each request's business.
         i.models(true).await.map_err(|p| (p, None))?;
+        if !engine.cfg.enforce {
+            tracing::warn!(
+                "PROOF ENFORCEMENT OFF: TESTING ONLY. Boxes that fail their proof are still checked, logged and SENT TO; answers are marked x-trishool-proof: not-enforced:<code>. Unset TRISHOOL_PROOF_ENFORCE for production."
+            );
+        }
         if let Ok(mut e) = i.engine.write() {
             *e = Some(engine);
         }
@@ -1202,6 +1208,7 @@ mod tests {
             }),
             proven_at_ms: 1,
             trust: Trust::Tee,
+            not_enforced: None,
         }
     }
 

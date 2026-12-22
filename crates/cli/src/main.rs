@@ -52,6 +52,12 @@ enum Command {
         #[arg(long, env = "TRISHOOL_RESELLER",
             value_parser = clap::builder::BoolishValueParser::new())]
         reseller: bool,
+        /// Proof enforcement: `on` (default) or `off` (TESTING ONLY: every check still runs; a
+        /// box that fails its proof is logged and sent to anyway, and the answer is marked
+        /// `x-trishool-proof: not-enforced:<code>`). Anything but the exact word `off` is on.
+        /// Wins over TRISHOOL_PROOF_ENFORCE.
+        #[arg(long, value_name = "on|off")]
+        proof_enforce: Option<String>,
     },
     /// Is protection on, and where do tools connect?
     Status,
@@ -214,8 +220,17 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         None => Paths::default_for_app()?,
     };
     let reseller = matches!(cli.command, Command::Serve { reseller: true, .. });
-    let svc = Service::open_with(paths, |s| s.reseller |= reseller)
-        .context("couldn't open the proxy's folders")?;
+    let enforce_flag = match &cli.command {
+        Command::Serve { proof_enforce, .. } => proof_enforce.clone(),
+        _ => None,
+    };
+    let svc = Service::open_with(paths, |s| {
+        s.reseller |= reseller;
+        if let Some(v) = &enforce_flag {
+            s.proof_not_enforced = !trishool_proxy_core::config::proof_enforced(v);
+        }
+    })
+    .context("couldn't open the proxy's folders")?;
     let j = cli.json;
     match cli.command {
         Command::Serve { no_protect, .. } if svc.settings().reseller => {
@@ -387,7 +402,17 @@ fn describe(snap: &Snapshot) -> String {
     }
 }
 
+const ENFORCEMENT_OFF_BANNER: &str = "\n\
+##############################################################\n\
+#  PROOF ENFORCEMENT OFF: TESTING ONLY                       #\n\
+#  Boxes that FAIL their proof are still sent your prompts.  #\n\
+#  Never run this way with real data.                        #\n\
+##############################################################\n";
+
 async fn serve(svc: &Service, no_protect: bool) -> anyhow::Result<i32> {
+    if svc.settings().proof_not_enforced {
+        eprintln!("{ENFORCEMENT_OFF_BANNER}");
+    }
     let addr = svc.serve().await.map_err(|p| problem(&p))?;
     eprintln!("Local API: http://{addr}/v1  (token: `trishool-proxy token show --reveal`)");
     if !no_protect {
@@ -432,7 +457,13 @@ async fn serve_reseller(svc: &Service, no_protect: bool) -> anyhow::Result<i32> 
     }
     let addr = svc.serve().await.map_err(|p| problem(&p))?;
     let s = svc.settings();
-    tracing::info!(%addr, gateway = %s.gateway_url, box_trust = %s.box_trust,
+    if s.proof_not_enforced {
+        tracing::warn!(
+            enforce = false,
+            "PROOF ENFORCEMENT OFF: TESTING ONLY. Boxes that FAIL their proof are still sent prompts."
+        );
+    }
+    tracing::info!(%addr, gateway = %s.gateway_url, box_trust = %s.box_trust, enforce = !s.proof_not_enforced,
         compose_pinned = !s.release.compose_hashes.is_empty(),
         os_image_pinned = !s.release.os_image_hash.is_empty(),
         "reseller mode: local API listening");
