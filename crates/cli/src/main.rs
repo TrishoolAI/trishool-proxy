@@ -427,6 +427,11 @@ async fn serve_reseller(svc: &Service, no_protect: bool) -> anyhow::Result<i32> 
         compose_pinned = !s.release.compose_hashes.is_empty(),
         os_image_pinned = !s.release.os_image_hash.is_empty(),
         "reseller mode: local API listening");
+    if s.allow_network_access && s.client_hosts.is_empty() {
+        tracing::warn!(
+            "TRISHOOL_CLIENT_HOSTS is empty: only Host 127.0.0.1, localhost or [::1] is accepted; list the names or IPs your servers use"
+        );
+    }
     let report = |snap: &Snapshot| match &snap.problem {
         None => tracing::info!(protection = ?snap.protection, "protection"),
         Some(p) => tracing::warn!(protection = ?snap.protection, code = %p.code, "protection"),

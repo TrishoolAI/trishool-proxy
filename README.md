@@ -53,7 +53,7 @@ trishool-proxy token show --reveal       # the local token your tools use
 ## Docker
 
 ```bash
-docker build -t trishool-proxy .
+docker build --platform linux/amd64 -t trishool-proxy .
 docker run -d --name trishool-proxy \
   -p 127.0.0.1:8787:8787 -v trishool-proxy:/data \
   -e TRISHOOL_API_KEY="$KEY" \
@@ -69,13 +69,90 @@ docker exec trishool-proxy trishool-proxy token show --reveal
   box trust is a known value: an unknown or conflicting `TRISHOOL_BOX_TRUST` / `TRISHOOL_TEE_ONLY` stops protection). A box
   is proven for each request before anything is sent; run `doctor` to prove one now. It runs as a
   non-root user.
+- The image carries dstack-verifier 0.6.6 (pinned by digest) and runs it on the container's own
+  loopback for `serve`; it is never published. Set `TRISHOOL_E2E_VERIFIER` to use your own. The
+  image is `linux/amd64` (the verifier is an x86-64 binary).
+
+## Run it as a reseller
+
+For resellers (SayGM, OpenRouter, ...) who serve their own end users with one Trishool key. Run
+the proxy next to your servers. Your end users' requests are readable on your servers only; from
+the proxy to the box nobody can read them, Trishool's gateway included. The proxy only proxies:
+Trishool's gateway picks the box, the proxy proves that box and refuses if the proof fails.
+
+```bash
+docker build --platform linux/amd64 -t trishool-proxy .     # until a published image exists
+docker run -d --name trishool-proxy --restart unless-stopped \
+  -p 10.0.0.5:8787:8787 \
+  -e TRISHOOL_RESELLER=1 \
+  -e TRISHOOL_API_KEY="$TRISHOOL_API_KEY" \
+  -e TRISHOOL_LOCAL_TOKEN="$(openssl rand -hex 32)" \
+  -e TRISHOOL_CLIENT_HOSTS=10.0.0.5,trishool-proxy \
+  trishool-proxy                                   # once published: ghcr.io/…/trishool-proxy@sha256:<digest>
+```
+
+- **Pin the image by digest** (`image@sha256:…`), never a moving tag: the digest is the exact
+  proxy and verifier you reviewed.
+- `-p`: publish on a private interface, and use the **same port** inside and out (the `Host`
+  check includes the port). `TRISHOOL_CLIENT_HOSTS` lists the names or IPs your servers call it
+  by; anything else is refused (421).
+- The API key can come from a file instead: `-e TRISHOOL_API_KEY_FILE=/run/secrets/trishool-key`
+  with the file mounted read-only, owned by uid 10001 and `chmod 600` (start-up stops otherwise).
+  No keychain is used.
+- Your servers call `http://10.0.0.5:8787/v1/chat/completions` (or `/v1/messages`) with
+  `Authorization: Bearer $TRISHOOL_LOCAL_TOKEN`, exactly as they would call OpenAI.
+- Without Docker: `trishool-proxy serve --reseller` with the same variables (and a dstack-verifier
+  on this machine at `http://localhost:8080`, or `TRISHOOL_E2E_VERIFIER` https + pin).
+
+**Headers**
+
+| Header | Meaning |
+|---|---|
+| `X-Trishool-Cache-Salt: <id>` | One opaque id per end user: 1–128 characters of `A-Z a-z 0-9 . _ : @ + / = -`, sent once. Keeps prefix caching apart between your end users. Anything else is refused with 400 `invalid_cache_salt`, before anything is sent |
+| `X-Trishool-Conversation-Id` | Optional, as anywhere: keeps a conversation on one box |
+
+The proxy turns the id into that end user's `cache_salt` =
+`hex(HMAC-SHA256(key = this install's salt or the API key, "trishool-end-user-cache-salt-v1" 0x00 id))`
+and seals it inside the request body; the prefix hint is derived from it. The header and the id
+never leave the proxy, and the box never sees your raw id. Two end users get different cache keys;
+one end user's repeats share one. Another reseller's end user with the same id never shares yours.
+No header: the install's own salt, as before. The header wins over a `cache_salt` in the body.
+
+**What is checked, per request.** The gateway offers a box; before anything is sealed the proxy
+proves it with its own fresh nonce: the TDX quote and event log through dstack-verifier, the
+sealing key bound into the proof, and the box's keys coming from Trishool's KMS (which releases
+keys only to the releases Trishool approves) or, for a box on another KMS (Phala), Trishool's
+signed box card naming exactly what the box proved. Operator-attested boxes need Trishool's signed
+operator card. Then the request is sealed (ML-KEM-768) to that box, the sealed answer is opened
+here, and the box's signed receipt is passed back unchanged (`x-receipt-id` header on every answer,
+`trishool_receipt` in a whole answer). Check it on the Trishool website, or with
+`GET /v1/receipts/{id}` on the gateway. The proxy does not judge receipts itself.
+
+**Admission.** Default: follow Trishool's approved releases through the KMS check above (nothing
+to set). Optional pinning on top: `TRISHOOL_ADMISSION_COMPOSE_HASHES` (and `_OS_IMAGE_HASH`,
+`_APP_ID`), comma-separated; a box outside the pin is refused.
+
+**On failure.** Nothing is ever sent unsealed. A box that fails its proof gets nothing; the
+request answers 502 `box_proof_refused:<reason>` (or the next box the gateway offers is tried).
+Not protected (bad key, gateway down): 503 `not_protected`. Errors are JSON
+`{"error": {"code", "message"}}`; a broken stream ends with an `error` event.
+
+**Health and logs.** `GET /health` (no token): `protected`, and in reseller mode the counts since
+start (`requests`, `errors`, `prompt_tokens`, `completion_tokens`, `boxes_proven`). The container
+is healthy only while protected. Logs are JSON lines on stderr with ids, codes and counts only:
+`box proven` (box id, trust, compose hash, OS image hash, release, card expiry), `box not proven`
+(box id, code), and one `request` line per request (request id, model, box id, stream, whether an
+end-user salt was sent, token counts, receipt id, status, error code, ms). Never a prompt, an
+answer, a salt, a key or a token. Nothing per request is written to disk in reseller mode.
 
 ## Settings from the environment
 
 | Variable | Meaning |
 |---|---|
 | `TRISHOOL_API_KEY` | API key; wins over the saved one and is never written |
-| `TRISHOOL_LOCAL_TOKEN` | Use this local token instead of a random one |
+| `TRISHOOL_API_KEY_FILE` | File holding the API key (used when `TRISHOOL_API_KEY` is unset). Must be owner-only (`chmod 600`), else start-up stops |
+| `TRISHOOL_LOCAL_TOKEN` | Use this local token (24+ characters) instead of a random one, on every start |
+| `TRISHOOL_RESELLER=1` | Reseller mode, as `serve --reseller` (see "Run it as a reseller") |
 | `TRISHOOL_PROXY_HOME` | One folder for config and data |
 | `TRISHOOL_SECRETS=file` | Owner-only file instead of the keychain |
 | `TRISHOOL_GATEWAY` | Gateway URL (default production, `https://api.trishool.ai`; dev is `https://api-dev.trishool.ai`) |
