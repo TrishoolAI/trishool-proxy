@@ -16,6 +16,9 @@ use trishool_proxy_core::{Problem, Protection, Service, Snapshot};
 
 /// How often a failed or offline proxy tries to prove the gateway again.
 const RETRY_EVERY: Duration = Duration::from_secs(30);
+/// Reseller mode retries sooner: a server waiting on its verifier or the gateway should be back
+/// within seconds.
+const RESELLER_RETRY_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(
@@ -72,6 +75,7 @@ enum Command {
         limit: usize,
     },
     /// One request's signed receipt, as the box signed it (checked on the website, not here).
+    /// ID is the proxy's request id (`req-…`) or the receipt id (`rcpt-…`).
     Receipt { id: String },
     /// Connect coding agents to the proxy.
     #[command(subcommand)]
@@ -448,7 +452,7 @@ async fn serve_reseller(svc: &Service, no_protect: bool) -> anyhow::Result<i32> 
     loop {
         tokio::select! {
             () = &mut stop => break,
-            () = tokio::time::sleep(RETRY_EVERY) => {
+            () = tokio::time::sleep(RESELLER_RETRY_EVERY) => {
                 let snap = svc.snapshot();
                 if !no_protect && matches!(snap.protection, Protection::Failed | Protection::Offline) {
                     report(&svc.start().await);

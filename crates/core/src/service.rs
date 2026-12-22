@@ -767,6 +767,26 @@ impl Service {
                     );
                     (p, Some(failed_verification("dstack_verifier_unavailable")))
                 })?;
+                // A server must not say it is protected while no box could be proven: in
+                // reseller mode the verifier has to answer first (any HTTP answer will do).
+                if settings.reseller
+                    && client
+                        .get(&settings.verifier_url)
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                        .is_err()
+                {
+                    let p = problem(
+                        "dstack_verifier_unavailable",
+                        format!(
+                            "The dstack-verifier at {} doesn't answer, so no box can be proven.",
+                            settings.verifier_url
+                        ),
+                        "Start it (the Docker image runs one), or set TRISHOOL_E2E_VERIFIER.",
+                    );
+                    return Err((p, Some(failed_verification("dstack_verifier_unavailable"))));
+                }
                 (
                     Arc::new(DstackVerifierHttp::new(&settings.verifier_url, client)),
                     i.gpu.clone(),
@@ -978,8 +998,8 @@ impl Service {
             .usage
             .list(usize::MAX, None)
             .into_iter()
-            .find(|r| r.id == id)?;
-        let kept = self.inner.usage.receipt(id);
+            .find(|r| r.id == id || r.receipt_id.as_deref() == Some(id))?;
+        let kept = self.inner.usage.receipt(&record.id);
         let receipt = kept
             .as_ref()
             .and_then(|k| k.get("receipt").cloned())

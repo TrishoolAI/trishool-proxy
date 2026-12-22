@@ -43,7 +43,7 @@ trishool-proxy token show --reveal       # the local token your tools use
 | `token show [--reveal] [--agent ID]`, `token rotate` | The local token; rotating updates connected agents |
 | `models` | Models your key can use; only sealed ones work |
 | `usage`, `usage export [PATH] --format csv\|json`, `usage clear --yes` | History: counts only, never content |
-| `receipt ID` | One request's signed receipt, as the box signed it |
+| `receipt ID` | One request's signed receipt, as the box signed it; ID is the request id (`req-…`) or the receipt id (`rcpt-…`). Not kept in reseller mode |
 | `agents list`, `agents connect ID [--model M] [--dry-run] [--revision R]`, `agents disconnect ID` | Point coding agents at the proxy, each with its own token |
 | `doctor [--model M]` | Every step, and proves one box for a sealed model, or for `M` (sends nothing): fails if none can be proven |
 | `settings show`, `settings set KEY VALUE`, `settings reset` | Settings (`--json` everywhere) |
@@ -127,6 +127,11 @@ operator card. Then the request is sealed (ML-KEM-768) to that box, the sealed a
 here, and the box's signed receipt is passed back unchanged (`x-receipt-id` header on every answer,
 `trishool_receipt` in a whole answer). Check it on the Trishool website, or with
 `GET /v1/receipts/{id}` on the gateway. The proxy does not judge receipts itself.
+The proxy adds fields before sealing (its one-time response key, `max_tokens` if missing, the
+cache salt, the hint key), so your own request body never hashes to the receipt's `req_sha256`.
+Every answer carries `x-trishool-request-sha256` (and a whole answer `trishool_request_sha256`):
+the SHA-256 of exactly what was sealed, to compare with the receipt's `req_sha256`. The sealed bytes
+themselves are never kept or shown (they hold the hint key).
 
 **Admission.** Default: follow Trishool's approved releases through the KMS check above (nothing
 to set). Optional pinning on top: `TRISHOOL_ADMISSION_COMPOSE_HASHES` (and `_OS_IMAGE_HASH`,
@@ -138,8 +143,10 @@ Not protected (bad key, gateway down): 503 `not_protected`. Errors are JSON
 `{"error": {"code", "message"}}`; a broken stream ends with an `error` event.
 
 **Health and logs.** `GET /health` (no token): `protected`, and in reseller mode the counts since
-start (`requests`, `errors`, `prompt_tokens`, `completion_tokens`, `boxes_proven`). The container
-is healthy only while protected. Logs are JSON lines on stderr with ids, codes and counts only:
+start (`requests`, `errors`, `prompt_tokens`, `completion_tokens`, `boxes_proven`). In reseller
+mode it answers **503 until protected** (point your load balancer's readiness check at it), and
+protection waits for the dstack-verifier to answer (`dstack_verifier_unavailable` until then;
+retried every 5 s). The container is healthy only while protected. Logs are JSON lines on stderr with ids, codes and counts only:
 `box proven` (box id, trust, compose hash, OS image hash, release, card expiry), `box not proven`
 (box id, code), and one `request` line per request (request id, model, box id, stream, whether an
 end-user salt was sent, token counts, receipt id, status, error code, ms). Never a prompt, an

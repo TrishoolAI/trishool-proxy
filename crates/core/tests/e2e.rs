@@ -2913,3 +2913,102 @@ async fn reseller_health_shows_counts_only_and_every_guard_stays_on() {
         .unwrap();
     assert_eq!(page.status(), 403);
 }
+
+// Partner findings (22 Dec): request hash, receipt by rcpt id, ready only when protected,
+// no "protected" without a verifier.
+
+#[tokio::test]
+async fn every_answer_names_the_hash_of_what_was_sealed_as_its_receipt_does() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    let p = reseller(&url).await;
+    let r = p.chat_as(false, Some(SALT_A), PROMPT).await;
+    let sha = r.headers()["x-trishool-request-sha256"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["trishool_receipt"]["req_sha256"], sha.as_str());
+    assert_eq!(body["trishool_request_sha256"], sha.as_str());
+    let r = p.chat_as(true, Some(SALT_A), PROMPT).await;
+    let streamed_sha = r.headers()["x-trishool-request-sha256"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(streamed_sha.len(), 64);
+    assert_ne!(streamed_sha, sha, "a stream seals a different body");
+    // The sealed bytes themselves are never handed out or kept.
+    assert!(!body.to_string().contains("trishool_prefix_key"));
+}
+
+#[tokio::test]
+async fn a_receipt_is_found_by_its_rcpt_id_as_well_as_the_request_id() {
+    let (gw, url) = gateway().await;
+    gw.sign_receipts.store(true, Ordering::SeqCst);
+    let p = protected(&url, |_| {}).await;
+    let body: Value = p.chat(false).await.json().await.unwrap();
+    let req_id = body["trishool_request_id"].as_str().unwrap().to_owned();
+    let by_rcpt = p.svc.receipt(RECEIPT_ID).expect("found by rcpt id");
+    assert_eq!(by_rcpt.record.id, req_id);
+    assert_eq!(by_rcpt.receipt.unwrap()["receipt_id"], RECEIPT_ID);
+    assert!(p.svc.receipt(&req_id).is_some());
+    assert!(p.svc.receipt("rcpt-unknown").is_none());
+}
+
+#[tokio::test]
+async fn reseller_health_is_503_until_protected() {
+    let (_gw, url) = gateway().await;
+    let p = proxy_in(&url, |_| {}, true).await;
+    let before = p
+        .http
+        .get(format!("{}/health", p.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(before.status(), 503);
+    let h: Value = before.json().await.unwrap();
+    assert_eq!(h["protected"], false);
+    assert_eq!(p.svc.start().await.protection, Protection::Protected);
+    let after = p
+        .http
+        .get(format!("{}/health", p.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after.status(), 200);
+    // Outside reseller mode /health stays 200 either way (the desktop app reads it).
+    let (_gw2, url2) = gateway().await;
+    let desk = proxy(&url2, |_| {}).await;
+    let h = desk
+        .http
+        .get(format!("{}/health", desk.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h.status(), 200);
+}
+
+#[tokio::test]
+async fn reseller_mode_is_not_protected_while_the_verifier_does_not_answer() {
+    let (_gw, url) = gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::isolated(dir.path().to_path_buf());
+    paths.ensure().unwrap();
+    let s = Settings {
+        gateway_url: url.clone(),
+        port: free_port(),
+        release: release(),
+        verifier_url: format!("http://127.0.0.1:{}", free_port()),
+        ..Settings::default()
+    };
+    config::save_settings(&paths, &s).unwrap();
+    // No stand-in checkers: the real dstack-verifier client, pointed at a closed port.
+    let svc = Service::open_with(paths, |s| s.reseller = true).unwrap();
+    svc.inner()
+        .secrets
+        .update(|x| x.api_key = Some(KEY.into()))
+        .unwrap();
+    let snap = svc.start().await;
+    assert_eq!(snap.protection, Protection::Failed);
+    assert_eq!(snap.problem.unwrap().code, "dstack_verifier_unavailable");
+}

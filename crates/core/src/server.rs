@@ -221,7 +221,7 @@ async fn guard(State(state): State<AppState>, mut req: Request, next: Next) -> R
 }
 
 /// No token needed. Reseller mode adds counts (never content): requests, errors, tokens since
-/// start, and how many boxes are proven right now.
+/// start, and how many boxes are proven right now; and answers 503 until protected.
 async fn health(State(state): State<AppState>) -> Response {
     let protection = state.protection();
     let mut body = json!({
@@ -239,6 +239,11 @@ async fn health(State(state): State<AppState>) -> Response {
         body["completion_tokens"] = json!(session.completion_tokens);
         body["since_ms"] = json!(session.since_ms);
         body["boxes_proven"] = json!(state.engine().map_or(0, |e| e.proven_boxes().len()));
+        // Ready only once protected: a load balancer or `docker run --health` sends nothing
+        // before the proxy can prove a box.
+        if protection != Protection::Protected {
+            return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+        }
     }
     axum::Json(body).into_response()
 }
@@ -281,6 +286,16 @@ pub enum Piece {
 
 /// The gateway's receipt id header, passed through to the client on every answer.
 pub const RECEIPT_ID_HEADER: &str = "x-receipt-id";
+/// SHA-256 (hex) of the exact JSON this proxy sealed: the receipt's `req_sha256`. The proxy adds
+/// fields before sealing (its response key, `max_tokens`, cache salt, hint key), so the client's
+/// own body never hashes to it; this lets a receipt's request hash be matched without keeping or
+/// showing the sealed bytes (they hold the hint key).
+pub const REQUEST_SHA_HEADER: &str = "x-trishool-request-sha256";
+
+fn request_sha(sent: &engine::Sent) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(&sent.sealed.plaintext))
+}
 
 /// The gateway's `x-receipt-id`, read before the answer body is consumed. Kept only when it looks
 /// like an id (at most 128 of `A-Z a-z 0-9 _ -`); anything else is dropped, never stored.
@@ -301,9 +316,12 @@ pub fn is_receipt_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn with_receipt_id(mut r: Response, receipt_id: Option<&str>) -> Response {
+fn with_receipt_id(mut r: Response, receipt_id: Option<&str>, request_sha: &str) -> Response {
     if let Some(v) = receipt_id.and_then(|id| header::HeaderValue::from_str(id).ok()) {
         r.headers_mut().insert(RECEIPT_ID_HEADER, v);
+    }
+    if let Ok(v) = header::HeaderValue::from_str(request_sha) {
+        r.headers_mut().insert(REQUEST_SHA_HEADER, v);
     }
     r
 }
@@ -319,6 +337,8 @@ struct Started {
     receipt_id: Option<String>,
     /// The request carried a per-end-user cache salt (the value is never kept or logged).
     end_user_salt: bool,
+    /// SHA-256 of the sealed JSON, once sealed.
+    request_sha: String,
 }
 
 impl Started {
@@ -499,6 +519,10 @@ async fn whole(
             "trishool_request_id".into(),
             Value::String(started.id.clone()),
         );
+        obj.insert(
+            "trishool_request_sha256".into(),
+            Value::String(started.request_sha.clone()),
+        );
     }
     Ok(answer)
 }
@@ -593,6 +617,7 @@ async fn chat(
         at_ms: now_ms(),
         receipt_id: None,
         end_user_salt: end_user.is_some(),
+        request_sha: String::new(),
     };
     let conversation = headers
         .get("x-trishool-conversation-id")
@@ -606,12 +631,14 @@ async fn chat(
     };
     let receipt_id = receipt_id_of(&sent);
     started.receipt_id = receipt_id.clone();
+    started.request_sha = request_sha(&sent);
+    let sha = started.request_sha.clone();
     if !stream {
         let r = match whole(&state, &started, sent).await {
             Ok(answer) => axum::Json(answer).into_response(),
             Err(e) => proxy_error(&e),
         };
-        return with_receipt_id(r, receipt_id.as_deref());
+        return with_receipt_id(r, receipt_id.as_deref(), &sha);
     }
     let chunk_id = format!("chatcmpl-e2e-{}", &started.id[4..]);
     let created = now_ms() / 1000;
@@ -639,7 +666,7 @@ async fn chat(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body))
         .unwrap_or_else(|_| error(500, "internal"));
-    with_receipt_id(response, receipt_id.as_deref())
+    with_receipt_id(response, receipt_id.as_deref(), &sha)
 }
 
 async fn count_tokens(bytes: Bytes) -> Response {
@@ -689,6 +716,7 @@ async fn messages(
         at_ms: now_ms(),
         receipt_id: None,
         end_user_salt: end_user.is_some(),
+        request_sha: String::new(),
     };
     let sent = match send_chat(&state, &engine, body, None, end_user.as_deref()).await {
         Ok(s) => s,
@@ -700,6 +728,8 @@ async fn messages(
     // The receipt id travels as a header, as on the OpenAI route.
     let receipt_id = receipt_id_of(&sent);
     started.receipt_id = receipt_id.clone();
+    started.request_sha = request_sha(&sent);
+    let sha = started.request_sha.clone();
     if !upstream_stream {
         let msg_id = format!("msg_{}", &started.id[4..]);
         let r = match whole(&state, &started, sent).await {
@@ -713,13 +743,14 @@ async fn messages(
             }
             Err(e) => anthropic::error(e.status, "api_error", &plain(&e.code)),
         };
-        return with_receipt_id(r, receipt_id.as_deref());
+        return with_receipt_id(r, receipt_id.as_deref(), &sha);
     }
     let msg_id = format!("msg_{}", &started.id[4..]);
     let pieces = stream_pieces(state, started, sent);
     with_receipt_id(
         anthropic::stream_response(pieces, model, msg_id),
         receipt_id.as_deref(),
+        &sha,
     )
 }
 
