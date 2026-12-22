@@ -137,8 +137,10 @@ themselves are never kept or shown (they hold the hint key).
 to set). Optional pinning on top: `TRISHOOL_ADMISSION_COMPOSE_HASHES` (and `_OS_IMAGE_HASH`,
 `_APP_ID`), comma-separated; a box outside the pin is refused.
 
-**On failure.** Nothing is ever sent unsealed. A box that fails its proof gets nothing; the
-request answers 502 `box_proof_refused:<reason>` (or the next box the gateway offers is tried).
+**On failure.** Nothing is ever sent unsealed. A box that fails its proof gets nothing and the
+next box the gateway offers is tried; only if every offered box fails does the request answer 502
+`box_proof_refused:<reason>`. dstack-verifier or NRAS unreachable: 503
+`dstack_verifier_unavailable` / `nras_unavailable` (boxes already proven keep serving).
 Not protected (bad key, gateway down): 503 `not_protected`. Errors are JSON
 `{"error": {"code", "message"}}`; a broken stream ends with an `error` event.
 
