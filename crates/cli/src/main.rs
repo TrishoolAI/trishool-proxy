@@ -49,7 +49,8 @@ enum Command {
         /// comes from TRISHOOL_API_KEY or TRISHOOL_API_KEY_FILE (or a saved owner-only file),
         /// never the keychain; nothing per request is written to disk; logs are JSON lines with
         /// ids and counts only. Every Local API guard stays on.
-        #[arg(long, env = "TRISHOOL_RESELLER")]
+        #[arg(long, env = "TRISHOOL_RESELLER",
+            value_parser = clap::builder::BoolishValueParser::new())]
         reseller: bool,
     },
     /// Is protection on, and where do tools connect?
