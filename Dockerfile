@@ -10,7 +10,10 @@
 # on the container's loopback, started by the entry point.
 FROM ghcr.io/dstack-tee/dstack-verifier:0.6.6@sha256:ad0c3a2e26a966b42889cc52d74b1e8d391640b5910b2e12ee4af3ef7fc3e8e6 AS verifier
 
-FROM rust:1-slim-bookworm AS build
+# Base images pinned by digest (the multi-arch index) so a rebuild starts from the same bytes.
+# Same tags as before; to move up, resolve the tag's new digest and change it here on purpose.
+# rust:1-slim-bookworm = Rust 1.100.1 (image of 19 Dec 2026).
+FROM rust:1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
@@ -22,7 +25,11 @@ RUN mkdir -p app/src-tauri/src && touch app/src-tauri/src/lib.rs && echo 'fn mai
  && cargo build --release --locked -p trishool-proxy-cli --no-default-features \
  && cp target/release/trishool-proxy /trishool-proxy
 
-FROM debian:bookworm-slim
+# debian:bookworm-slim of 18 Dec 2026.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+# Still drifts: `apt-get update` takes whatever ca-certificates bookworm serves on the build day
+# (the root CA list). Left unpinned on purpose: Debian drops old package versions, so a pinned
+# version would break the build; a CA update is also wanted.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \

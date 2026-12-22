@@ -132,6 +132,8 @@ cache salt, the hint key), so your own request body never hashes to the receipt'
 Every answer carries `x-trishool-request-sha256` (and a whole answer `trishool_request_sha256`):
 the SHA-256 of exactly what was sealed, to compare with the receipt's `req_sha256`. The sealed bytes
 themselves are never kept or shown (they hold the hint key).
+The API's rate-limit headers (`x-ratelimit-*`, and `Retry-After` on a 429) are passed through on
+the OpenAI and Anthropic routes, whole or streamed, answered or refused; no other gateway header is.
 
 **Admission.** Default: follow Trishool's approved releases through the KMS check above (nothing
 to set), and Trishool's published list (`GET /v1/public/attestations`, read at most once a minute):
