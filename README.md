@@ -34,12 +34,12 @@ docker run -d --name trishool-proxy --restart unless-stopped \
   -v "$PWD/trishool-key:/run/secrets/trishool-key:ro" \
   -e TRISHOOL_API_KEY_FILE=/run/secrets/trishool-key \
   -e TRISHOOL_LOCAL_TOKEN="$(openssl rand -hex 32)" \
-  ghcr.io/trishoolai/trishool-proxy@sha256:bdb9d49cad23b37661e31509afd5308b2ba7ef876fb588d5e729e28bec2b0d2d
+  ghcr.io/trishoolai/trishool-proxy@sha256:f969acec6d5a7234750eb391d1f0ded654de04a76f367309b3ef6ebcff002c96
 
 docker exec trishool-proxy trishool-proxy status   # exit 0 = protected
 ```
 
-- **Pin the image by digest**, never a moving tag: the digest is the exact proxy you reviewed. The digest above is linux/amd64, built from commit 259dc79.
+- **Pin the image by digest**, never a moving tag: the digest is the exact proxy you reviewed. The digest above is linux/amd64, built from commit 3288fcb.
 - Publish the port with the **same number inside and out**: the proxy checks the `Host` header,
   port included.
 - The image is `linux/amd64`.
@@ -106,7 +106,7 @@ docker run -d --name trishool-proxy --restart unless-stopped \
   -e TRISHOOL_LOCAL_TOKEN="$(openssl rand -hex 32)" \
   -e TRISHOOL_CLIENT_HOSTS=10.0.0.5 \
   -e TRISHOOL_RESELLER=1 \
-  ghcr.io/trishoolai/trishool-proxy@sha256:bdb9d49cad23b37661e31509afd5308b2ba7ef876fb588d5e729e28bec2b0d2d
+  ghcr.io/trishoolai/trishool-proxy@sha256:f969acec6d5a7234750eb391d1f0ded654de04a76f367309b3ef6ebcff002c96
 ```
 
 - Nothing per request is written to disk. Logs are JSON lines with ids, codes and counts, never
