@@ -10,21 +10,18 @@ use trishool_attest::ApprovedRelease;
 /// Trishool's operator keys (`GET /v1/public/operator-key` on each gateway): sign operator and
 /// box cards. Built in, never learned online; overridable with `TRISHOOL_OPERATOR_KEY`.
 pub const PROD_OPERATOR_KEY: &str = "nJs33gOoXNSNX4lnZSFroB9UP5XY-HIW7SMLiIocJQ4";
-pub const DEV_OPERATOR_KEY: &str = "lEmFko7NrRjTz_mlsUnue7OCOkaSyJBI5GZ1MsFqbkw";
 /// The default: production.
 pub const TRISHOOL_OPERATOR_KEY: &str = PROD_OPERATOR_KEY;
 pub const PROD_GATEWAY: &str = "https://api.trishool.ai";
-pub const DEV_GATEWAY: &str = "https://api-dev.trishool.ai";
 
-/// The operator key to check cards with for `gateway`. A built-in key (or none) follows the
-/// gateway, so pointing a proxy at prod or dev just works; a key someone set themselves, or any
-/// gateway that isn't ours, is used as saved.
+/// The operator key to check cards with for `gateway`. On the production gateway an empty or
+/// built-in key means the built-in one; a key someone set themselves, or any other gateway, is
+/// used as saved (another gateway needs `TRISHOOL_OPERATOR_KEY` set with its key).
 pub fn operator_key_for(gateway: &str, saved: &str) -> String {
     let saved = saved.trim();
-    let built_in = saved.is_empty() || saved == PROD_OPERATOR_KEY || saved == DEV_OPERATOR_KEY;
+    let built_in = saved.is_empty() || saved == PROD_OPERATOR_KEY;
     match gateway.trim().trim_end_matches('/') {
         PROD_GATEWAY if built_in => PROD_OPERATOR_KEY.to_owned(),
-        DEV_GATEWAY if built_in => DEV_OPERATOR_KEY.to_owned(),
         _ => saved.to_owned(),
     }
 }
