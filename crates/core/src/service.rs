@@ -65,7 +65,7 @@ pub struct Verification {
 }
 
 /// One request's receipt panel: the receipt as the box signed it. The app doesn't check it: the
-/// Trishool website does, or the customer reading it (VarKrishin, 12 Dec 2026).
+/// Trishool website does, or the customer reading it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReceiptView {
     pub record: UsageRecord,
@@ -104,6 +104,22 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
             "The proof didn't answer this app's challenge, so it could be a replay.",
         ),
         "card_expired" => (1, "The hardware's proof has expired."),
+        "release_retired" => (
+            2,
+            "The software it runs is a release Trishool has retired (taken off its published list).",
+        ),
+        "release_not_published" => (
+            2,
+            "The software it runs is not on Trishool's published list of releases.",
+        ),
+        "release_os_mismatch" => (
+            2,
+            "Its OS measurements (MRTD, RTMR0-2) differ from the ones Trishool published for its release.",
+        ),
+        "release_os_not_published" => (
+            2,
+            "Trishool hasn't published the OS measurements (MRTD, RTMR0-2) for its release, so its OS can't be checked.",
+        ),
         "wrong_compose" | "wrong_os_image" | "wrong_app_id" | "wrong_key_provider" => (
             2,
             "The software it runs is not a release Trishool published.",
@@ -137,7 +153,7 @@ fn refusal_check(code: &str) -> (usize, &'static str) {
         ),
         "operator_key_unset" | "operator_key_invalid" => (
             0,
-            "This box is vouched for by Trishool's operator, but no valid operator key is set on this computer.",
+            "This box needs a card signed by Trishool (an operator card, or a box card for a box on another KMS), but no valid Trishool operator key is set on this computer to check it.",
         ),
         "operator_card_unavailable" => (
             0,
@@ -260,7 +276,7 @@ fn verification_from(p: &ProvenBox) -> Verification {
         .map(str::to_owned)
         .unwrap_or_else(|| fact("app_id"));
     let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
-    // No hardware or firmware line (VarKrishin, 12 and 13 Dec 2026): what the box is made of and
+    // No hardware or firmware line: what the box is made of and
     // its firmware are the platform's verify page's to state; this app checks only that its
     // sealing key belongs to a proven box.
     let mut details = Vec::new();
@@ -379,6 +395,11 @@ impl Inner {
         lock(&self.status).protection
     }
 
+    /// The code of the problem that keeps protection off, if any (e.g. `key_refused`).
+    pub fn problem_code(&self) -> Option<String> {
+        lock(&self.status).problem.as_ref().map(|p| p.code.clone())
+    }
+
     pub fn engine(&self) -> Option<Arc<Engine>> {
         self.engine.read().ok().and_then(|e| e.clone())
     }
@@ -474,11 +495,26 @@ pub struct Service {
 impl Service {
     /// Opens (or creates) everything under `paths`. Doesn't start protection.
     pub fn open(paths: Paths) -> anyhow::Result<Self> {
+        Self::open_with(paths, |_| {})
+    }
+
+    /// [`Service::open`] with a last change to the settings for this run only (never saved): the
+    /// command line's `serve --reseller`. Reseller mode never uses the keychain and keeps usage
+    /// in memory only.
+    pub fn open_with(mut paths: Paths, tweak: impl FnOnce(&mut Settings)) -> anyhow::Result<Self> {
         paths.ensure()?;
         let mut settings = config::load_settings(&paths)?;
         config::apply_env(&mut settings);
+        tweak(&mut settings);
+        if settings.reseller {
+            paths.keychain = false;
+        }
         let secrets = SecretStore::open(&paths)?;
-        let usage = UsageLog::open(&paths.data_dir);
+        let usage = if settings.reseller {
+            UsageLog::in_memory()
+        } else {
+            UsageLog::open(&paths.data_dir)
+        };
         let agents = Agents::open(&paths.data_dir);
         let client = reqwest::Client::builder()
             .user_agent(concat!("trishool-proxy/", env!("CARGO_PKG_VERSION")))
@@ -587,6 +623,11 @@ impl Service {
     /// Proves one box for the first sealed model, as a request would, and sends nothing: what
     /// Verify again and `doctor` show. Needs protection on.
     pub async fn probe(&self) -> Result<Verification, Problem> {
+        self.probe_model(None).await
+    }
+
+    /// [`Service::probe`] for this model (`doctor --model`), or the first sealed one.
+    pub async fn probe_model(&self, model: Option<&str>) -> Result<Verification, Problem> {
         let Some(engine) = self.inner.engine() else {
             return Err(problem(
                 "not_protected",
@@ -595,7 +636,10 @@ impl Service {
             ));
         };
         let models = self.inner.models(false).await?;
-        let Some(model) = models.iter().find(|m| m.sealed) else {
+        let Some(model) = models
+            .iter()
+            .find(|m| m.sealed && model.is_none_or(|wanted| m.id == wanted))
+        else {
             return Err(problem(
                 "no_sealed_model",
                 "No sealed model is offered, so no box could be checked.",
@@ -744,6 +788,26 @@ impl Service {
                     );
                     (p, Some(failed_verification("dstack_verifier_unavailable")))
                 })?;
+                // A server must not say it is protected while no box could be proven: in
+                // reseller mode the verifier has to answer first (any HTTP answer will do).
+                if settings.reseller
+                    && client
+                        .get(&settings.verifier_url)
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                        .is_err()
+                {
+                    let p = problem(
+                        "dstack_verifier_unavailable",
+                        format!(
+                            "The dstack-verifier at {} doesn't answer, so no box can be proven.",
+                            settings.verifier_url
+                        ),
+                        "Start it (the Docker image runs one), or set TRISHOOL_E2E_VERIFIER.",
+                    );
+                    return Err((p, Some(failed_verification("dstack_verifier_unavailable"))));
+                }
                 (
                     Arc::new(DstackVerifierHttp::new(&settings.verifier_url, client)),
                     i.gpu.clone(),
@@ -774,6 +838,7 @@ impl Service {
                 ))
                 .filter(|k| !k.is_empty()),
                 box_trust: crate::types::BoxTrust::parse(&settings.box_trust),
+                enforce: !settings.proof_not_enforced,
             },
             i.client.clone(),
         );
@@ -784,6 +849,11 @@ impl Service {
         // The gateway answers with this key: that is all "on" needs. Which model and which box
         // are each request's business.
         i.models(true).await.map_err(|p| (p, None))?;
+        if !engine.cfg.enforce {
+            tracing::warn!(
+                "PROOF ENFORCEMENT OFF: TESTING ONLY. Boxes that fail their proof are still checked, logged and SENT TO; answers are marked x-trishool-proof: not-enforced:<code>. Unset TRISHOOL_PROOF_ENFORCE for production."
+            );
+        }
         if let Ok(mut e) = i.engine.write() {
             *e = Some(engine);
         }
@@ -876,7 +946,9 @@ impl Service {
     }
 
     /// Saves settings. A changed port or network setting restarts the listener.
-    pub async fn save_settings(&self, next: Settings) -> Result<Snapshot, Problem> {
+    pub async fn save_settings(&self, mut next: Settings) -> Result<Snapshot, Problem> {
+        // Reseller mode is fixed for the life of the process (command line or environment).
+        next.reseller = self.inner.settings().reseller;
         if next.allow_network_access
             && next.client_hosts.is_empty()
             && !next
@@ -953,8 +1025,8 @@ impl Service {
             .usage
             .list(usize::MAX, None)
             .into_iter()
-            .find(|r| r.id == id)?;
-        let kept = self.inner.usage.receipt(id);
+            .find(|r| r.id == id || r.receipt_id.as_deref() == Some(id))?;
+        let kept = self.inner.usage.receipt(&record.id);
         let receipt = kept
             .as_ref()
             .and_then(|k| k.get("receipt").cloned())
@@ -1104,6 +1176,40 @@ fn failed_verification(code: &str) -> Verification {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_reseller_profile_is_for_this_run_only_and_keeps_nothing_per_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::single(dir.path().to_path_buf());
+        let svc = Service::open_with(paths.clone(), |s| s.reseller = true).unwrap();
+        assert!(svc.settings().reseller);
+        // Never the keychain: the owner-only file, even though these paths would allow one.
+        assert_eq!(svc.inner.secrets.backend(), crate::secrets::Backend::File);
+        assert!(dir.path().join("credentials.json").exists());
+        svc.inner.usage.record(crate::types::UsageRecord {
+            id: "req-1".into(),
+            at_ms: 1,
+            agent: "default".into(),
+            model: "m".into(),
+            box_id: String::new(),
+            stream: false,
+            prompt_tokens: 3,
+            completion_tokens: 4,
+            latency_ms: 1,
+            status: "ok".into(),
+            error_code: None,
+            trust: None,
+            receipt_id: None,
+        });
+        assert!(!dir.path().join("usage.jsonl").exists());
+        assert_eq!(svc.snapshot().session.prompt_tokens, 3);
+        // It is never saved: the settings file reads back without it.
+        config::save_settings(&paths, &svc.settings()).unwrap();
+        let text = std::fs::read_to_string(paths.settings_file()).unwrap();
+        assert!(!text.contains("reseller"), "{text}");
+        let isolated = Paths::isolated(dir.path().to_path_buf());
+        assert!(!Service::open(isolated).unwrap().settings().reseller);
+    }
+
     fn tee_box(variant: &str, gpus: usize) -> ProvenBox {
         let gpus_fact = if gpus == 0 {
             serde_json::json!("none")
@@ -1123,10 +1229,11 @@ mod tests {
             }),
             proven_at_ms: 1,
             trust: Trust::Tee,
+            not_enforced: None,
         }
     }
 
-    // VarKrishin, 12 Dec 2026: the proxy shows no hardware line. It checks only that the key it
+    // The proxy shows no hardware line. It checks only that the key it
     // seals to belongs to a proven box; hardware facts are for the platform's verify page.
     #[test]
     fn a_tee_box_view_states_no_hardware() {
@@ -1169,7 +1276,7 @@ mod tests {
         }
     }
 
-    // The proxy only proxies (VarKrishin, 13 Dec 2026): it never states or judges firmware.
+    // The proxy only proxies: it never states or judges firmware.
     #[test]
     fn the_panel_has_no_firmware_row_or_check() {
         let mut p = tee_box("dstack-tdx", 0);

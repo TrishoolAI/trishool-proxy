@@ -11,11 +11,13 @@
 //! | `TRISHOOL_PORT`, `TRISHOOL_LISTEN` | Local API port and bind address |
 //! | `TRISHOOL_ALLOW_NETWORK_ACCESS=1` | allow a non-loopback bind |
 //! | `TRISHOOL_CLIENT_HOSTS` | extra Host values, comma-separated |
+//! | `TRISHOOL_RESELLER=1` | reseller mode (as `serve --reseller`): no keychain, no per-request files, JSON logs |
 //! | `TRISHOOL_E2E_HINT=0` | no prefix hint |
 //! | `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL: on this machine (`http://localhost`, `127.0.0.1`, `::1`), or another machine over `https://` with a pin; anything else stops start-up |
 //! | `TRISHOOL_E2E_VERIFIER_PIN` | SHA-256 (hex) of the verifier certificate's public key (SPKI); required for a verifier on another machine |
 //! | `TRISHOOL_OPERATOR_KEY` | the platform's operator key, pinned (operator-attested boxes need it) |
 //! | `TRISHOOL_PLATFORM_URL` | where operator cards are served (default: the gateway URL) |
+//! | `TRISHOOL_PROOF_ENFORCE` | `on` (default) or `off` (testing only: failed proofs are logged and sent anyway, answers marked); anything but the exact word `off` is on |
 //! | `TRISHOOL_BOX_TRUST` | `all` (default), `tee_only` or `non_tee_only`; anything else refuses every box |
 //! | `TRISHOOL_TEE_ONLY=1` | older alias for `TRISHOOL_BOX_TRUST=tee_only`; disagreeing with it refuses every box |
 //! | `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID`, `_KEY_PROVIDER_ID`, `_TEE_VARIANTS` | approved release (same names as the platform's Python proxy) |
@@ -135,6 +137,16 @@ fn list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `TRISHOOL_PROOF_ENFORCE` / `serve --proof-enforce`: off only for the exact word `off`
+/// (surrounding spaces ignored); anything else, a typo or `OFF` included, keeps it on.
+pub fn proof_enforced(v: &str) -> bool {
+    let off = v.trim() == "off";
+    if !off && v.trim() != "on" {
+        tracing::warn!("TRISHOOL_PROOF_ENFORCE is not exactly on or off; enforcement stays ON");
+    }
+    !off
+}
+
 /// `TRISHOOL_TEE_ONLY`: off only for a clear no (`0`, `false`, `no`, `off`); anything else, a
 /// typo included, keeps TEE only on (fail closed).
 fn tee_only_flag(v: &str) -> bool {
@@ -203,6 +215,12 @@ pub fn apply_env(s: &mut Settings) {
     }
     if let Some(v) = env("TRISHOOL_ALLOW_NETWORK_ACCESS") {
         s.allow_network_access = matches!(v.as_str(), "1" | "true" | "yes");
+    }
+    if let Some(v) = env("TRISHOOL_RESELLER") {
+        s.reseller = matches!(v.trim(), "1" | "true" | "yes");
+    }
+    if let Ok(v) = std::env::var("TRISHOOL_PROOF_ENFORCE") {
+        s.proof_not_enforced = !proof_enforced(&v);
     }
     if let Some(v) = env("TRISHOOL_CLIENT_HOSTS") {
         s.client_hosts = list(&v);
@@ -290,7 +308,7 @@ pub fn release_configured(s: &Settings) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::types::{DEV_OPERATOR_KEY, PROD_OPERATOR_KEY, operator_key_for};
+    use crate::types::{PROD_OPERATOR_KEY, operator_key_for};
 
     #[test]
     fn the_default_gateway_is_production_with_its_operator_key() {
@@ -304,23 +322,16 @@ mod tests {
 
     #[test]
     fn a_built_in_operator_key_follows_the_gateway() {
-        // An old settings file saved dev's key; pointing it at prod must use prod's, and back.
-        assert_eq!(
-            operator_key_for("https://api.trishool.ai", DEV_OPERATOR_KEY),
-            PROD_OPERATOR_KEY
-        );
         assert_eq!(
             operator_key_for("https://api.trishool.ai/", PROD_OPERATOR_KEY),
             PROD_OPERATOR_KEY
         );
+        // Only production is built in: another gateway gets the key that was set, or none.
         assert_eq!(
-            operator_key_for("https://api-dev.trishool.ai", PROD_OPERATOR_KEY),
-            DEV_OPERATOR_KEY
+            operator_key_for("https://gateway.example.com", PROD_OPERATOR_KEY),
+            PROD_OPERATOR_KEY
         );
-        assert_eq!(
-            operator_key_for("https://api-dev.trishool.ai", ""),
-            DEV_OPERATOR_KEY
-        );
+        assert_eq!(operator_key_for("https://gateway.example.com", ""), "");
         assert_eq!(
             operator_key_for("https://api.trishool.ai", "  "),
             PROD_OPERATOR_KEY
@@ -332,8 +343,8 @@ mod tests {
         let own = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         assert_eq!(operator_key_for("https://api.trishool.ai", own), own);
         assert_eq!(
-            operator_key_for("http://localhost:9000", DEV_OPERATOR_KEY),
-            DEV_OPERATOR_KEY
+            operator_key_for("http://localhost:9000", PROD_OPERATOR_KEY),
+            PROD_OPERATOR_KEY
         );
         assert_eq!(operator_key_for("http://localhost:9000", ""), "");
     }
@@ -467,6 +478,18 @@ mod tests {
         let loaded = load_settings(&paths).expect("loads");
 
         assert_eq!(loaded.release, s.release);
+    }
+
+    #[test]
+    fn proof_enforcement_is_off_only_for_the_exact_word_off() {
+        assert!(!proof_enforced("off"));
+        assert!(!proof_enforced(" off "));
+        for on in [
+            "on", "", "OFF", "Off", "0", "false", "no", "of", "off!", "disable",
+        ] {
+            assert!(proof_enforced(on), "{on:?} keeps enforcement on");
+        }
+        assert!(!Settings::default().proof_not_enforced, "on by default");
     }
 
     #[test]

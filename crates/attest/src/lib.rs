@@ -191,7 +191,7 @@ pub async fn check(
 
     let cpu_answer = cpu.verify(&attestation_hex).await?;
     check_cpu(&cpu_answer, &report, release, box_card)?;
-    check_quote(&attestation_hex, &report)?;
+    let os_measured = check_quote(&attestation_hex, &report)?;
     let boot_record = attest_body.get("boottime_gpu_evidence").filter(|sent| {
         !matches!(sent, Value::Null) && sent.as_array().is_none_or(|l| !l.is_empty())
     });
@@ -233,7 +233,7 @@ pub async fn check(
                 .unwrap_or_else(|| json!({}))
         })
         .unwrap_or_else(|| json!({}));
-    let facts = facts(
+    let mut facts = facts(
         &details,
         keyset_digest,
         &subject,
@@ -241,6 +241,10 @@ pub async fn check(
         proof,
         parsed_card.is_some(),
     );
+    // MRTD and RTMR0..2 from the verified quote: what the published release list is checked by.
+    if let (Some(f), Some(os)) = (facts.as_object_mut(), os_measured.as_object()) {
+        f.extend(os.clone());
+    }
     let e2e_key = card_text("e2e_key");
     if let Some(box_card) = box_card {
         // The platform's card names the sealing key it admitted: the box must be sealing to it.

@@ -1,139 +1,179 @@
 # Trishool Proxy
 
-Seal your AI requests so only verified secure hardware can read them.
+**Seal your AI requests so only a proven secure box can read them.**
 
-Your tools (Claude Code, Codex, OpenCode, anything that speaks the OpenAI or Anthropic API)
-talk to a **Local API** on your computer. For every request the proxy:
+Run the proxy next to your servers (or on your laptop). Your code talks to it exactly like the
+OpenAI or Anthropic API. For every request the proxy:
 
 ```text
- your tool ──► Local API (local token) ──► ask the Trishool gateway for a route
-                                       ──► prove that hardware is genuine and runs the approved release
-                                       ──► seal the request so only that hardware can open it
-                                       ──► send; open the sealed answer here; pass its signed receipt on
+ your code ──► proxy (local token)
+                 ├─ asks the Trishool API which box serves the model
+                 ├─ proves that box itself: genuine Intel TDX hardware, a published release
+                 ├─ seals the request so only that box can open it
+                 └─ opens the sealed answer here and hands back the box's signed receipt
 ```
 
-Trishool's gateway carries the sealed bytes but can't read them. If anything can't be proven,
-nothing is sent: there is no fallback to plain requests. The proxy doesn't check receipts: each
-answer carries its signed receipt and `x-receipt-id`, checked on the Trishool website or by you.
+Trishool's API carries the sealed bytes but cannot read them. If a box cannot be proven,
+nothing is sent: there is no fallback to plain requests.
 
-Three ways to run it, one core:
+**Who it is for:** integrators and resellers who call Trishool from their own servers, and
+developers who want sealed requests from their own tools.
 
-| | For | Secrets |
-|---|---|---|
-| Desktop app (`app/`) | Mac, Windows, Linux | OS keychain |
-| `trishool-proxy` command | servers, scripts | OS keychain, or an owner-only file |
-| Docker image | containers | owner-only file in `/data` |
+Full docs: https://trishool.ai/docs/providers
 
-What the proxy does and does not do (and the decided fallback): [docs/PROXY-SCOPE.md](docs/PROXY-SCOPE.md).
+## Quick start (Docker)
 
-## Command line
+You need a Trishool API key in a file.
 
 ```bash
-cargo install --path crates/cli          # or: cargo build --release -p trishool-proxy-cli
-trishool-proxy login                     # hidden prompt; or: echo "$KEY" | trishool-proxy login --stdin
-trishool-proxy serve                     # Local API at http://127.0.0.1:8787/v1, protection on
-trishool-proxy token show --reveal       # the local token your tools use
+install -m 600 /dev/null trishool-key && printf '%s' "$YOUR_KEY" > trishool-key
+sudo chown 10001 trishool-key                     # the container runs as uid 10001
+
+docker run -d --name trishool-proxy --restart unless-stopped \
+  -p 127.0.0.1:8787:8787 \
+  -v "$PWD/trishool-key:/run/secrets/trishool-key:ro" \
+  -e TRISHOOL_API_KEY_FILE=/run/secrets/trishool-key \
+  -e TRISHOOL_LOCAL_TOKEN="$(openssl rand -hex 32)" \
+  ghcr.io/trishoolai/trishool-proxy@sha256:f969acec6d5a7234750eb391d1f0ded654de04a76f367309b3ef6ebcff002c96
+
+docker exec trishool-proxy trishool-proxy status   # exit 0 = protected
 ```
 
-| Command | Does |
-|---|---|
-| `serve` (`start`) | Runs the Local API and protection until stopped; retries every 30 s while failed or offline |
-| `status` | Protected or not, endpoint, masked token. Exit 0 protected, 2 not. Protected = key, gateway and approved release check out and box trust is a known value (an unknown or conflicting `TRISHOOL_BOX_TRUST` / `TRISHOOL_TEE_ONLY` stops protection); boxes are proven per request |
-| `login` / `logout` | Save or forget the API key (never an argument, never printed) |
-| `token show [--reveal] [--agent ID]`, `token rotate` | The local token; rotating updates connected agents |
-| `models` | Models your key can use; only sealed ones work |
-| `usage`, `usage export [PATH] --format csv\|json`, `usage clear --yes` | History: counts only, never content |
-| `receipt ID` | One request's signed receipt, as the box signed it |
-| `agents list`, `agents connect ID [--model M] [--dry-run] [--revision R]`, `agents disconnect ID` | Point coding agents at the proxy, each with its own token |
-| `doctor` | Every step, and proves one box for a sealed model (sends nothing): fails if none can be proven |
-| `settings show`, `settings set KEY VALUE`, `settings reset` | Settings (`--json` everywhere) |
+- **Pin the image by digest**, never a moving tag: the digest is the exact proxy you reviewed. The digest above is linux/amd64, built from commit 3288fcb.
+- Publish the port with the **same number inside and out**: the proxy checks the `Host` header,
+  port included.
+- The image is `linux/amd64`.
+- Your servers send the local token as `Authorization: Bearer <token>` (or `x-api-key`).
 
-`--home DIR` (or `TRISHOOL_PROXY_HOME`) keeps everything in one folder.
+## Call it
 
-## Docker
+OpenAI SDK (Python):
 
-```bash
-docker build -t trishool-proxy .
-docker run -d --name trishool-proxy \
-  -p 127.0.0.1:8787:8787 -v trishool-proxy:/data \
-  -e TRISHOOL_API_KEY="$KEY" \
-  -e TRISHOOL_CLIENT_HOSTS=trishool-proxy \
-  trishool-proxy
-docker exec trishool-proxy trishool-proxy token show --reveal
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="<TRISHOOL_LOCAL_TOKEN>")
+answer = client.chat.completions.create(
+    model="<model>", messages=[{"role": "user", "content": "Hello"}]
+)
 ```
 
-- Publish the port on `127.0.0.1` and use the **same port** inside and out: the proxy checks the
-  `Host` header against its own port.
-- Other containers reach it by name: list that name in `TRISHOOL_CLIENT_HOSTS`.
-- The container is healthy only while protected (key, gateway and approved release check out, and
-  box trust is a known value: an unknown or conflicting `TRISHOOL_BOX_TRUST` / `TRISHOOL_TEE_ONLY` stops protection). A box
-  is proven for each request before anything is sent; run `doctor` to prove one now. It runs as a
-  non-root user.
+Anthropic SDK (Python):
 
-## Settings from the environment
+```python
+from anthropic import Anthropic
+
+client = Anthropic(base_url="http://127.0.0.1:8787", api_key="<TRISHOOL_LOCAL_TOKEN>")
+answer = client.messages.create(
+    model="<model>", max_tokens=512, messages=[{"role": "user", "content": "Hello"}]
+)
+```
+
+Routes: `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, and
+`/health` (no token). Streaming works on both APIs.
+
+## Settings
 
 | Variable | Meaning |
 |---|---|
-| `TRISHOOL_API_KEY` | API key; wins over the saved one and is never written |
-| `TRISHOOL_LOCAL_TOKEN` | Use this local token instead of a random one |
-| `TRISHOOL_PROXY_HOME` | One folder for config and data |
-| `TRISHOOL_SECRETS=file` | Owner-only file instead of the keychain |
-| `TRISHOOL_GATEWAY` | Gateway URL (default production, `https://api.trishool.ai`; dev is `https://api-dev.trishool.ai`) |
-| `TRISHOOL_PORT`, `TRISHOOL_LISTEN` | Local API port and bind address |
-| `TRISHOOL_ALLOW_NETWORK_ACCESS=1` | Allow a non-loopback bind |
-| `TRISHOOL_CLIENT_HOSTS` | Extra `Host` values, comma-separated |
-| `TRISHOOL_E2E_HINT=0` | Don't send the keyed prefix hint |
-| `TRISHOOL_E2E_VERIFIER` | dstack-verifier URL. On this machine (`http://localhost…`, `127.0.0.1`, `[::1]`), or another machine over `https://` with `TRISHOOL_E2E_VERIFIER_PIN`. Anything else stops start-up |
-| `TRISHOOL_E2E_VERIFIER_PIN` | SHA-256 (hex) of the remote verifier certificate's public key (SPKI); the connection must present that key. Required for a verifier on another machine. Get it with `openssl s_client -connect HOST:443 </dev/null \| openssl x509 -pubkey -noout \| openssl pkey -pubin -outform der \| sha256sum` |
-| `TRISHOOL_ADMISSION_KEY_PROVIDER_ID` | Trishool's KMS id; built in, set only to override. Our KMS gives keys only to the releases Trishool allows. A box on any other KMS (e.g. Phala's) is used only with Trishool's signed box card (`GET /v1/public/box-cards/{id}`) naming exactly the compose, OS image, KMS and sealing key the box proved |
-| `TRISHOOL_ADMISSION_TEE_VARIANTS` | Optional, comma-separated: TDX hosts accepted. Unset = any |
-| `TRISHOOL_ADMISSION_OS_IMAGE_HASH`, `_COMPOSE_HASHES`, `_APP_ID` | Advanced, off by default: pin exact releases yourself (each comma-separated). Unset = not checked |
-| `TRISHOOL_OPERATOR_KEY` | Trishool's operator key (from `GET /v1/public/operator-key`). Built in for production and dev: it follows the gateway, so set it only to override. Checks operator cards and box cards; empty on a gateway that isn't ours = both are refused |
-| `TRISHOOL_PLATFORM_URL` | Where operator cards are served (default: the gateway URL) |
-| `TRISHOOL_BOX_TRUST` | Which kinds of box to seal to: `all` (default), `tee_only` or `non_tee_only`. Anything else refuses every box (`box_trust_unknown`). Not shown in the app; Trishool staff set box trust per account or key so the gateway doesn't offer the other kind |
-| `TRISHOOL_TEE_ONLY=1` | Older alias for `TRISHOOL_BOX_TRUST=tee_only` (off only for a clear no: `0`, `false`, `no`, `off`). If both are set and disagree, every box is refused |
-| `TRISHOOL_LOG` | Log filter, e.g. `info` |
+| `TRISHOOL_API_KEY_FILE` | File holding your API key. Must be owner-only (`chmod 600`) or start-up stops |
+| `TRISHOOL_API_KEY` | The key itself, instead of a file. Never written to disk |
+| `TRISHOOL_LOCAL_TOKEN` | The token your servers send (24 characters or more). Unset: a random one, shown by `trishool-proxy token show --reveal` |
+| `TRISHOOL_CLIENT_HOSTS` | Extra names or IPs your servers use to reach the proxy, comma-separated (for example a container name or a private IP). Anything else is refused |
+| `TRISHOOL_PORT` | Port to listen on (image default `8787`) |
+| `TRISHOOL_RESELLER=1` | Reseller mode, below |
+| `TRISHOOL_BOX_TRUST` | `all` (default), `tee_only` or `non_tee_only`: which kinds of box to seal to, below |
+| `TRISHOOL_GATEWAY` | API base URL. Default `https://api.trishool.ai`. For any other gateway also set `TRISHOOL_OPERATOR_KEY` |
+| `TRISHOOL_OPERATOR_KEY` | Trishool's operator key for that gateway (from its `GET /v1/public/operator-key`). Built in for the default gateway |
+| `TRISHOOL_LOG` | Log level, for example `info` |
 
-## Operator-attested boxes (no TEE)
+Advanced, off by default: `TRISHOOL_ADMISSION_COMPOSE_HASHES`, `TRISHOOL_ADMISSION_OS_IMAGE_HASH`
+and `TRISHOOL_ADMISSION_APP_ID` pin exact releases yourself (comma-separated);
+`TRISHOOL_E2E_VERIFIER` (with `TRISHOOL_E2E_VERIFIER_PIN` for another machine) uses your own
+quote verifier instead of the one in the image. `TRISHOOL_PROOF_ENFORCE=off` is for testing
+only: boxes that fail their proof are still sent requests. Never use it with real data.
 
-Some boxes run without secure hardware. They prove themselves with their own box key, which signs
-this app's random challenge, and Trishool's operator vouches for them with a signed operator card
-(`GET /v1/public/operator-cards/{server_id}`). The proxy accepts one only if the card verifies with
-the operator key **pinned in settings** (`operator_key`, never learned online), is unexpired, names
-this box and its box key, and the box's signature covers this app's nonce and the sealing-key
-card. Such boxes are shown as `tee: false`, "operator-attested (proved by operator)"; the hardware and
-firmware checks read "not applicable", never passed. The box's operator could read prompts sent to
-it; Trishool's gateway still can't.
+## Reseller mode
 
-## Box trust
+For resellers who serve their own end users with one Trishool key. Set `TRISHOOL_RESELLER=1`
+and publish the port on a private interface:
 
-| `TRISHOOL_BOX_TRUST` | Seals to | Refused before sealing (`box_proof_refused:…`) |
+```bash
+docker run -d --name trishool-proxy --restart unless-stopped \
+  -p 10.0.0.5:8787:8787 \
+  -v "$PWD/trishool-key:/run/secrets/trishool-key:ro" \
+  -e TRISHOOL_API_KEY_FILE=/run/secrets/trishool-key \
+  -e TRISHOOL_LOCAL_TOKEN="$(openssl rand -hex 32)" \
+  -e TRISHOOL_CLIENT_HOSTS=10.0.0.5 \
+  -e TRISHOOL_RESELLER=1 \
+  ghcr.io/trishoolai/trishool-proxy@sha256:f969acec6d5a7234750eb391d1f0ded654de04a76f367309b3ef6ebcff002c96
+```
+
+- Nothing per request is written to disk. Logs are JSON lines with ids, codes and counts, never
+  a prompt, answer, key or token.
+- `GET /health` answers 503 until the proxy is protected: point your load balancer's readiness
+  check at it.
+- Send `X-Trishool-Cache-Salt: <end user id>` (1 to 128 characters of `A-Z a-z 0-9 . _ : @ + / = -`)
+  to keep prompt caching apart between your end users. The id never leaves the proxy.
+
+## What it checks
+
+Before anything is sealed, the proxy proves the box with its own fresh nonce:
+
+- an Intel TDX quote that verifies, with the sealing key bound into it;
+- a release on Trishool's published list, not retired, with matching OS measurements (the same
+  rule as [trishool-verify](https://github.com/TrishoolAI/trishool-verify));
+- the box's keys come from a key service the proxy trusts, or a box card Trishool signed naming
+  exactly what the box proved.
+
+A box that fails is skipped and the next one offered is tried (up to 3). Every answer carries
+the box's signed receipt (`x-receipt-id`) and `x-trishool-request-sha256`, the hash of exactly
+what was sealed, so you can check the receipt yourself with
+[trishool-verify](https://github.com/TrishoolAI/trishool-verify) or on the Trishool website.
+
+**Box trust.** Besides TEE boxes, the network may offer operator-attested boxes (no secure
+hardware): Trishool signs a card for each one, and the proxy checks it. Their operator could
+read prompts sent to them; Trishool's API still cannot. Set `TRISHOOL_BOX_TRUST=tee_only` to
+seal to TEE boxes only.
+
+## Errors
+
+Errors are JSON `{"error": {"code", "message"}}` (Anthropic's shape on `/v1/messages`).
+
+| Status | Code | Meaning |
 |---|---|---|
-| `all` (default) | TEE and operator-attested boxes | — |
-| `tee_only` | TEE boxes only | operator-attested boxes (`tee_only`) |
-| `non_tee_only` | operator-attested boxes only | TEE boxes (`non_tee_only`) |
-| anything else, or disagreeing with `TRISHOOL_TEE_ONLY` | nothing | every box (`box_trust_unknown`), before it is even asked for a proof; the app says so |
+| 401 | `unauthorized` | missing or wrong local token |
+| 403 | `forbidden_origin` | a browser `Origin` header: browsers are refused |
+| 421 | `forbidden_host` | `Host` is not this machine or a `TRISHOOL_CLIENT_HOSTS` entry |
+| 400 | `invalid_cache_salt` | bad `X-Trishool-Cache-Salt` |
+| 502 | `box_proof_refused:<reason>` | every box offered failed its proof; nothing was sent |
+| 503 | `not_protected`, `key_refused` | not protected yet, or the API refused your key |
+| 503 | `dstack_verifier_unavailable`, `nras_unavailable`, `release_list_unavailable` | a checker is unreachable; boxes already proven keep serving |
 
-A refused box is passed over for the next one the gateway offers; nothing is ever sealed to it.
-`TRISHOOL_TEE_ONLY=1` still works as `tee_only`; set alone to a clear no it turns `tee_only` off.
-A settings file from before box trust with `tee_only = true` reads as `tee_only`.
+The API's own 4xx errors (for example `402 insufficient_credits`) and rate-limit headers pass
+through unchanged.
 
-## What is never kept, logged or shown
+## Other ways to run it
 
-Prompts, answers, sealed plaintext, one-time keys, the API key (only its last 4 characters are
-shown), local tokens (masked unless revealed), the hint key, and the gateway's route tokens.
+- **Command line:** `cargo install --path crates/cli`, then `trishool-proxy login` and
+  `trishool-proxy serve` (Local API at `http://127.0.0.1:8787/v1`). `trishool-proxy doctor`
+  proves one box now without sending anything.
+- **Desktop app** (Mac, Windows, Linux) in `app/`.
 
-The Local API refuses: a missing or wrong local token (401), any browser `Origin` (403), a `Host`
-that isn't this machine or an allowed client host (421), and every request while not protected
-(503). It listens on `127.0.0.1` unless network access is allowed.
+What the proxy does and does not do: [docs/PROXY-SCOPE.md](docs/PROXY-SCOPE.md).
 
 ## Develop
 
 ```bash
-cargo test --workspace                  # core, attestation, receipts, end-to-end
-cd app && npm install && npm run tauri dev
-cd app && npm run mockup                # the design mockup, one HTML file
+cargo test --workspace
+docker build --platform linux/amd64 -t trishool-proxy .
 ```
 
-The end-to-end tests (`crates/core/tests/e2e.rs`) run the whole sealed path against a fake
-gateway and fake sealed boxes, with no network.
+## Security
+
+Found a security problem? Please do not open a public issue. Report it privately through
+GitHub: see [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

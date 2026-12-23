@@ -172,6 +172,24 @@ fn pasted_bytes_that_match_pass_the_hash_check() {
 }
 
 #[test]
+fn an_answer_with_reasoning_still_matches_its_receipt() {
+    // A sealed answer now carries the model's reasoning (box protocol v1.2); the receipt's
+    // answer hash covers the text and tool calls only, so it still matches.
+    let mut with_reasoning = answer();
+    with_reasoning["choices"][0]["message"]["reasoning_content"] = json!("Think first.");
+    with_reasoning["choices"][0]["message"]["reasoning"] = json!("Think first.");
+    let mine = Mine {
+        request_body: Some(BODY.into()),
+        answer: Some(with_reasoning),
+        request_blob: None,
+    };
+    assert_eq!(
+        status(&check(&honest(), &attested(), &release(), mine), "hashes"),
+        "passed"
+    );
+}
+
+#[test]
 fn pasted_bytes_that_differ_fail_the_hash_check() {
     let mines = [
         Mine {
@@ -487,7 +505,16 @@ fn a_box_proof_that_falls_short_fails_its_check() {
         ),
         (
             Attested {
+                tcb_status: None,
+                ..proven()
+            },
+            f7.clone(),
+            "quote",
+        ),
+        (
+            Attested {
                 tcb_status: Some("OutOfDate".into()),
+                debug_td: Some(true),
                 ..proven()
             },
             f7.clone(),
@@ -513,6 +540,32 @@ fn a_box_proof_that_falls_short_fails_its_check() {
             &allowed,
         );
         assert_eq!(status(&results, step), "failed", "{step}");
+    }
+}
+
+// Intel firmware is information. A valid quote with debug
+// off passes whatever its TCB status, and the detail names it, as the platform's check does.
+#[test]
+fn firmware_status_is_noted_never_a_failure() {
+    let allowed = ["f7".repeat(32)];
+    for tcb in ["OutOfDate", "ConfigurationNeeded", "SWHardeningNeeded"] {
+        let proof = Attested {
+            tcb_status: Some(tcb.into()),
+            ..proven()
+        };
+        let results = v2::check(
+            &honest(),
+            Some(&proof),
+            Some(&release()),
+            None,
+            &Mine::default(),
+            &allowed,
+        );
+        assert_eq!(status(&results, "quote"), "passed", "{tcb}");
+        assert_eq!(
+            detail(&results, "quote"),
+            format!("Quote valid (dstack-verifier 0.6.6 + NVIDIA NRAS v3); TCB {tcb}; debug off.")
+        );
     }
 }
 
@@ -935,7 +988,7 @@ fn n64_a_passed_self_report_says_self_reported_never_nras() {
     assert_eq!(status, "passed");
     assert_eq!(detail, format!("1\u{d7} H100, {SELF_REPORT_LABEL}."));
     assert!(!detail.contains("NRAS"), "{detail}");
-    // VarKrishin, 12 Dec: an operator box's GPUs are "operator-attested", never "self-reported".
+    // An operator box's GPUs are "operator-attested", never "self-reported".
     assert!(!detail.contains("self-report"), "{detail}");
 }
 

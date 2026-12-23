@@ -10,21 +10,18 @@ use trishool_attest::ApprovedRelease;
 /// Trishool's operator keys (`GET /v1/public/operator-key` on each gateway): sign operator and
 /// box cards. Built in, never learned online; overridable with `TRISHOOL_OPERATOR_KEY`.
 pub const PROD_OPERATOR_KEY: &str = "nJs33gOoXNSNX4lnZSFroB9UP5XY-HIW7SMLiIocJQ4";
-pub const DEV_OPERATOR_KEY: &str = "lEmFko7NrRjTz_mlsUnue7OCOkaSyJBI5GZ1MsFqbkw";
 /// The default: production.
 pub const TRISHOOL_OPERATOR_KEY: &str = PROD_OPERATOR_KEY;
 pub const PROD_GATEWAY: &str = "https://api.trishool.ai";
-pub const DEV_GATEWAY: &str = "https://api-dev.trishool.ai";
 
-/// The operator key to check cards with for `gateway`. A built-in key (or none) follows the
-/// gateway, so pointing a proxy at prod or dev just works; a key someone set themselves, or any
-/// gateway that isn't ours, is used as saved.
+/// The operator key to check cards with for `gateway`. On the production gateway an empty or
+/// built-in key means the built-in one; a key someone set themselves, or any other gateway, is
+/// used as saved (another gateway needs `TRISHOOL_OPERATOR_KEY` set with its key).
 pub fn operator_key_for(gateway: &str, saved: &str) -> String {
     let saved = saved.trim();
-    let built_in = saved.is_empty() || saved == PROD_OPERATOR_KEY || saved == DEV_OPERATOR_KEY;
+    let built_in = saved.is_empty() || saved == PROD_OPERATOR_KEY;
     match gateway.trim().trim_end_matches('/') {
         PROD_GATEWAY if built_in => PROD_OPERATOR_KEY.to_owned(),
-        DEV_GATEWAY if built_in => DEV_OPERATOR_KEY.to_owned(),
         _ => saved.to_owned(),
     }
 }
@@ -247,6 +244,20 @@ pub struct Settings {
     /// "system" | "light" | "dark"
     pub appearance: String,
     pub notifications: bool,
+    /// Reseller mode (`trishool-proxy serve --reseller` or `TRISHOOL_RESELLER=1`): the server
+    /// profile a reseller runs beside its own servers. Every Local API guard stays as it is
+    /// (Host, Origin, local token, not protected). What changes: the keychain is never used,
+    /// nothing per request is written to disk (counts stay in memory, in `/health` and in the
+    /// logs) and logs are JSON. Never saved: it comes from the command line or the environment
+    /// on each start.
+    #[serde(skip)]
+    pub reseller: bool,
+    /// Testing mode: proof enforcement OFF (`TRISHOOL_PROOF_ENFORCE=off` or
+    /// `serve --proof-enforce off`; only the exact word `off` turns it off). Every check still
+    /// runs; a box that fails its proof is logged and sent to anyway, and the answer says so.
+    /// Never saved (false = enforced, so a settings file can't switch it off).
+    #[serde(skip)]
+    pub proof_not_enforced: bool,
 }
 
 impl Default for Settings {
@@ -277,6 +288,8 @@ impl Default for Settings {
             tee_only: None,
             appearance: "system".into(),
             notifications: true,
+            reseller: false,
+            proof_not_enforced: false,
         }
     }
 }

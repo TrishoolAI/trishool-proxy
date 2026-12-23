@@ -2649,5 +2649,64 @@
         "keyset_digest"
       ]
     }
+  },
+  "e2e_stream_delta": {
+    "about": "Box protocol v1.2 delta pieces, asked for by \"e2e_delta\": true in the sealed body. Same customer key, stream secret and stream key as e2e_stream_end. A piece whose plaintext starts with the byte 0xff is a delta piece: the rest is the compact JSON of {\"delta\", \"finish_reason\"?}; any other piece is token text, as in v1.",
+    "shared_secret_hex": "1a35b78806aa7f558f5703c030a81284082dffa013535dbde0c0db7382ba1e29",
+    "stream_key_hex": "13a8e917bac459a0b80f8933499eb3f20a39396c368d0b33c2ca9647c7552e9b",
+    "plaintexts_hex": [
+      "ff7b2264656c7461223a7b22726561736f6e696e675f636f6e74656e74223a22486d2e227d7d",
+      "4869",
+      "ff7b2264656c7461223a7b22746f6f6c5f63616c6c73223a5b7b22696e646578223a302c226964223a226331222c2274797065223a2266756e6374696f6e222c2266756e6374696f6e223a7b226e616d65223a2266222c22617267756d656e7473223a227b7d227d7d5d7d7d",
+      "ff7b2264656c7461223a7b7d2c2266696e6973685f726561736f6e223a22746f6f6c5f63616c6c73227d",
+      "5b444f4e455d"
+    ],
+    "opened": [
+      {
+        "delta": {
+          "reasoning_content": "Hm."
+        }
+      },
+      "Hi",
+      {
+        "delta": {
+          "tool_calls": [
+            {
+              "index": 0,
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "f",
+                "arguments": "{}"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "delta": {},
+        "finish_reason": "tool_calls"
+      }
+    ],
+    "pieces": [
+      {
+        "e2e_init": "157vWEZPYGcD05p3RZ/w8reXg474qFqBEIVIgLxXZAmPa7qIDV4I6PaYhNNFZ3HVX6GT9YKr8EFaD2ojifktXYl/zevmXO9es5kUznehwka90A25/4Bmp34jwCDo0cllS2wf1H04QkA0m61HnoER9hLmAuDRTJ6rji55JOtjTuuZs3c3Ugy8ec/bf4rnCk98Fjgiu6+lMRBxtKK9teMm5xXR+YIazrYvOIQQ2IkYXci7xn5UQ/CAJF1L3xtxqJXlyEbK7DE9Qmw0Yh1VcYD8fPvGxLhGo91QfaKkstTlBtkU9bIHSi6ciWiwNsNbVbRKwnoOOem2L+OGwbQfxbe/1D3JowP/3R2KVbeRnb5hboe7Y6yPB5xCFhc/h2JOkUi00OCMvJGYKDQ59uX15p7xhJTZvw8i7bu5RXz6fV0zSxJY/TuEqBOtJl3fp1gNGrTYoFawLpW4ACjoI3r3PWEJAGCQs7ZUW5M/VWNHOdsCVoSALrp/QiJYbRammycqLBRwrnc9Erg0QHLqT6k/n5YknaRXZufNDFuvRVzfQB62OivhxIS0ZiwXEE+df84P83HDHXs9/yhNMpTdJa4au11umdSV9dRNkSrz5i2prOP8fKcmp0RUlcODGYoN8zoL2WIJToe8UdO6cyjSvmymuv/SHKd9s0lBmlbCaIhMmJCaMtUwejgdZ4Mvl+gin3Qlobi8tdUdJF9B3mM5kCfwfqL1oL6O9Qd9mLbJRoS+h4iJ2E0GnEvvIqEoZm+m+6ajZfhUy6JuL7hoeNk81XwMlDIrWfbqx2MF5se9wWYEWaAgOgCp3s/Cx7oa5AQ1igyiy9pfuc8SP+aLAcbwtXM3Qaj3owwPMzRfNbFhiTjWJsOhdGJCP0iN41FiRf8jLfvnsevfTDwYnT9c2EvmQteo6D54jW12iydNN2gHkTl3JvvuYUzQpg8JnV7mZ1+CQSZ1tcr3MQ1N2GKLYkOlT7EVQrma0Ta8HRYq4QG6znAL4gkfTowGsTJwkQtYAMg6D++mnOggGOZBFR10DHx82dLd/YV6yIxWH6zxXR7GbmP4ZX3tTjWW/Q/uGqVKsJLz+NCjyKmT3SuFwInLsW5dTNKFbPav0ZXQXzTPNSFBTHolhuijT9qoh4Rrj/QKxbjzSx5Lgvv/q1lirUy2CE0havArwEai6kAsiZUuG9FQ1JzccXsEA06TVtZYVfj+tlQs93EPRwXBB/IrMf9mT6AA2cDkZimSKmkvNC5aZHYk7e0nQa2hx9n6uzQmNIYTLdQXjqimQmWoH55Xp9m302RMAoZNN61ZyjFw0RAJtI+t0Ly2eWQZo4CviYSZa8/5o1z0NpFMeFbeEipEDoWrw5jsjY3Y4ISzztcy1UJOSXcrUKq3Kkg/VdjR2WtTZOlMa1BC8qrliN9Lbd2gprm8pSoGmueybwcYWNzX+C6XqoNqtQ8PtzlM6Os="
+      },
+      {
+        "e2e": "AAAAAAAAAAAAAAAA2HwFb7fMhvegKWodcY/x0lKWawIUeIV9X+JRM6XdAD8Vv/e5nXWxedMbpJqwS3c71RWVwhP6"
+      },
+      {
+        "e2e": "AAAAAAAAAAAAAAABg6yNDyWsJeUUhvf2mu1bl7C8"
+      },
+      {
+        "e2e": "AAAAAAAAAAAAAAACPMaLZmZdWgArNZfTztIqh8pxEVYODRsy22uJLrxXfp1mzVfECDYpyLM/E0QzAnUqBmPwSCsH2ymBJEBJW7Jap/mg65yPCJ656KP3h4UO025b/8Xmia59K8V50Y1HpYaI+HX0fSnWk9g3HD3jLE+fDhH1qBQFUJ2lm56naA=="
+      },
+      {
+        "e2e": "AAAAAAAAAAAAAAADtZNy/0zCWkX+vh5FCz9cZ40xfUR3gnrBVAsV+2zSbQsshq52swG+I6TQrfNh9orqKOe11Fl8DMvclg=="
+      },
+      {
+        "e2e": "AAAAAAAAAAAAAAAEcZwmyFl7ggOrrGj+ye8opo7vkMZkXg=="
+      }
+    ]
   }
 }

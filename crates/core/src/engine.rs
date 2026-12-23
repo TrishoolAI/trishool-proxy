@@ -8,7 +8,10 @@
 //! | Route reuse | 3 s per (model, hint, conversation) |
 //! | Proof reuse | until the card's `not_after` − 60 s; one proof per box in flight, shared |
 //! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend on a fresh route, once per changed box, at most 3 resends (all sends stay under the 100 s cap) |
-//! | Next box | on `sealed_box_unavailable`: next on the list or the 409's `X-Trishool-Route`; ≤ 3 boxes |
+//! | Next box | on `sealed_box_unavailable`: next on the list or the 409's `X-Trishool-Route`; on a refused proof (`box_proof_refused:*`, nothing sealed): next on the list; ≤ 3 boxes |
+//! | Release | a TEE box's compose must be on the published list (`/v1/public/attestations`, read ≤ once a minute), not retired, same MRTD/RTMR0..2 as published (from the verified quote); checked at proof and on each kept-proof use |
+//! | Refused box | a box that failed its proof is skipped in route order for 30 s (`REFUSED_FOR`), then proved again; outages, box-trust passing over and testing mode are never remembered |
+//! | Checker down | `dstack_verifier_unavailable` / `nras_unavailable`: 503, retried once, kept proofs untouched |
 //! | Retry | once, on a fresh route, for 409/502/503/504 and `route_token_refused`; 1 s first on `no_capacity` |
 //! | Route token | sent as `X-Trishool-Route-Token`; renewed first if older than 6 s (it lives 10 s) |
 //! | Overall cap | 100 s |
@@ -38,6 +41,8 @@ pub const RULED_OUT_FOR: Duration = Duration::from_secs(600);
 pub const OPERATOR_CARD_DEADLINE: Duration = Duration::from_secs(15);
 pub const BOX_TRIES: usize = 3;
 pub const ROUTE_TTL: Duration = Duration::from_secs(3);
+/// Kept routes beyond which the expired ones are dropped on the next insert.
+const ROUTES_BEFORE_PRUNE: usize = 1024;
 pub const SEND_DEADLINE: Duration = Duration::from_secs(100);
 /// One whole route or proof call to the gateway, headers and body. The gateway gives up on a box's
 /// proof after about 20 s (its attest wait, 15 s, plus a 5 s backstop), so this is a backstop for
@@ -83,6 +88,85 @@ impl std::fmt::Debug for Route {
     }
 }
 
+/// How long a box that failed its proof is skipped in route order before it is proved again
+/// (F4: a canary on an unpublished release would otherwise cost every request one proof).
+pub const REFUSED_FOR: Duration = Duration::from_secs(30);
+
+/// How long the platform's published release list (`/v1/public/attestations`) is reused.
+pub const LIST_FRESH: Duration = Duration::from_secs(60);
+
+/// The OS measurements a published release names, compared with the verified quote's.
+pub const OS_FIELDS: [&str; 4] = ["mrtd", "rtmr0", "rtmr1", "rtmr2"];
+
+/// A TEE box's release must be on Trishool's published list, the same rule as trishool-verify:
+/// its compose hash listed and not retired, and the OS measurements in its verified quote
+/// (MRTD, RTMR0..2, in `measured`) equal to a current entry's. `Err` is the refusal reason. Hex
+/// is compared lowercased, without `0x`. (trishool-verify also re-hashes the published
+/// app_compose text; the proxy relies on the listed compose hash.)
+pub fn release_listed(
+    references: &[Value],
+    compose: &str,
+    measured: &Value,
+) -> Result<(), &'static str> {
+    let hex = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(|s| {
+                s.trim()
+                    .to_ascii_lowercase()
+                    .trim_start_matches("0x")
+                    .to_owned()
+            })
+            .unwrap_or_default()
+    };
+    let compose = compose.trim().to_ascii_lowercase();
+    let compose = compose.trim_start_matches("0x");
+    if compose.is_empty() {
+        return Err("release_not_published");
+    }
+    let entries: Vec<&Value> = references
+        .iter()
+        .filter(|r| hex(r.get("compose_hash")) == compose)
+        .collect();
+    if entries.is_empty() {
+        return Err("release_not_published");
+    }
+    let current: Vec<&&Value> = entries
+        .iter()
+        .filter(|r| {
+            r.get("state").and_then(Value::as_str) != Some("retired")
+                && r.get("retired_at").is_none_or(Value::is_null)
+        })
+        .collect();
+    if current.is_empty() {
+        return Err("release_retired");
+    }
+    let full: Vec<&&&Value> = current
+        .iter()
+        .filter(|r| OS_FIELDS.iter().all(|f| !hex(r.get(*f)).is_empty()))
+        .collect();
+    if full.is_empty() {
+        return Err("release_os_not_published");
+    }
+    let mine: Vec<String> = OS_FIELDS.iter().map(|f| hex(measured.get(*f))).collect();
+    if mine.iter().any(String::is_empty) {
+        return Err("release_os_mismatch");
+    }
+    let same = full.iter().any(|r| {
+        OS_FIELDS
+            .iter()
+            .zip(&mine)
+            .all(|(f, m)| hex(r.get(*f)) == *m)
+    });
+    if same {
+        Ok(())
+    } else {
+        Err("release_os_mismatch")
+    }
+}
+
+/// A checker this proxy relies on can't be reached: an outage (503), never a box refusal.
+pub const CHECKER_DOWN: [&str; 2] = ["dstack_verifier_unavailable", "nras_unavailable"];
+
 /// Internal: a retry round whose boxes had all refused already (never returned to a caller).
 const NOTHING_NEW: &str = "no_untried_box";
 
@@ -93,11 +177,19 @@ pub struct ProxyError {
     pub status: u16,
     pub code: String,
     /// A 409's `X-Trishool-Route`: the boxes the gateway says to seal to instead.
-    pub route: Vec<String>,
+    /// Boxed, like `rate_limits`: keeps every `Result<_, ProxyError>` small.
+    pub route: Box<[String]>,
     /// A 409's `X-Trishool-Route-Token` for that list.
     pub token: Option<String>,
     /// The box that changed (`BOX_CHANGED`), so each changed box gets its one resend (N67).
     pub box_id: Option<String>,
+    /// The gateway's rate-limit headers on the refusal ([`rate_limit_headers`]), passed on.
+    /// Boxed: keeps every `Result<_, ProxyError>` small.
+    pub rate_limits: Box<[(String, String)]>,
+    /// The gateway's own `{"error":{...}}` on a 4xx refusal ([`gateway_body`]): `code`,
+    /// `message`, and `type` / `param` when given, passed to the client as is. Never set on the
+    /// proxy's own errors.
+    pub gateway: Option<Box<Value>>,
 }
 
 impl ProxyError {
@@ -105,11 +197,55 @@ impl ProxyError {
         Self {
             status,
             code: code.into(),
-            route: vec![],
+            route: Box::default(),
             token: None,
             box_id: None,
+            rate_limits: Box::default(),
+            gateway: None,
         }
     }
+
+    fn with_rate_limits(mut self, rate_limits: Vec<(String, String)>) -> Self {
+        self.rate_limits = rate_limits.into_boxed_slice();
+        self
+    }
+
+    /// The message the client sees: the gateway's own on a passed-through refusal, else the
+    /// proxy's plain words for the code.
+    pub fn message(&self) -> String {
+        self.gateway
+            .as_ref()
+            .and_then(|g| g.get("message"))
+            .and_then(Value::as_str)
+            .map_or_else(|| crate::server::plain(&self.code), str::to_owned)
+    }
+}
+
+/// The most rate-limit headers passed on from one gateway answer.
+const RATE_LIMIT_HEADERS_MAX: usize = 16;
+/// The longest rate-limit header value passed on.
+const RATE_LIMIT_VALUE_MAX: usize = 128;
+
+/// The API's rate-limit headers on a gateway answer, the only gateway headers passed on to the
+/// client besides the receipt id: `x-ratelimit-*` and `Retry-After` (partner E2E, 22 Dec 2026).
+/// Each value must be short printable ASCII; anything else is dropped, and at most
+/// `RATE_LIMIT_HEADERS_MAX` are kept. Names come back lowercase.
+pub fn rate_limit_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            let n = name.as_str();
+            n == "retry-after" || (n.starts_with("x-ratelimit-") && n.len() <= 64)
+        })
+        .filter_map(|(name, value)| {
+            let v = value.to_str().ok()?;
+            (!v.is_empty()
+                && v.len() <= RATE_LIMIT_VALUE_MAX
+                && v.bytes().all(|b| (0x20..0x7f).contains(&b)))
+            .then(|| (name.as_str().to_owned(), v.to_owned()))
+        })
+        .take(RATE_LIMIT_HEADERS_MAX)
+        .collect()
 }
 
 /// A box this proxy proved itself.
@@ -126,6 +262,9 @@ pub struct ProvenBox {
     pub proven_at_ms: u64,
     /// Hardware-proven (TEE) or operator-attested (proved by operator).
     pub trust: Trust,
+    /// Testing mode only (`TRISHOOL_PROOF_ENFORCE=off`): the box FAILED its proof with this code
+    /// and is used anyway. Never kept as a proof; never shown as proven. `None` = proven.
+    pub not_enforced: Option<String>,
 }
 
 impl ProvenBox {
@@ -246,6 +385,11 @@ pub struct EngineConfig {
     /// (`tee_only`), `NonTeeOnly` refuses TEE boxes (`non_tee_only`), `Unknown` refuses every box
     /// before it is even asked for a proof (`box_trust_unknown`).
     pub box_trust: BoxTrust,
+    /// Proof enforcement (default on). Off is a testing mode: every check still runs; a box that
+    /// fails its proof is logged (WARN, exact code), sent to anyway, and its answer is marked
+    /// `x-trishool-proof: not-enforced:<code>`. Box trust, outages and a box with no sealing key
+    /// are never waived.
+    pub enforce: bool,
 }
 
 impl std::fmt::Debug for EngineConfig {
@@ -274,6 +418,16 @@ pub struct Engine {
     ruled_out: Mutex<HashMap<String, (String, Instant)>>,
     ruled_out_for: Mutex<Duration>,
     deadlines: Mutex<Deadlines>,
+    /// Requests sent to a box that failed its proof (enforcement off). Shown on /health.
+    not_enforced_sends: std::sync::atomic::AtomicU64,
+    /// The platform's published release list (`references[]`) and when it was read.
+    published: Mutex<Option<(Instant, Arc<Vec<Value>>)>>,
+    /// Boxes that failed their proof (`box_proof_refused:*`, enforcement on), with the code and
+    /// when, on this engine's clock: skipped in route order for `REFUSED_FOR`. Never checker or
+    /// list outages, never box-trust passing over, never in testing mode.
+    refused: Mutex<HashMap<String, (String, Instant)>>,
+    /// Added to `Instant::now()` for the refusal memory (tests move time without sleeping).
+    clock_offset: Mutex<Duration>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -299,6 +453,60 @@ pub struct Sent {
     pub response: reqwest::Response,
     /// The longest silence allowed between the answer's pieces.
     pub idle: Duration,
+}
+
+/// The gateway refused this proxy's API key: `503 key_refused` (the proxy's own credential, not
+/// the caller's local token, so never a 401 to the caller).
+fn gateway_error(status: u16, body: &[u8]) -> ProxyError {
+    if status == 401 {
+        return ProxyError::new(503, "key_refused");
+    }
+    let mut e = ProxyError::new(status, code_of(status, body));
+    e.gateway = gateway_body(status, body);
+    e
+}
+
+/// The longest gateway error `message` passed on.
+const GATEWAY_MESSAGE_MAX: usize = 1024;
+/// The longest gateway error `code`, `type` or `param` passed on.
+const GATEWAY_FIELD_MAX: usize = 128;
+
+/// The gateway's own API error, passed to the client as is (the docs say API errors pass
+/// through; partner E2E R5, 22 Dec 2026): only on a 4xx (never 401, which is the proxy's own
+/// key), only when the body is the API's `{"error":{"code","message",...}}`, and only `code`,
+/// `message`, `type` and `param`, each a short string without control characters (`type` and
+/// `param` may be null). Anything else in the body is dropped; any other body keeps the
+/// proxy's plain words. A 4xx is the gateway refusing before or instead of the box: box
+/// answers are sealed and never come back as an error body.
+fn gateway_body(status: u16, body: &[u8]) -> Option<Box<Value>> {
+    if !(400..500).contains(&status) || status == 401 {
+        return None;
+    }
+    let found: Value = serde_json::from_slice(body).ok()?;
+    let error = found.get("error")?.as_object()?;
+    let text = |v: &Value, max: usize| {
+        v.as_str()
+            .filter(|s| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control))
+            .map(|s| Value::String(s.to_owned()))
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("code".into(), text(error.get("code")?, GATEWAY_FIELD_MAX)?);
+    out.insert(
+        "message".into(),
+        text(error.get("message")?, GATEWAY_MESSAGE_MAX)?,
+    );
+    for key in ["type", "param"] {
+        match error.get(key) {
+            None => {}
+            Some(Value::Null) => {
+                out.insert(key.into(), Value::Null);
+            }
+            Some(v) => {
+                out.insert(key.into(), text(v, GATEWAY_FIELD_MAX)?);
+            }
+        }
+    }
+    Some(Box::new(Value::Object(out)))
 }
 
 fn code_of(status: u16, body: &[u8]) -> String {
@@ -337,7 +545,94 @@ impl Engine {
             ruled_out: Mutex::new(HashMap::new()),
             ruled_out_for: Mutex::new(RULED_OUT_FOR),
             deadlines: Mutex::new(Deadlines::default()),
+            not_enforced_sends: std::sync::atomic::AtomicU64::new(0),
+            published: Mutex::new(None),
+            refused: Mutex::new(HashMap::new()),
+            clock_offset: Mutex::new(Duration::ZERO),
         })
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now() + *lock(&self.clock_offset)
+    }
+
+    /// Moves the refusal memory's clock forward (tests).
+    pub fn advance_clock(&self, by: Duration) {
+        *lock(&self.clock_offset) += by;
+    }
+
+    /// The boxes remembered as refused right now, with their codes.
+    pub fn remembered_refusals(&self) -> Vec<(String, String)> {
+        let now = self.now();
+        lock(&self.refused)
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) < REFUSED_FOR)
+            .map(|(id, (code, _))| (id.clone(), code.clone()))
+            .collect()
+    }
+
+    /// The refusal this box is remembered by, if it failed its proof under `REFUSED_FOR` ago.
+    fn remembered(&self, server_id: &str) -> Option<ProxyError> {
+        let now = self.now();
+        let mut refused = lock(&self.refused);
+        match refused.get(server_id) {
+            Some((code, at)) if now.duration_since(*at) < REFUSED_FOR => {
+                Some(ProxyError::new(502, code.clone()))
+            }
+            Some(_) => {
+                refused.remove(server_id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Drops the kept published list, so the next check reads it again (tests).
+    pub fn forget_published_list(&self) {
+        *lock(&self.published) = None;
+    }
+
+    /// The platform's published release list, read at most once per `LIST_FRESH`.
+    async fn published(&self) -> Result<Arc<Vec<Value>>, ProxyError> {
+        if let Some((at, list)) = lock(&self.published).as_ref()
+            && at.elapsed() < LIST_FRESH
+        {
+            return Ok(list.clone());
+        }
+        let down = || ProxyError::new(503, "release_list_unavailable");
+        let answer = self
+            .client
+            .get(format!("{}/v1/public/attestations", self.cfg.platform))
+            .timeout(OPERATOR_CARD_DEADLINE)
+            .send()
+            .await
+            .map_err(|_| down())?;
+        if answer.status().as_u16() != 200 {
+            return Err(down());
+        }
+        let body: Value = answer.json().await.map_err(|_| down())?;
+        let list = Arc::new(
+            body.get("references")
+                .and_then(Value::as_array)
+                .cloned()
+                .ok_or_else(down)?,
+        );
+        *lock(&self.published) = Some((Instant::now(), list.clone()));
+        Ok(list)
+    }
+
+    /// A TEE box's measured release (its proof's facts) against the published list.
+    async fn release_check(&self, facts: &Value) -> Result<(), ProxyError> {
+        let list = self.published().await?;
+        let fact = |k: &str| facts.get(k).and_then(Value::as_str).unwrap_or_default();
+        release_listed(&list, fact("compose_hash"), facts)
+            .map_err(|code| ProxyError::new(502, format!("box_proof_refused:{code}")))
+    }
+
+    /// How many requests went to a box that failed its proof (enforcement off).
+    pub fn not_enforced_sends(&self) -> u64 {
+        self.not_enforced_sends
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Shortens or lengthens the deadlines (tests; the defaults are `Deadlines::default()`).
@@ -435,7 +730,14 @@ impl Engine {
     }
 
     fn keep_route(&self, model: &str, hint: &[(String, String)], route: Route) {
-        lock(&self.routes).insert(
+        let mut routes = lock(&self.routes);
+        // Server traffic (resellers) brings a new hint with nearly every prompt: drop the expired
+        // routes before the map grows, so it stays as small as the last few seconds of traffic.
+        if routes.len() >= ROUTES_BEFORE_PRUNE {
+            let now = Instant::now();
+            routes.retain(|_, (_, until)| *until > now);
+        }
+        routes.insert(
             Self::route_key(model, hint),
             (route, Instant::now() + ROUTE_TTL),
         );
@@ -472,13 +774,14 @@ impl Engine {
             .await
             .map_err(|e| unreachable_or(&e, "upstream_timeout"))?;
         let status = answer.status().as_u16();
+        let rate_limits = rate_limit_headers(answer.headers());
         let body = answer
             .bytes()
             .await
             .map_err(|e| unreachable_or(&e, "upstream_timeout"))?;
         if status != 200 {
             lock(&self.routes).remove(&key);
-            return Err(ProxyError::new(status, code_of(status, &body)));
+            return Err(gateway_error(status, &body).with_rate_limits(rate_limits));
         }
         let found: Value =
             serde_json::from_slice(&body).map_err(|_| ProxyError::new(502, "bad_route_answer"))?;
@@ -534,6 +837,15 @@ impl Engine {
         let mut last = ProxyError::new(503, "no_sealed_box");
         for id in &route.ids {
             match self.box_for(model, id).await {
+                Ok(proven) if proven.not_enforced.is_some() => {
+                    last = ProxyError::new(
+                        502,
+                        format!(
+                            "box_proof_refused:{}",
+                            proven.not_enforced.unwrap_or_default()
+                        ),
+                    );
+                }
                 Ok(proven) => {
                     let found = Ok(proven);
                     self.note(&found);
@@ -565,6 +877,16 @@ impl Engine {
             }
         }
         let now = now_ms();
+        let kept = lock(&self.boxes).get(server_id).cloned();
+        if let Some(known) = &kept
+            && known.trust.is_tee()
+            && let Err(e) = self.release_check(&known.facts).await
+            && e.code.starts_with("box_proof_refused:")
+        {
+            // Its release was retired (or taken off the list) since it was proven: proved again,
+            // which refuses it. A list that can't be read doesn't end a kept proof.
+            lock(&self.boxes).remove(server_id);
+        }
         if let Some(known) = lock(&self.boxes).get(server_id).cloned()
             && known.not_after_ms.saturating_sub(CARD_MARGIN_MS) > now
         {
@@ -596,10 +918,15 @@ impl Engine {
                     let result = me.prove(&model, &id).await;
                     lock(&me.proving).remove(&id);
                     match &result {
+                        // A box that failed its proof (enforcement off) is never kept: each request
+                        // checks it again.
+                        Ok(p) if p.not_enforced.is_some() => {}
                         Ok(p) => {
+                            lock(&me.refused).remove(&id);
                             lock(&me.boxes).insert(id, p.clone());
                         }
                         Err(e) => {
+                            tracing::warn!(box_id = %id, code = %e.code, "box not proven; nothing sent to it");
                             // A refused proof ends a kept one (fail closed); the network failing
                             // does not.
                             if e.code.starts_with("box_proof_refused:") {
@@ -607,6 +934,14 @@ impl Engine {
                             }
                             if ruled_out_by_kind(&e.code) {
                                 lock(&me.ruled_out).insert(id, (e.code.clone(), Instant::now()));
+                            } else if me.cfg.enforce
+                                && e.code.starts_with("box_proof_refused:")
+                                && !passed_over(&e.code)
+                            {
+                                // F4: skipped in route order for REFUSED_FOR. Outages (503) and
+                                // box-trust passing over are never remembered.
+                                let at = me.now();
+                                lock(&me.refused).insert(id, (e.code.clone(), at));
                             }
                         }
                     }
@@ -642,7 +977,7 @@ impl Engine {
             .await
             .map_err(|e| unreachable_or(&e, "attest_timeout"))?;
         if status != 200 {
-            return Err(ProxyError::new(status, code_of(status, &body)));
+            return Err(gateway_error(status, &body));
         }
         let found: Value =
             serde_json::from_slice(&body).map_err(|_| ProxyError::new(502, "bad_result"))?;
@@ -655,78 +990,101 @@ impl Engine {
             .and_then(Value::as_str)
             .unwrap_or(server_id)
             .to_owned();
-        let refused = |code: &str| ProxyError::new(502, format!("box_proof_refused:{code}"));
-        let verdict = if trishool_attest::is_operator_attested(&result) {
-            // No TEE: never the hardware path. TEE only stops here, before any card is fetched.
-            if self.cfg.box_trust == BoxTrust::TeeOnly {
-                return Err(refused("tee_only"));
+        let refused = |code: &str| {
+            if CHECKER_DOWN.contains(&code) {
+                // Our checker is out, not the box's fault: retryable, and a kept proof stays.
+                ProxyError::new(503, code)
+            } else {
+                ProxyError::new(502, format!("box_proof_refused:{code}"))
             }
-            if self.cfg.operator_key.is_none() {
-                return Err(refused("operator_key_unset"));
-            }
-            if id != server_id {
-                return Err(refused("operator_card_wrong_box"));
-            }
-            let operator_card = self
-                .public_card("operator-cards", "operator_card", &id)
-                .await?;
-            trishool_attest::check_operator_attested(
-                &result,
-                &nonce,
-                card.as_bytes(),
-                &operator_card,
-                self.cfg.operator_key.as_deref(),
-                &id,
-                now_ms(),
-            )
-            .map_err(|r| refused(&r.code))?
-        } else {
-            // A TEE box. Non-TEE only stops here, before its proof is checked or anything sealed.
-            if self.cfg.box_trust == BoxTrust::NonTeeOnly {
-                return Err(refused("non_tee_only"));
-            }
-            let check = |box_card: Option<trishool_attest::BoxCard>| {
-                let (result, nonce, card) = (&result, &nonce, card.as_bytes());
-                async move {
-                    trishool_attest::check(
-                        result,
-                        nonce,
-                        Some(card),
-                        &self.cfg.release,
-                        box_card.as_ref(),
-                        self.cfg.cpu.as_ref(),
-                        self.cfg.gpu.as_ref(),
-                        now_ms(),
-                    )
-                    .await
+        };
+        let checked: Result<trishool_attest::Verdict, ProxyError> = async {
+            Ok(if trishool_attest::is_operator_attested(&result) {
+                // No TEE: never the hardware path. TEE only stops here, before any card is fetched.
+                if self.cfg.box_trust == BoxTrust::TeeOnly {
+                    return Err(refused("tee_only"));
                 }
-            };
-            match check(None).await {
-                // Keys from any other KMS (Phala today, others later): only the platform's card for this box, naming
-                // what was measured, lets it pass. Fetched only then.
-                Err(r) if r.code == "box_card_needed" => {
-                    if id != server_id {
-                        return Err(refused("box_card_wrong_box"));
+                if self.cfg.operator_key.is_none() {
+                    return Err(refused("operator_key_unset"));
+                }
+                if id != server_id {
+                    return Err(refused("operator_card_wrong_box"));
+                }
+                let operator_card = self
+                    .public_card("operator-cards", "operator_card", &id)
+                    .await?;
+                trishool_attest::check_operator_attested(
+                    &result,
+                    &nonce,
+                    card.as_bytes(),
+                    &operator_card,
+                    self.cfg.operator_key.as_deref(),
+                    &id,
+                    now_ms(),
+                )
+                .map_err(|r| refused(&r.code))?
+            } else {
+                // A TEE box. Non-TEE only stops here, before its proof is checked or anything sealed.
+                if self.cfg.box_trust == BoxTrust::NonTeeOnly {
+                    return Err(refused("non_tee_only"));
+                }
+                let check = |box_card: Option<trishool_attest::BoxCard>| {
+                    let (result, nonce, card) = (&result, &nonce, card.as_bytes());
+                    async move {
+                        trishool_attest::check(
+                            result,
+                            nonce,
+                            Some(card),
+                            &self.cfg.release,
+                            box_card.as_ref(),
+                            self.cfg.cpu.as_ref(),
+                            self.cfg.gpu.as_ref(),
+                            now_ms(),
+                        )
+                        .await
                     }
-                    let found = self.public_card("box-cards", "box_card", &id).await?;
-                    let box_card = trishool_attest::check_box_card(
-                        &found,
-                        self.cfg.operator_key.as_deref(),
-                        &id,
-                        now_ms(),
-                    )
-                    .map_err(|r| refused(&r.code))?;
-                    check(Some(box_card)).await.map_err(|r| refused(&r.code))?
+                };
+                match check(None).await {
+                    // Keys from any other KMS (Phala today, others later): only the platform's card for this box, naming
+                    // what was measured, lets it pass. Fetched only then.
+                    Err(r) if r.code == "box_card_needed" => {
+                        if id != server_id {
+                            return Err(refused("box_card_wrong_box"));
+                        }
+                        let found = self.public_card("box-cards", "box_card", &id).await?;
+                        let box_card = trishool_attest::check_box_card(
+                            &found,
+                            self.cfg.operator_key.as_deref(),
+                            &id,
+                            now_ms(),
+                        )
+                        .map_err(|r| refused(&r.code))?;
+                        check(Some(box_card)).await.map_err(|r| refused(&r.code))?
+                    }
+                    other => other.map_err(|r| refused(&r.code))?,
                 }
-                other => other.map_err(|r| refused(&r.code))?,
+            })
+        }
+        .await;
+        let checked = match checked {
+            Ok(v) if v.trust.is_tee() => self.release_check(&v.facts).await.map(|()| v),
+            other => other,
+        };
+        let verdict = match checked {
+            Ok(v) => v,
+            Err(e)
+                if !self.cfg.enforce
+                    && e.code.starts_with("box_proof_refused:")
+                    && !passed_over(&e.code) =>
+            {
+                return self.not_enforced(model, &id, card, e);
             }
+            Err(e) => return Err(e),
         };
         let Some(e2e_key) = verdict.e2e_key.clone() else {
             return Err(ProxyError::new(502, "card_has_no_e2e_key"));
         };
-        tracing::info!(box_id = %id, gpus = verdict.gpu_count, tcb = ?verdict.tcb_status,
-            trust = trust_word(verdict.trust), "box proven");
-        Ok(ProvenBox {
+        let proven = ProvenBox {
             server_id: id,
             model: model.to_owned(),
             e2e_key,
@@ -736,6 +1094,52 @@ impl Engine {
             facts: verdict.facts,
             proven_at_ms: now_ms(),
             trust: verdict.trust,
+            not_enforced: None,
+        };
+        let view = proven.to_view();
+        tracing::info!(box_id = %proven.server_id, model = %proven.model, gpus = proven.gpu_count,
+            trust = trust_word(proven.trust),
+            compose_hash = view.compose_hash.as_deref().unwrap_or(""),
+            os_image_hash = view.os_image_hash.as_deref().unwrap_or(""),
+            release_id = view.release_id.as_deref().unwrap_or(""),
+            card_expires_ms = proven.not_after_ms, "box proven");
+        Ok(proven)
+    }
+
+    /// Enforcement off: the box failed its proof (`refusal`, already checked in full). Logged,
+    /// and used anyway with the sealing key its card names. No key: still refused (nothing can
+    /// be sealed).
+    fn not_enforced(
+        &self,
+        model: &str,
+        id: &str,
+        card: &str,
+        refusal: ProxyError,
+    ) -> Result<ProvenBox, ProxyError> {
+        let code = refusal
+            .code
+            .strip_prefix("box_proof_refused:")
+            .unwrap_or(&refusal.code)
+            .to_owned();
+        let Some(e2e_key) = serde_json::from_str::<Value>(card)
+            .ok()
+            .and_then(|c| c.get("e2e_key").and_then(Value::as_str).map(str::to_owned))
+        else {
+            return Err(refusal);
+        };
+        tracing::warn!(box_id = %id, model = %model, code = %code,
+            "PROOF NOT ENFORCED: box failed its proof; sending anyway (TRISHOOL_PROOF_ENFORCE=off, testing only)");
+        Ok(ProvenBox {
+            server_id: id.to_owned(),
+            model: model.to_owned(),
+            e2e_key,
+            not_after_ms: 0,
+            gpu_count: 0,
+            subject: Value::Object(Map::new()),
+            facts: Value::Object(Map::new()),
+            proven_at_ms: now_ms(),
+            trust: Trust::Tee,
+            not_enforced: Some(code),
         })
     }
 
@@ -794,7 +1198,14 @@ impl Engine {
             proof.into_inner().unwrap_or_else(|e| e.into_inner()),
         ) {
             // Served: the box it was sealed to, never a box passed over on the way.
-            (Ok(sent), _) => self.note(&Ok(sent.proven.clone())),
+            (Ok(sent), _) => match &sent.proven.not_enforced {
+                // Testing mode: served, but the panel says the box failed its proof.
+                Some(code) => self.note(&Err(ProxyError::new(
+                    502,
+                    format!("box_proof_refused:{code}"),
+                ))),
+                None => self.note(&Ok(sent.proven.clone())),
+            },
             // Not served: the last proof it reached; none (gateway, no box) leaves the panel as is.
             (Err(_), Some(last)) => self.note(&last),
             (Err(_), None) => {}
@@ -868,6 +1279,7 @@ impl Engine {
         let mut tried: Vec<String> = vec![];
         let mut seen: Vec<String> = refused.clone();
         let mut passed: Option<ProxyError> = None;
+        let mut remembered: Option<ProxyError> = None;
         let mut failure = ProxyError::new(503, "no_sealed_box");
         // Only boxes this proxy may use count toward BOX_TRIES (N34): a box its box trust rules
         // out is passed over without using up a try, so [TEE, TEE, plain] still reaches the plain
@@ -878,11 +1290,23 @@ impl Engine {
                 continue;
             }
             seen.push(id.clone());
+            // F4: failed its proof under REFUSED_FOR ago: skipped without a proof, not a try.
+            if let Some(e) = self.remembered(&id) {
+                remembered = Some(e);
+                continue;
+            }
             match self.send_to(&model, &id, &route, body, hint, proof).await {
                 Ok(sent) => return Ok(sent),
                 // This proxy won't use this kind of box (box trust, or no operator key pinned):
                 // nothing was sealed to it, so try the next box on the list.
                 Err(e) if passed_over(&e.code) => passed = Some(e),
+                // The box failed its proof: nothing was sealed to it, so the next box on the
+                // gateway's list is tried (a canary on an unpublished release must not fail the
+                // request while a proven box is next). Counts toward BOX_TRIES.
+                Err(e) if e.code.starts_with("box_proof_refused:") => {
+                    tried.push(id.clone());
+                    failure = e;
+                }
                 Err(e) => {
                     tried.push(id.clone());
                     if e.code == "sealed_box_unavailable" {
@@ -911,6 +1335,13 @@ impl Engine {
                     failure = e;
                 }
             }
+        }
+        if tried.is_empty()
+            && let Some(e) = remembered
+        {
+            // Every box on offer is remembered as refused: its refusal, with no proof call.
+            *lock(proof) = Some(Err(e.clone()));
+            return Err(e);
         }
         match passed {
             // Every box on offer was passed over: the setting's own clean 503 when the kind ruled
@@ -949,9 +1380,11 @@ impl Engine {
                 return Err(ProxyError {
                     status: 409,
                     code: "sealed_box_unavailable".into(),
-                    route: renewed.ids,
+                    route: renewed.ids.into_boxed_slice(),
                     token: renewed.token,
                     box_id: None,
+                    rate_limits: Box::default(),
+                    gateway: None,
                 });
             }
             token = renewed.token;
@@ -997,7 +1430,11 @@ impl Engine {
                 .get(ROUTE_TOKEN_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_owned);
+            let rate_limits = rate_limit_headers(response.headers());
             let body = response.bytes().await.unwrap_or_default();
+            if status == 401 {
+                return Err(gateway_error(status, &body).with_rate_limits(rate_limits));
+            }
             let code = code_of(status, &body);
             if BOX_CHANGED.contains(&code.as_str()) {
                 // The box changed: prove it again. Busy or gone is not a change.
@@ -1012,10 +1449,16 @@ impl Engine {
             return Err(ProxyError {
                 status,
                 code,
-                route,
+                route: route.into_boxed_slice(),
                 token,
                 box_id,
+                rate_limits: rate_limits.into_boxed_slice(),
+                gateway: gateway_body(status, &body),
             });
+        }
+        if proven.not_enforced.is_some() {
+            self.not_enforced_sends
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(Sent {
             proven,
@@ -1042,6 +1485,110 @@ pub fn events(data: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_release_rule_matches_trishool_verify() {
+        use serde_json::json;
+        let c = "ab".repeat(32);
+        let os = |b: &str| json!({"mrtd": b.repeat(48), "rtmr0": b.repeat(48), "rtmr1": b.repeat(48), "rtmr2": b.repeat(48)});
+        let entry = |state: &str, b: Option<&str>| {
+            let mut e = json!({"compose_hash": format!("0x{}", c.to_uppercase()), "state": state,
+                "retired_at": if state == "retired" { json!("2026-12-22T00:00:00Z") } else { Value::Null }});
+            if let Some(b) = b {
+                for (k, v) in os(b).as_object().unwrap() {
+                    e[k] = v.clone();
+                }
+            }
+            e
+        };
+        let mine = os("0e");
+        let live = entry("live", Some("0e"));
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &c, &mine),
+            Ok(())
+        );
+        assert_eq!(
+            release_listed(&[entry("upcoming", Some("0e"))], &c, &mine),
+            Ok(())
+        );
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &c, &os("0f")),
+            Err("release_os_mismatch")
+        );
+        let mut one_off = mine.clone();
+        one_off["rtmr2"] = json!("11".repeat(48));
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &c, &one_off),
+            Err("release_os_mismatch")
+        );
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &c, &json!({})),
+            Err("release_os_mismatch")
+        );
+        assert_eq!(
+            release_listed(&[entry("upcoming", None)], &c, &mine),
+            Err("release_os_not_published")
+        );
+        assert_eq!(
+            release_listed(&[entry("retired", Some("0e"))], &c, &mine),
+            Err("release_retired")
+        );
+        assert_eq!(
+            release_listed(&[entry("retired", Some("0e")), live.clone()], &c, &mine),
+            Ok(())
+        );
+        assert_eq!(
+            release_listed(&[entry("live", Some("0f")), live.clone()], &c, &mine),
+            Ok(()),
+            "any current entry"
+        );
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), &"cd".repeat(32), &mine),
+            Err("release_not_published")
+        );
+        assert_eq!(
+            release_listed(std::slice::from_ref(&live), "", &mine),
+            Err("release_not_published")
+        );
+        assert_eq!(release_listed(&[], &c, &mine), Err("release_not_published"));
+    }
+
+    #[test]
+    fn only_short_printable_rate_limit_headers_are_passed_on() {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let mut h = HeaderMap::new();
+        let mut put = |k: &str, v: &[u8]| {
+            h.append(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_bytes(v).unwrap(),
+            );
+        };
+        put("X-RateLimit-Remaining-Requests", b"59");
+        put("Retry-After", b"7");
+        put("x-ratelimit-reset-tokens", "1m\u{e9}".as_bytes());
+        put("x-ratelimit-limit-tokens", "9".repeat(129).as_bytes());
+        put("x-ratelimit-limit-requests", b"");
+        put("set-cookie", b"a=b");
+        put("x-receipt-id", b"rcpt-1");
+        put("ratelimit-limit", b"60");
+        let got = rate_limit_headers(&h);
+        assert_eq!(
+            got,
+            vec![
+                ("x-ratelimit-remaining-requests".to_owned(), "59".to_owned()),
+                ("retry-after".to_owned(), "7".to_owned()),
+            ]
+        );
+
+        let mut many = HeaderMap::new();
+        for i in 0..40 {
+            many.insert(
+                HeaderName::from_bytes(format!("x-ratelimit-n{i}").as_bytes()).unwrap(),
+                HeaderValue::from_static("1"),
+            );
+        }
+        assert_eq!(rate_limit_headers(&many).len(), RATE_LIMIT_HEADERS_MAX);
+    }
 
     #[test]
     fn short_names_match_the_website() {
