@@ -308,7 +308,7 @@ pub fn release_configured(s: &Settings) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::types::{DEV_OPERATOR_KEY, PROD_OPERATOR_KEY, operator_key_for};
+    use crate::types::{PROD_OPERATOR_KEY, operator_key_for};
 
     #[test]
     fn the_default_gateway_is_production_with_its_operator_key() {
@@ -322,23 +322,16 @@ mod tests {
 
     #[test]
     fn a_built_in_operator_key_follows_the_gateway() {
-        // An old settings file saved dev's key; pointing it at prod must use prod's, and back.
-        assert_eq!(
-            operator_key_for("https://api.trishool.ai", DEV_OPERATOR_KEY),
-            PROD_OPERATOR_KEY
-        );
         assert_eq!(
             operator_key_for("https://api.trishool.ai/", PROD_OPERATOR_KEY),
             PROD_OPERATOR_KEY
         );
+        // Only production is built in: another gateway gets the key that was set, or none.
         assert_eq!(
-            operator_key_for("https://api-dev.trishool.ai", PROD_OPERATOR_KEY),
-            DEV_OPERATOR_KEY
+            operator_key_for("https://gateway.example.com", PROD_OPERATOR_KEY),
+            PROD_OPERATOR_KEY
         );
-        assert_eq!(
-            operator_key_for("https://api-dev.trishool.ai", ""),
-            DEV_OPERATOR_KEY
-        );
+        assert_eq!(operator_key_for("https://gateway.example.com", ""), "");
         assert_eq!(
             operator_key_for("https://api.trishool.ai", "  "),
             PROD_OPERATOR_KEY
@@ -350,8 +343,8 @@ mod tests {
         let own = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         assert_eq!(operator_key_for("https://api.trishool.ai", own), own);
         assert_eq!(
-            operator_key_for("http://localhost:9000", DEV_OPERATOR_KEY),
-            DEV_OPERATOR_KEY
+            operator_key_for("http://localhost:9000", PROD_OPERATOR_KEY),
+            PROD_OPERATOR_KEY
         );
         assert_eq!(operator_key_for("http://localhost:9000", ""), "");
     }
