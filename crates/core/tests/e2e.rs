@@ -130,6 +130,8 @@ struct Gw {
     box_card_life_ms: Mutex<Option<u64>>,
     /// `/v1/e2e/route` answers this (status, code) instead of a route.
     route_fails: Mutex<Option<(u16, String)>>,
+    /// A failing route or send answers this whole body instead of `{"error":{"code"}}`.
+    fail_body: Mutex<Option<Value>>,
     /// `/v1/e2e/chat/completions` answers this (status, code) instead of an answer.
     chat_fails: Mutex<Option<(u16, String)>>,
     /// The gateway is down behind its edge: every call answers a bare 502 page.
@@ -208,6 +210,14 @@ fn gw_error(status: u16, code: &str) -> Response {
         .into_response()
 }
 
+/// A refusal: the test's whole body when it set one, else `{"error":{"code"}}`.
+fn gw_fail(gw: &Gw, status: u16, code: &str) -> Response {
+    match lock(&gw.fail_body).clone() {
+        Some(body) => (StatusCode::from_u16(status).unwrap(), axum::Json(body)).into_response(),
+        None => gw_error(status, code),
+    }
+}
+
 /// What the edge answers while the gateway behind it is down: a bare 502 page, no JSON.
 fn bad_gateway_page() -> Response {
     (StatusCode::BAD_GATEWAY, "<html>502 Bad Gateway</html>").into_response()
@@ -276,7 +286,7 @@ async fn gw_route_answer(gw: &Arc<Gw>, h: HeaderMap) -> Response {
         return bad_gateway_page();
     }
     if let Some((status, code)) = lock(&gw.route_fails).clone() {
-        return gw_error(status, &code);
+        return gw_fail(gw, status, &code);
     }
     let delay = *lock(&gw.route_delay);
     tokio::time::sleep(delay).await;
@@ -389,7 +399,7 @@ async fn gw_chat_answer(gw: &Arc<Gw>, h: HeaderMap, body: Bytes) -> Response {
         return bad_gateway_page();
     }
     if let Some((status, code)) = lock(&gw.chat_fails).clone() {
-        return gw_error(status, &code);
+        return gw_fail(gw, status, &code);
     }
     if gw.refuse_token_once.swap(false, Ordering::SeqCst)
         || !token.as_ref().is_some_and(|t| lock(&gw.issued).contains(t))
@@ -1270,6 +1280,114 @@ async fn a_429_passes_retry_after_and_the_rate_limit_headers_through() {
             let body: Value = r.json().await.unwrap();
             assert_eq!(body["error"]["code"], "rate_limited", "{what}");
         }
+    }
+}
+
+// ---------------------------------------------------------------- API errors pass through
+
+// Partner E2E R5 (22 Dec 2026): a 402 from the API reached the client as
+// `{"error":{"code":"credit_limit_reached","message":"The request failed."}}`: the API's message,
+// `type` and `param` were gone. The docs say API errors pass through as is. A gateway 4xx in the
+// API's error shape now does (only code, message, type, param); the proxy's own errors keep
+// their plain words.
+
+fn api_error(code: &str, message: &str) -> Value {
+    json!({"error": {"code": code, "message": message, "type": "billing_error", "param": null,
+        "internal_trace": "gw-1234"}, "debug": {"box": "b-1"}})
+}
+
+#[tokio::test]
+async fn a_402_passes_the_apis_own_error_through() {
+    for (code, message) in [
+        (
+            "insufficient_credits",
+            "Your balance is too low for this request. Add credit in the console.",
+        ),
+        (
+            "credit_limit_reached",
+            "This request would go over your credit limit of $1.00.",
+        ),
+    ] {
+        for on_route in [false, true] {
+            let (gw, url) = gateway().await;
+            gw.rate_limits.store(true, Ordering::SeqCst);
+            *lock(&gw.fail_body) = Some(api_error(code, message));
+            let fail = Some((402, code.to_owned()));
+            if on_route {
+                *lock(&gw.route_fails) = fail;
+            } else {
+                *lock(&gw.chat_fails) = fail;
+            }
+            let p = protected(&url, |_| {}).await;
+            let want = json!({"error": {"code": code, "message": message,
+                "type": "billing_error", "param": null}});
+            for stream in [false, true] {
+                let what = format!("{code} openai stream={stream} on_route={on_route}");
+                let r = p.chat(stream).await;
+                assert_eq!(r.status(), 402, "{what}");
+                assert_rate_limits(r.headers(), "59", &what);
+                let body: Value = r.json().await.unwrap();
+                assert_eq!(body, want, "{what}");
+
+                let what = format!("{code} anthropic stream={stream} on_route={on_route}");
+                let r = anthropic_call(&p, stream).await;
+                assert_eq!(r.status(), 402, "{what}");
+                let body: Value = r.json().await.unwrap();
+                assert_eq!(body["error"]["code"], code, "{what}");
+                assert_eq!(body["error"]["message"], message, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_proxys_own_errors_keep_their_plain_words() {
+    // The gateway refusing the proxy's key (401) is the proxy's own key_refused.
+    let (gw, url) = gateway().await;
+    *lock(&gw.fail_body) = Some(api_error("unauthorized", "Invalid API key sk-…abcd."));
+    *lock(&gw.route_fails) = Some((401, "unauthorized".into()));
+    let p = protected(&url, |_| {}).await;
+    let r = p.chat(false).await;
+    assert_eq!(r.status(), 503);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body,
+        json!({"error": {"code": "key_refused",
+            "message": trishool_proxy_core::server::plain("key_refused")}})
+    );
+
+    // A 5xx, a body not in the API's shape, or a message with control characters: plain words.
+    for (status, body) in [
+        (
+            503,
+            api_error("no_capacity", "Box b-1 at 10.0.0.7 is full."),
+        ),
+        (
+            400,
+            json!({"error": {"code": "bad_request", "message": 42}}),
+        ),
+        (
+            400,
+            json!({"error": {"code": "bad_request", "message": "line\nbreak"}}),
+        ),
+        (400, json!({"detail": "not the API's shape"})),
+    ] {
+        let (gw, url) = gateway().await;
+        let code = body
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("http_{status}"), str::to_owned);
+        *lock(&gw.fail_body) = Some(body.clone());
+        *lock(&gw.chat_fails) = Some((status, code.clone()));
+        let p = protected(&url, |_| {}).await;
+        let r = p.chat(false).await;
+        let got: Value = r.json().await.unwrap();
+        assert_eq!(
+            got,
+            json!({"error": {"code": code,
+                "message": trishool_proxy_core::server::plain(&code)}}),
+            "{body}"
+        );
     }
 }
 
