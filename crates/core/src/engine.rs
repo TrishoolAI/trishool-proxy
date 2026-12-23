@@ -177,7 +177,8 @@ pub struct ProxyError {
     pub status: u16,
     pub code: String,
     /// A 409's `X-Trishool-Route`: the boxes the gateway says to seal to instead.
-    pub route: Vec<String>,
+    /// Boxed, like `rate_limits`: keeps every `Result<_, ProxyError>` small.
+    pub route: Box<[String]>,
     /// A 409's `X-Trishool-Route-Token` for that list.
     pub token: Option<String>,
     /// The box that changed (`BOX_CHANGED`), so each changed box gets its one resend (N67).
@@ -185,6 +186,10 @@ pub struct ProxyError {
     /// The gateway's rate-limit headers on the refusal ([`rate_limit_headers`]), passed on.
     /// Boxed: keeps every `Result<_, ProxyError>` small.
     pub rate_limits: Box<[(String, String)]>,
+    /// The gateway's own `{"error":{...}}` on a 4xx refusal ([`gateway_body`]): `code`,
+    /// `message`, and `type` / `param` when given, passed to the client as is. Never set on the
+    /// proxy's own errors.
+    pub gateway: Option<Box<Value>>,
 }
 
 impl ProxyError {
@@ -192,16 +197,27 @@ impl ProxyError {
         Self {
             status,
             code: code.into(),
-            route: vec![],
+            route: Box::default(),
             token: None,
             box_id: None,
             rate_limits: Box::default(),
+            gateway: None,
         }
     }
 
     fn with_rate_limits(mut self, rate_limits: Vec<(String, String)>) -> Self {
         self.rate_limits = rate_limits.into_boxed_slice();
         self
+    }
+
+    /// The message the client sees: the gateway's own on a passed-through refusal, else the
+    /// proxy's plain words for the code.
+    pub fn message(&self) -> String {
+        self.gateway
+            .as_ref()
+            .and_then(|g| g.get("message"))
+            .and_then(Value::as_str)
+            .map_or_else(|| crate::server::plain(&self.code), str::to_owned)
     }
 }
 
@@ -445,7 +461,52 @@ fn gateway_error(status: u16, body: &[u8]) -> ProxyError {
     if status == 401 {
         return ProxyError::new(503, "key_refused");
     }
-    ProxyError::new(status, code_of(status, body))
+    let mut e = ProxyError::new(status, code_of(status, body));
+    e.gateway = gateway_body(status, body);
+    e
+}
+
+/// The longest gateway error `message` passed on.
+const GATEWAY_MESSAGE_MAX: usize = 1024;
+/// The longest gateway error `code`, `type` or `param` passed on.
+const GATEWAY_FIELD_MAX: usize = 128;
+
+/// The gateway's own API error, passed to the client as is (the docs say API errors pass
+/// through; partner E2E R5, 22 Dec 2026): only on a 4xx (never 401, which is the proxy's own
+/// key), only when the body is the API's `{"error":{"code","message",...}}`, and only `code`,
+/// `message`, `type` and `param`, each a short string without control characters (`type` and
+/// `param` may be null). Anything else in the body is dropped; any other body keeps the
+/// proxy's plain words. A 4xx is the gateway refusing before or instead of the box: box
+/// answers are sealed and never come back as an error body.
+fn gateway_body(status: u16, body: &[u8]) -> Option<Box<Value>> {
+    if !(400..500).contains(&status) || status == 401 {
+        return None;
+    }
+    let found: Value = serde_json::from_slice(body).ok()?;
+    let error = found.get("error")?.as_object()?;
+    let text = |v: &Value, max: usize| {
+        v.as_str()
+            .filter(|s| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control))
+            .map(|s| Value::String(s.to_owned()))
+    };
+    let mut out = serde_json::Map::new();
+    out.insert("code".into(), text(error.get("code")?, GATEWAY_FIELD_MAX)?);
+    out.insert(
+        "message".into(),
+        text(error.get("message")?, GATEWAY_MESSAGE_MAX)?,
+    );
+    for key in ["type", "param"] {
+        match error.get(key) {
+            None => {}
+            Some(Value::Null) => {
+                out.insert(key.into(), Value::Null);
+            }
+            Some(v) => {
+                out.insert(key.into(), text(v, GATEWAY_FIELD_MAX)?);
+            }
+        }
+    }
+    Some(Box::new(Value::Object(out)))
 }
 
 fn code_of(status: u16, body: &[u8]) -> String {
@@ -1319,10 +1380,11 @@ impl Engine {
                 return Err(ProxyError {
                     status: 409,
                     code: "sealed_box_unavailable".into(),
-                    route: renewed.ids,
+                    route: renewed.ids.into_boxed_slice(),
                     token: renewed.token,
                     box_id: None,
                     rate_limits: Box::default(),
+                    gateway: None,
                 });
             }
             token = renewed.token;
@@ -1387,10 +1449,11 @@ impl Engine {
             return Err(ProxyError {
                 status,
                 code,
-                route,
+                route: route.into_boxed_slice(),
                 token,
                 box_id,
                 rate_limits: rate_limits.into_boxed_slice(),
+                gateway: gateway_body(status, &body),
             });
         }
         if proven.not_enforced.is_some() {

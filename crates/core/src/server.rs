@@ -168,8 +168,18 @@ pub fn plain(code: &str) -> String {
     .to_owned()
 }
 
+/// A refusal as the Local API answers it: the gateway's own API error as is when it sent one
+/// (`ProxyError::gateway`), else the proxy's code and plain words.
 fn proxy_error(e: &ProxyError) -> Response {
-    with_rate_limits(error(e.status, &e.code), &e.rate_limits)
+    let r = match &e.gateway {
+        Some(g) => (
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
+            axum::Json(json!({ "error": g })),
+        )
+            .into_response(),
+        None => error(e.status, &e.code),
+    };
+    with_rate_limits(r, &e.rate_limits)
 }
 
 /// The gateway's rate-limit headers (`engine::rate_limit_headers`) on a Local API answer, so a
@@ -783,7 +793,7 @@ async fn messages(
         Err(e) => {
             started.record(&state, None, None, Some(&e.code));
             return with_rate_limits(
-                anthropic::error(e.status, "api_error", &e.code, &plain(&e.code)),
+                anthropic::error(e.status, "api_error", &e.code, &e.message()),
                 &e.rate_limits,
             );
         }
@@ -806,7 +816,7 @@ async fn messages(
                     axum::Json(message).into_response()
                 }
             }
-            Err(e) => anthropic::error(e.status, "api_error", &e.code, &plain(&e.code)),
+            Err(e) => anthropic::error(e.status, "api_error", &e.code, &e.message()),
         };
         return with_rate_limits(
             with_receipt_id(r, receipt_id.as_deref(), &sha, &proof),

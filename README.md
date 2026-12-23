@@ -134,6 +134,10 @@ the SHA-256 of exactly what was sealed, to compare with the receipt's `req_sha25
 themselves are never kept or shown (they hold the hint key).
 The API's rate-limit headers (`x-ratelimit-*`, and `Retry-After` on a 429) are passed through on
 the OpenAI and Anthropic routes, whole or streamed, answered or refused; no other gateway header is.
+When the API refuses a request with a 4xx in its own error shape (for example `402
+insufficient_credits` or `credit_limit_reached`), its `code`, `message`, `type` and `param` reach
+you as is (on the Anthropic route: its `code` and `message`). Other fields, 5xx bodies and the
+proxy's own refusals (`key_refused`, `box_proof_refused:*`, ...) keep the proxy's code and plain words.
 
 **Admission.** Default: follow Trishool's approved releases through the KMS check above (nothing
 to set), and Trishool's published list (`GET /v1/public/attestations`, read at most once a minute):
