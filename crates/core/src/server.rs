@@ -36,6 +36,7 @@ use serde_json::{Map, Value, json};
 
 use crate::anthropic;
 use crate::engine::{self, Engine, ProvenBox, ProxyError};
+use crate::seal::Opened;
 use crate::service::Inner;
 use crate::types::{Protection, UsageRecord};
 use crate::usage::now_ms;
@@ -320,7 +321,10 @@ fn engine_or_refuse(state: &Inner) -> Result<Arc<Engine>, Response> {
 #[derive(Debug, Clone)]
 pub enum Piece {
     Text(String),
-    Usage(Value),
+    /// A v1.2 delta (reasoning, tool calls, text), as an OpenAI chunk's `delta`, never empty.
+    Delta(Map<String, Value>),
+    /// The usage, and the box's finish reason when its stream named one (v1.2).
+    Usage(Value, Option<String>),
     /// The stream ended with this code (already logged).
     Failed(String),
 }
@@ -467,6 +471,11 @@ async fn send_chat(
     if body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_none() {
         body.insert("max_tokens".into(), json!(DEFAULT_MAX_TOKENS));
     }
+    // A stream asks the box for delta pieces (v1.2: reasoning and tool calls, not just text).
+    // A box older than v1.2 drops the unknown field and sends text pieces, which still open.
+    if body.get("stream") == Some(&Value::Bool(true)) {
+        body.insert(crate::seal::DELTA_FIELD.into(), Value::Bool(true));
+    }
     let install_salt = state.secrets.get().cache_salt;
     match end_user {
         // The end user's salt wins over anything the body carries: one end user can't pick
@@ -596,7 +605,7 @@ fn stream_pieces(
     async_stream::stream! {
         let engine::Sent { proven, sealed, response, idle } = sent;
         let mut opener = sealed.stream_opener();
-        let mut text = String::new();
+        let mut finish: Option<String> = None;
         let mut receipt = None;
         let mut upstream = Box::pin(lines(response, idle));
         let mut failure: Option<String> = None;
@@ -606,7 +615,17 @@ fn stream_pieces(
                 Some("chunk") => {
                     for event in engine::events(line.get("data").and_then(Value::as_str).unwrap_or_default()) {
                         match opener.feed(&event) {
-                            Ok(Some(piece)) => { text.push_str(&piece); yield Piece::Text(piece); }
+                            Ok(Some(Opened::Text(piece))) => yield Piece::Text(piece),
+                            Ok(Some(Opened::Delta(mut piece))) => {
+                                if let Some(reason) = piece.get("finish_reason").and_then(Value::as_str) {
+                                    finish = Some(reason.to_owned());
+                                }
+                                if let Some(Value::Object(delta)) = piece.remove("delta")
+                                    && !delta.is_empty()
+                                {
+                                    yield Piece::Delta(delta);
+                                }
+                            }
                             Ok(None) => {}
                             Err(_) => { failure = Some("sealed_stream_broken".into()); break 'outer; }
                         }
@@ -636,7 +655,7 @@ fn stream_pieces(
             state.usage.keep_receipt(&started.id, r);
         }
         started.record(&state, Some(&proven), usage.as_ref(), None);
-        if let Some(u) = usage { yield Piece::Usage(u); }
+        if let Some(u) = usage { yield Piece::Usage(u, finish); }
     }
 }
 
@@ -714,8 +733,9 @@ async fn chat(
             let chunk = |delta: Value, finish: Value| json!({"id": chunk_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
             let out: Vec<Bytes> = match piece {
                 Piece::Text(t) => vec![sse(&chunk(json!({"content": t}), Value::Null))],
-                Piece::Usage(u) => vec![
-                    sse(&chunk(json!({}), json!("stop"))),
+                Piece::Delta(d) => vec![sse(&chunk(Value::Object(d), Value::Null))],
+                Piece::Usage(u, finish) => vec![
+                    sse(&chunk(json!({}), json!(finish.as_deref().unwrap_or("stop")))),
                     sse(&json!({"id": chunk_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u})),
                     Bytes::from_static(b"data: [DONE]\n\n"),
                 ],
@@ -768,7 +788,7 @@ async fn messages(
         Ok(b) => b,
         Err(e) => return anthropic::error(400, "invalid_request_error", "invalid_request", &e),
     };
-    // Sealed streams carry text only, so tool use goes whole and is replayed as a stream.
+    // A box older than v1.2 streams text only, so tool use goes whole and is replayed as a stream.
     let upstream_stream = wants_stream && !has_tools;
     let mut body = chat_body;
     body.insert("stream".into(), Value::Bool(upstream_stream));

@@ -9,6 +9,9 @@
 //! answer:   one {"e2e": b64(ct ‖ nonce ‖ sealed)}, info "e2e-resp-v1", to our one-time key
 //! stream:   {"e2e_init": b64(ct)} → key with info "e2e-stream-v1"; then {"e2e": b64(nonce ‖
 //!           sealed)} per piece, nonce = 12-byte big-endian counter 0,1,2…; last piece "[DONE]"
+//! v1.2:     a stream body with "e2e_delta": true gets delta pieces too: 0xff ‖ compact JSON of
+//!           {"delta": {content, reasoning_content, reasoning, tool_calls}, "finish_reason"?};
+//!           any piece not starting with 0xff is token text, so an older box's stream still opens
 //! ```
 //!
 //! A fresh ML-KEM key pair is made per request; its public half rides inside the sealed body as
@@ -37,6 +40,10 @@ pub const NONCE_BYTES: usize = 12;
 pub const TAG_BYTES: usize = 16;
 pub const PATH: &str = "/v1/chat/completions";
 pub const DONE: &str = "[DONE]";
+/// v1.2: the sealed body member that asks a streamed answer for delta pieces.
+pub const DELTA_FIELD: &str = "e2e_delta";
+/// v1.2: a delta piece's first byte. UTF-8 text never has it, so text pieces stay as they were.
+pub const DELTA_MARK: u8 = 0xff;
 const REQUEST_INFO: &[u8] = b"e2e-req-v1";
 const ANSWER_INFO: &[u8] = b"e2e-resp-v1";
 const STREAM_INFO: &[u8] = b"e2e-stream-v1";
@@ -178,7 +185,31 @@ impl SealedRequest {
     }
 }
 
-/// Feed it each event of a streamed answer; it returns each piece's text.
+/// One opened stream piece.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opened {
+    /// Token text (every piece of a v1 stream).
+    Text(String),
+    /// A v1.2 delta piece: `{"delta": {...}, "finish_reason"?: "..."}`.
+    Delta(Map<String, Value>),
+}
+
+/// A piece's plaintext as text, or as a v1.2 delta piece when it starts with [`DELTA_MARK`].
+pub fn read_piece(plain: Vec<u8>) -> Result<Opened, SealedError> {
+    if plain.first() == Some(&DELTA_MARK) {
+        return match serde_json::from_slice::<Value>(&plain[1..]) {
+            Ok(Value::Object(piece)) if piece.get("delta").is_some_and(Value::is_object) => {
+                Ok(Opened::Delta(piece))
+            }
+            _ => Err(err("a delta piece is not a delta object")),
+        };
+    }
+    String::from_utf8(plain)
+        .map(Opened::Text)
+        .map_err(|_| err("a sealed piece is not UTF-8"))
+}
+
+/// Feed it each event of a streamed answer; it returns each opened piece.
 pub struct StreamOpener<'a> {
     key: &'a ResponseKey,
     cipher: Option<ChaCha20Poly1305>,
@@ -188,7 +219,7 @@ pub struct StreamOpener<'a> {
 }
 
 impl StreamOpener<'_> {
-    pub fn feed(&mut self, event: &Value) -> Result<Option<String>, SealedError> {
+    pub fn feed(&mut self, event: &Value) -> Result<Option<Opened>, SealedError> {
         if self.done {
             return Err(err("an event after [DONE]"));
         }
@@ -224,14 +255,13 @@ impl StreamOpener<'_> {
                 self.next
             )));
         }
-        let text = String::from_utf8(open(cipher, nonce, sealed)?)
-            .map_err(|_| err("a sealed piece is not UTF-8"))?;
+        let piece = read_piece(open(cipher, nonce, sealed)?)?;
         self.next += 1;
-        if text == DONE {
+        if piece == Opened::Text(DONE.into()) {
             self.done = true;
             return Ok(None);
         }
-        Ok(Some(text))
+        Ok(Some(piece))
     }
 }
 
@@ -369,15 +399,32 @@ pub mod testbox {
 
         /// Seals a stream: `e2e_init`, one event per piece, then `[DONE]`.
         pub fn seal_stream(plaintext: &[u8], pieces: &[&str]) -> Result<Vec<Value>, SealedError> {
+            let raw: Vec<Vec<u8>> = pieces.iter().map(|p| p.as_bytes().to_vec()).collect();
+            Self::seal_stream_raw(plaintext, &raw)
+        }
+
+        /// A v1.2 delta piece's plaintext: `0xff` then the compact JSON of `piece`.
+        pub fn delta_piece(piece: &Value) -> Vec<u8> {
+            let mut out = vec![DELTA_MARK];
+            out.extend_from_slice(piece.to_string().as_bytes());
+            out
+        }
+
+        /// [`Self::seal_stream`] with each piece's plaintext bytes given (text or delta pieces).
+        pub fn seal_stream_raw(
+            plaintext: &[u8],
+            pieces: &[Vec<u8>],
+        ) -> Result<Vec<Value>, SealedError> {
             let key = Self::response_key(plaintext)?;
             let (ct, shared) = key.encapsulate_deterministic(&random::<32>().into());
             let c = cipher(&shared, &ct, STREAM_INFO);
             let mut events = vec![serde_json::json!({ "e2e_init": STANDARD.encode(ct) })];
-            for (i, piece) in pieces.iter().copied().chain([DONE]).enumerate() {
+            let done = DONE.as_bytes().to_vec();
+            for (i, piece) in pieces.iter().chain([&done]).enumerate() {
                 let mut nonce = [0u8; NONCE_BYTES];
                 nonce[4..].copy_from_slice(&(i as u64).to_be_bytes());
                 let sealed = c
-                    .encrypt(Nonce::from_slice(&nonce), piece.as_bytes())
+                    .encrypt(Nonce::from_slice(&nonce), piece.as_slice())
                     .map_err(|_| err("seal"))?;
                 let mut raw = nonce.to_vec();
                 raw.extend_from_slice(&sealed);
@@ -461,7 +508,10 @@ mod tests {
             .iter()
             .filter_map(|e| opener.feed(e).unwrap())
             .collect();
-        assert_eq!(texts, ["Hel", "lo"]);
+        assert_eq!(
+            texts,
+            [Opened::Text("Hel".into()), Opened::Text("lo".into())]
+        );
         assert!(opener.done);
 
         // Out of order: piece 1 before piece 0.
@@ -469,6 +519,84 @@ mod tests {
         opener.feed(&events[0]).unwrap();
         let failed = opener.feed(&events[2]).unwrap_err();
         assert_eq!(failed.0, "piece 0 missing or out of order");
+    }
+
+    #[test]
+    fn delta_pieces_and_text_pieces_open_in_one_stream() {
+        let test = TestBox::from_seed(seed("box"));
+        let sealed = seal_request(&test.e2e_key(), &body()).unwrap();
+        let plain = test.open_request(&sealed.blob).unwrap();
+        let thinking = json!({"delta": {"reasoning_content": "Hm."}});
+        let finish = json!({"delta": {}, "finish_reason": "stop"});
+        let pieces = [
+            TestBox::delta_piece(&thinking),
+            b"Hi".to_vec(),
+            b"{\"delta\":{}}".to_vec(),
+            TestBox::delta_piece(&finish),
+        ];
+        let events = TestBox::seal_stream_raw(&plain, &pieces).unwrap();
+        let mut opener = sealed.stream_opener();
+        let opened: Vec<_> = events
+            .iter()
+            .filter_map(|e| opener.feed(e).unwrap())
+            .collect();
+        assert_eq!(
+            opened,
+            [
+                Opened::Delta(thinking.as_object().unwrap().clone()),
+                Opened::Text("Hi".into()),
+                // Text that looks like JSON is still text: only 0xff marks a delta piece.
+                Opened::Text("{\"delta\":{}}".into()),
+                Opened::Delta(finish.as_object().unwrap().clone()),
+            ]
+        );
+        assert!(opener.done);
+    }
+
+    #[test]
+    fn a_marked_piece_that_is_not_a_delta_object_breaks_the_stream() {
+        for bad in [&b"\xffnot json"[..], b"\xff[1]", b"\xff{\"delta\":1}"] {
+            assert!(read_piece(bad.to_vec()).is_err(), "{bad:?}");
+        }
+        assert!(read_piece(b"\xfe".to_vec()).is_err(), "not UTF-8 either");
+    }
+
+    #[test]
+    fn opens_the_shared_delta_stream_vector() {
+        // The box's own bytes (box protocol v1.2, vector e2e_stream_delta).
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../vectors/box_protocol_v1.json")).unwrap();
+        let v = &vectors["e2e_stream_delta"];
+        let shared = hex::decode(v["shared_secret_hex"].as_str().unwrap()).unwrap();
+        let pieces = v["pieces"].as_array().unwrap();
+        let ct = STANDARD
+            .decode(pieces[0]["e2e_init"].as_str().unwrap())
+            .unwrap();
+        let c = cipher(&shared, &ct, STREAM_INFO);
+        let mut opened = vec![];
+        for (n, piece) in pieces[1..].iter().enumerate() {
+            let raw = b64(piece.get("e2e")).unwrap();
+            let (nonce, body) = raw.split_at(NONCE_BYTES);
+            assert_eq!(nonce[4..], (n as u64).to_be_bytes());
+            let plain = open(&c, nonce, body).unwrap();
+            assert_eq!(
+                hex::encode(&plain),
+                v["plaintexts_hex"][n].as_str().unwrap()
+            );
+            opened.push(read_piece(plain).unwrap());
+        }
+        assert_eq!(opened.pop(), Some(Opened::Text(DONE.into())));
+        let want: Vec<Opened> = v["opened"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| match o {
+                Value::String(t) => Opened::Text(t.clone()),
+                Value::Object(m) => Opened::Delta(m.clone()),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(opened, want);
     }
 
     #[test]
