@@ -171,9 +171,9 @@ docker build --platform linux/amd64 -t trishool-proxy .
 
 ## Security
 
-Found a security problem? Please do not open a public issue. Email support@trishool.ai with
-"Security" in the subject.
+Found a security problem? Please do not open a public issue. Report it privately through
+GitHub: see [SECURITY.md](SECURITY.md).
 
 ## License
 
-Apache-2.0.
+MIT. See [LICENSE](LICENSE).
