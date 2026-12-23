@@ -179,7 +179,7 @@ answer, a salt, a key or a token. Nothing per request is written to disk in rese
 | `TRISHOOL_RESELLER=1` | Reseller mode, as `serve --reseller` (see "Run it as a reseller") |
 | `TRISHOOL_PROXY_HOME` | One folder for config and data |
 | `TRISHOOL_SECRETS=file` | Owner-only file instead of the keychain |
-| `TRISHOOL_GATEWAY` | Gateway URL (default production, `https://api.trishool.ai`; dev is `https://api-dev.trishool.ai`) |
+| `TRISHOOL_GATEWAY` | Gateway URL (default `https://api.trishool.ai`) |
 | `TRISHOOL_PORT`, `TRISHOOL_LISTEN` | Local API port and bind address |
 | `TRISHOOL_ALLOW_NETWORK_ACCESS=1` | Allow a non-loopback bind |
 | `TRISHOOL_CLIENT_HOSTS` | Extra `Host` values, comma-separated |

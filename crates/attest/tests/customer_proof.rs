@@ -463,7 +463,7 @@ async fn hex_is_compared_without_case_or_0x() {
 
 #[tokio::test]
 async fn a_box_reporting_out_of_date_firmware_is_not_refused() {
-    // The proxy only proxies (VarKrishin, 13 Dec 2026): firmware status is the platform's verify
+    // The proxy only proxies: firmware status is the platform's verify
     // page's to judge, never a reason for the proxy to refuse a box.
     for status in ["OutOfDate", "OutOfDateConfigurationNeeded", "Revoked"] {
         let mut case = Case::new();

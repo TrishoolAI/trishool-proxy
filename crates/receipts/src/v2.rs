@@ -325,7 +325,7 @@ fn quote_step(a: &Attested, served: &Map<String, Value>) -> Outcome {
             "The box's TDX quote says debug mode is on.".into(),
         );
     }
-    // Intel firmware is information, never a failure (VarKrishin, 22 Dec, "align receipts too"):
+    // Intel firmware is information, never a failure:
     // the status is noted, as the platform's check and trishool-verify print it.
     let Some(tcb) = a.tcb_status.as_deref() else {
         return (

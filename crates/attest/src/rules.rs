@@ -110,7 +110,7 @@ fn is_true(value: Option<&Value>) -> bool {
 /// The CPU rules: dstack-verifier proved the quote, event log and OS image; a TDX host; for this
 /// binding; keys from our KMS, or another KMS with the platform's card for exactly what was
 /// measured; any optional pins. Firmware (TCB) status is logged, never judged: the platform's
-/// verify page states it (VarKrishin, 13 Dec 2026: the proxy only proxies).
+/// verify page states it (the proxy only proxies).
 pub(crate) fn check_cpu(
     answer: &Value,
     report: &[u8; 32],
@@ -534,9 +534,8 @@ mod tests {
         assert!(!gpu_passed(&json!("success")));
     }
 
-    const REAL_ATTESTATION: &str =
-        include_str!("../tests/fixtures/gcp-tdx-h100-6dec.attestation.hex");
-    const REAL_REPORT: &str = include_str!("../tests/fixtures/gcp-tdx-h100-6dec.report_data.hex");
+    const REAL_ATTESTATION: &str = include_str!("../tests/fixtures/tdx-gpu-6dec.attestation.hex");
+    const REAL_REPORT: &str = include_str!("../tests/fixtures/tdx-gpu-6dec.report_data.hex");
 
     fn real_report() -> [u8; 32] {
         hex::decode(REAL_REPORT.trim())
@@ -607,14 +606,11 @@ mod tests {
         check_quote(&real_with_attributes(0x10), &real_report()).expect("not debug");
     }
 
-    // VarKrishin's Phala CPU box 01a26a6d, 12 Dec 2026: its public evidence record on api-dev
-    // (attestation d6a5667b…). dstack-0.6.6, Phala bare-metal TDX, no GPU.
-    const PHALA_ATTESTATION: &str =
-        include_str!("../tests/fixtures/phala-tdx-cpu-12dec.attestation.hex");
-    const PHALA_REPORT: &str =
-        include_str!("../tests/fixtures/phala-tdx-cpu-12dec.report_data.hex");
-    const PHALA_VERIFIER: &str =
-        include_str!("../tests/fixtures/phala-tdx-cpu-12dec.verifier.json");
+    // A CPU-only TDX box, 12 Dec 2026: its public evidence record. dstack-0.6.6, bare-metal TDX,
+    // no GPU.
+    const PHALA_ATTESTATION: &str = include_str!("../tests/fixtures/tdx-cpu-12dec.attestation.hex");
+    const PHALA_REPORT: &str = include_str!("../tests/fixtures/tdx-cpu-12dec.report_data.hex");
+    const PHALA_VERIFIER: &str = include_str!("../tests/fixtures/tdx-cpu-12dec.verifier.json");
 
     fn phala_report() -> [u8; 32] {
         hex::decode(PHALA_REPORT.trim())

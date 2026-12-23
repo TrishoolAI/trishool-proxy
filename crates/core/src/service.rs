@@ -65,7 +65,7 @@ pub struct Verification {
 }
 
 /// One request's receipt panel: the receipt as the box signed it. The app doesn't check it: the
-/// Trishool website does, or the customer reading it (VarKrishin, 12 Dec 2026).
+/// Trishool website does, or the customer reading it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReceiptView {
     pub record: UsageRecord,
@@ -276,7 +276,7 @@ fn verification_from(p: &ProvenBox) -> Verification {
         .map(str::to_owned)
         .unwrap_or_else(|| fact("app_id"));
     let key_fp = hex::encode(Sha256::digest(p.e2e_key.as_bytes()));
-    // No hardware or firmware line (VarKrishin, 12 and 13 Dec 2026): what the box is made of and
+    // No hardware or firmware line: what the box is made of and
     // its firmware are the platform's verify page's to state; this app checks only that its
     // sealing key belongs to a proven box.
     let mut details = Vec::new();
@@ -1233,7 +1233,7 @@ mod tests {
         }
     }
 
-    // VarKrishin, 12 Dec 2026: the proxy shows no hardware line. It checks only that the key it
+    // The proxy shows no hardware line. It checks only that the key it
     // seals to belongs to a proven box; hardware facts are for the platform's verify page.
     #[test]
     fn a_tee_box_view_states_no_hardware() {
@@ -1276,7 +1276,7 @@ mod tests {
         }
     }
 
-    // The proxy only proxies (VarKrishin, 13 Dec 2026): it never states or judges firmware.
+    // The proxy only proxies: it never states or judges firmware.
     #[test]
     fn the_panel_has_no_firmware_row_or_check() {
         let mut p = tee_box("dstack-tdx", 0);
