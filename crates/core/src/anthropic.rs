@@ -1,8 +1,10 @@
 //! Anthropic Messages API on top of sealed chat completions, so Claude Code can use the proxy.
 //!
 //! Requests are turned into an OpenAI chat body (system, text, images, tool use and tool
-//! results); answers are turned back into a Messages response. Sealed streams carry text only,
-//! so a request with tools is sent whole and its answer replayed as a Messages event stream.
+//! results); answers are turned back into a Messages response. A box older than v1.2 streams
+//! text only, so a request with tools is sent whole and its answer replayed as a Messages event
+//! stream. The model's reasoning is not mapped to thinking blocks: a Messages thinking block
+//! carries a signature only Anthropic can make, so this route gives the answer text only.
 
 use axum::body::{Body, Bytes};
 use axum::http::{StatusCode, header};
@@ -288,11 +290,26 @@ pub fn stream_response(
             &json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
         ),
     ]);
-    let body = pieces.map(|piece| match piece {
-        Piece::Text(t) => vec![event("content_block_delta", &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}))],
-        Piece::Usage(u) => vec![
+    let text_delta = |t: &str| {
+        event(
+            "content_block_delta",
+            &json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}),
+        )
+    };
+    let body = pieces.map(move |piece| match piece {
+        Piece::Text(t) => vec![text_delta(&t)],
+        // Only the text of a v1.2 delta: reasoning has no unsigned Messages form, and a request
+        // with tools never streams from the box.
+        Piece::Delta(d) => d
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(text_delta)
+            .into_iter()
+            .collect(),
+        Piece::Usage(u, finish) => vec![
             event("content_block_stop", &json!({"type": "content_block_stop", "index": 0})),
-            event("message_delta", &json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+            event("message_delta", &json!({"type": "message_delta", "delta": {"stop_reason": if finish.as_deref() == Some("length") { "max_tokens" } else { "end_turn" }, "stop_sequence": null},
                 "usage": {"input_tokens": u.get("prompt_tokens").cloned().unwrap_or(json!(0)), "output_tokens": u.get("completion_tokens").cloned().unwrap_or(json!(0))}})),
             event("message_stop", &json!({"type": "message_stop"})),
         ],

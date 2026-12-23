@@ -105,6 +105,9 @@ struct Gw {
     no_receipt_id: AtomicBool,
     /// The signed receipt names another answer than the one sent: its hashes check fails.
     receipt_for_other_answer: AtomicBool,
+    /// The box speaks box protocol v1.2: asked, it streams delta pieces (reasoning, a tool call,
+    /// the finish), and a whole answer carries its reasoning. Off: an older box, text only.
+    delta_box: AtomicBool,
     /// The stream breaks: a `failed` line with this code after the first piece.
     stream_fails_with: Mutex<Option<String>>,
     /// `/v1/e2e/route` waits this long before it answers (a gateway that accepts and goes silent).
@@ -441,18 +444,33 @@ async fn gw_chat_answer(gw: &Arc<Gw>, h: HeaderMap, body: Bytes) -> Response {
     };
     let opened: Value = serde_json::from_slice(&plaintext).unwrap();
     let stream = opened["stream"] == json!(true);
+    let delta_box = gw.delta_box.load(Ordering::SeqCst);
+    let deltas = delta_box && opened["e2e_delta"] == json!(true);
     lock(&gw.opened).push(opened);
     let usage = json!({"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14});
     let events = if stream {
-        let mut events =
-            TestBox::seal_stream(&plaintext, &["Hello from ", "the sealed box"]).unwrap();
+        let pieces: Vec<Vec<u8>> = if deltas {
+            vec![
+                TestBox::delta_piece(&json!({"delta": {"reasoning_content": "Thinking."}})),
+                b"Hello from ".to_vec(),
+                TestBox::delta_piece(&json!({"delta": {"content": "the sealed box"}})),
+                TestBox::delta_piece(&json!({"delta": {"tool_calls": [tool_call()]}})),
+                TestBox::delta_piece(&json!({"delta": {}, "finish_reason": "tool_calls"})),
+            ]
+        } else {
+            vec![b"Hello from ".to_vec(), b"the sealed box".to_vec()]
+        };
+        let mut events = TestBox::seal_stream_raw(&plaintext, &pieces).unwrap();
         let done = events.pop().unwrap();
         events.push(json!({"usage": usage}));
         events.push(done);
         events
     } else {
-        let answer = json!({"id": "x", "object": "chat.completion", "choices": [{"index": 0,
+        let mut answer = json!({"id": "x", "object": "chat.completion", "choices": [{"index": 0,
             "message": {"role": "assistant", "content": ANSWER}, "finish_reason": "stop"}], "usage": usage});
+        if delta_box {
+            answer["choices"][0]["message"]["reasoning_content"] = json!("Thinking.");
+        }
         vec![TestBox::seal_answer(&plaintext, &answer).unwrap()]
     };
     let mut out = String::new();
@@ -1043,7 +1061,8 @@ async fn turning_on_is_not_tied_to_any_model_or_box() {
 
 #[tokio::test]
 async fn a_streamed_answer_opens_piece_by_piece() {
-    let (_gw, url) = gateway().await;
+    // An older box drops the delta ask it can't read and streams text: it still opens.
+    let (gw, url) = gateway().await;
     let p = protected(&url, |_| {}).await;
     let r = p.chat(true).await;
     assert_eq!(r.status(), 200);
@@ -1051,7 +1070,103 @@ async fn a_streamed_answer_opens_piece_by_piece() {
     assert!(text.contains("\"content\":\"Hello from \""), "{text}");
     assert!(text.contains("\"content\":\"the sealed box\""));
     assert!(text.contains("\"total_tokens\":14"));
+    assert!(text.contains("\"finish_reason\":\"stop\""), "{text}");
     assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    assert_eq!(
+        lock(&gw.opened)[0]["e2e_delta"],
+        json!(true),
+        "a stream asks for deltas"
+    );
+}
+
+fn tool_call() -> Value {
+    json!({"index": 0, "id": "call_1", "type": "function",
+        "function": {"name": "get_time", "arguments": "{}"}})
+}
+
+/// The `data:` objects of an OpenAI SSE answer, `[DONE]` left out.
+fn sse_objects(text: &str) -> Vec<Value> {
+    text.split("\n\n")
+        .filter_map(|e| e.strip_prefix("data: "))
+        .filter(|d| *d != "[DONE]")
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_v1_2_stream_carries_reasoning_tool_calls_and_the_finish() {
+    let (gw, url) = gateway().await;
+    gw.delta_box.store(true, Ordering::SeqCst);
+    let p = protected(&url, |_| {}).await;
+
+    let r = p.chat(true).await;
+
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    let deltas: Vec<Value> = sse_objects(&text)
+        .iter()
+        .filter_map(|o| o.pointer("/choices/0").cloned())
+        .collect();
+    let only = |c: &Value| c["delta"].clone();
+    assert_eq!(
+        deltas.iter().map(only).collect::<Vec<_>>(),
+        [
+            json!({"reasoning_content": "Thinking."}),
+            json!({"content": "Hello from "}),
+            json!({"content": "the sealed box"}),
+            json!({"tool_calls": [tool_call()]}),
+            json!({}),
+        ]
+    );
+    let finishes: Vec<_> = deltas.iter().map(|c| c["finish_reason"].clone()).collect();
+    assert_eq!(
+        finishes[..4],
+        [Value::Null, Value::Null, Value::Null, Value::Null]
+    );
+    assert_eq!(
+        finishes[4], "tool_calls",
+        "the box's own finish, not a made-up stop"
+    );
+    assert!(text.contains("\"total_tokens\":14"), "{text}");
+}
+
+#[tokio::test]
+async fn a_whole_answer_passes_its_reasoning_through_and_asks_for_no_deltas() {
+    let (gw, url) = gateway().await;
+    gw.delta_box.store(true, Ordering::SeqCst);
+    let p = protected(&url, |_| {}).await;
+
+    let body: Value = p.chat(false).await.json().await.unwrap();
+
+    assert_eq!(body["choices"][0]["message"]["content"], ANSWER);
+    assert_eq!(
+        body["choices"][0]["message"]["reasoning_content"],
+        "Thinking."
+    );
+    assert!(
+        lock(&gw.opened)[0].get("e2e_delta").is_none(),
+        "whole answers unchanged"
+    );
+}
+
+#[tokio::test]
+async fn the_messages_route_streams_the_text_of_a_v1_2_stream_only() {
+    let (gw, url) = gateway().await;
+    gw.delta_box.store(true, Ordering::SeqCst);
+    let p = protected(&url, |_| {}).await;
+
+    let text = anthropic_call(&p, true).await.text().await.unwrap();
+
+    assert!(text.contains("\"text\":\"Hello from \""), "{text}");
+    assert!(text.contains("\"text\":\"the sealed box\""), "{text}");
+    assert!(
+        !text.contains("Thinking."),
+        "no unsigned thinking blocks: {text}"
+    );
+    assert!(text.contains("event: message_stop"), "{text}");
+    let whole: Value = anthropic_call(&p, false).await.json().await.unwrap();
+    assert_eq!(whole["content"], json!([{"type": "text", "text": ANSWER}]));
 }
 
 // ---------------------------------------------------------------- receipts pass through

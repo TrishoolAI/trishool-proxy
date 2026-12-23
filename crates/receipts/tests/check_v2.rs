@@ -172,6 +172,24 @@ fn pasted_bytes_that_match_pass_the_hash_check() {
 }
 
 #[test]
+fn an_answer_with_reasoning_still_matches_its_receipt() {
+    // A sealed answer now carries the model's reasoning (box protocol v1.2); the receipt's
+    // answer hash covers the text and tool calls only, so it still matches.
+    let mut with_reasoning = answer();
+    with_reasoning["choices"][0]["message"]["reasoning_content"] = json!("Think first.");
+    with_reasoning["choices"][0]["message"]["reasoning"] = json!("Think first.");
+    let mine = Mine {
+        request_body: Some(BODY.into()),
+        answer: Some(with_reasoning),
+        request_blob: None,
+    };
+    assert_eq!(
+        status(&check(&honest(), &attested(), &release(), mine), "hashes"),
+        "passed"
+    );
+}
+
+#[test]
 fn pasted_bytes_that_differ_fail_the_hash_check() {
     let mines = [
         Mine {
