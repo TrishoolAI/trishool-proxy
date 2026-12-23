@@ -525,7 +525,7 @@ fn a_box_proof_that_falls_short_fails_its_check() {
     }
 }
 
-// VarKrishin, 22 Dec ("align receipts too"): Intel firmware is information. A valid quote with debug
+// Intel firmware is information. A valid quote with debug
 // off passes whatever its TCB status, and the detail names it, as the platform's check does.
 #[test]
 fn firmware_status_is_noted_never_a_failure() {
@@ -970,7 +970,7 @@ fn n64_a_passed_self_report_says_self_reported_never_nras() {
     assert_eq!(status, "passed");
     assert_eq!(detail, format!("1\u{d7} H100, {SELF_REPORT_LABEL}."));
     assert!(!detail.contains("NRAS"), "{detail}");
-    // VarKrishin, 12 Dec: an operator box's GPUs are "operator-attested", never "self-reported".
+    // An operator box's GPUs are "operator-attested", never "self-reported".
     assert!(!detail.contains("self-report"), "{detail}");
 }
 

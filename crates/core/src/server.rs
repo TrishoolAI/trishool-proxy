@@ -524,7 +524,7 @@ fn lines(response: reqwest::Response, idle: Duration) -> impl Stream<Item = Resu
 
 /// A whole (non-stream) answer: exactly one sealed event, opened. The box's receipt comes back
 /// unchanged in `trishool_receipt`: receipts are checked on the Trishool website or by the
-/// customer, never here (VarKrishin, 12 Dec 2026).
+/// customer, never here.
 async fn whole(
     state: &AppState,
     started: &Started,

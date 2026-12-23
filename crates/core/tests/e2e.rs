@@ -943,8 +943,8 @@ async fn refused_with(r: reqwest::Response, status: u16, code: &str) -> String {
 
 // ---------------------------------------------------------------- the sealed path
 
-// VarKrishin's next Phala CPU run (12 Dec 2026): a dstack-tdx box with no GPU is proven, the
-// request is sealed to its key, and the answer opens here. The gateway carries sealed bytes only.
+// A CPU-only dstack-tdx box (no GPU) is proven, the request is sealed to its key, and the answer
+// opens here. The gateway carries sealed bytes only.
 #[tokio::test]
 async fn a_phala_cpu_box_is_proven_sealed_to_and_its_answer_opens_here() {
     let (gw, url) = gateway().await;
@@ -1056,7 +1056,7 @@ async fn a_streamed_answer_opens_piece_by_piece() {
 
 // ---------------------------------------------------------------- receipts pass through
 
-// VarKrishin, 12 Dec 2026: the proxy does none of the receipt checking. Receipts are verified on
+// The proxy does none of the receipt checking. Receipts are verified on
 // the Trishool website, or by the customer reading the returned JSON. The proxy passes the
 // receipt and its id through unchanged, holds nothing back and judges nothing.
 
@@ -2483,7 +2483,7 @@ async fn probe_passes_only_when_a_box_is_proven() {
     assert!(lock(&gw.sends).is_empty());
 }
 
-// Encrypted or refuse (VarKrishin, 12 Dec 2026): once protection is turned off, a request is
+// Encrypted or refuse: once protection is turned off, a request is
 // refused and nothing reaches the gateway, sealed or plain.
 #[tokio::test]
 async fn after_stop_a_request_is_refused_and_nothing_is_sent() {
@@ -2623,7 +2623,7 @@ async fn a_box_on_our_kms_never_fetches_a_card() {
 }
 
 // ---------------------------------------------------------------- proof once per box: simulations
-// (VarKrishin, 13 Dec) Each scenario runs for every box kind: a GPU TEE box, a CPU TEE box
+// Each scenario runs for every box kind: a GPU TEE box, a CPU TEE box
 // (Phala-style dstack-tdx, no GPU) and an operator-attested box (no TEE, operator card).
 
 #[derive(Clone, Copy, Debug)]
@@ -2860,7 +2860,7 @@ async fn sim_the_cached_path_adds_microseconds() {
 
 #[tokio::test]
 async fn sim_a_lone_box_that_refuses_is_sent_to_once_not_again_in_a_retry_round() {
-    // G35 (13 Dec, dev H100): the only box timed out and the gateway answered 409 with no other
+    // The only box timed out and the gateway answered 409 with no other
     // box; the retry round sent the same request to it again, a second 20 s wait and a second
     // failure counted against the box.
     for kind in KINDS {
@@ -4017,7 +4017,7 @@ async fn scen_g_a_429_from_the_gateway_is_passed_through() {
 }
 
 // ---------------------------------------------------------------- testing mode: enforcement off
-// TRISHOOL_PROOF_ENFORCE=off (VarKrishin, 22 Dec): every check still runs ("waiver = log, not
+// TRISHOOL_PROOF_ENFORCE=off: every check still runs ("waiver = log, not
 // skip"); a box that fails its proof is logged and sent to anyway, the answer says so.
 
 async fn enforcement(gw_url: &str, tweak: impl FnOnce(&mut Settings), value: &str) -> Proxy {

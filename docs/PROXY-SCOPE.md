@@ -48,7 +48,7 @@ things a customer must do themselves to keep a prompt private, and nothing else.
 - **Rate-limit.** The gateway does that.
 - **Judge or state hardware or firmware.** It shows no hardware or firmware line and never
   refuses a box for its firmware (TCB) status; the platform's verify page states those. The
-  proxy only proxies (VarKrishin, 12 and 13 Dec 2026).
+  proxy only proxies.
 - **Do TLS.** It listens on loopback, plain HTTP. It embeds no certificates and makes no
   self-signed ones. The connection to the gateway uses the gateway's normal HTTPS; a verifier on another
   machine is reached over HTTPS pinned to its key.
@@ -56,7 +56,6 @@ things a customer must do themselves to keep a prompt private, and nothing else.
 ## Decided: the fallback
 
 > If the proof check ever becomes a hassle, fall back to trusting the API, as Chutes does.
-> Decided by VarKrishin, 13 Dec 2026.
 
 This is settled. Don't reopen it. If keeping the proof check costs more than it gives, the
 proxy stops checking proofs and trusts the Trishool API.
