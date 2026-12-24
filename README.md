@@ -19,11 +19,15 @@ nothing is sent: there is no fallback to plain requests.
 **Who it is for:** integrators and resellers who call Trishool from their own servers, and
 developers who want sealed requests from their own tools.
 
-Full docs: https://trishool.ai/docs/providers
+Full guide: https://trishool.ai/docs/providers/send-requests
+
+In this README: [Quick start](#quick-start-docker), [Call it](#call-it), [Settings](#settings),
+[Reseller mode](#reseller-mode), [What it checks](#what-it-checks), [Errors](#errors).
 
 ## Quick start (Docker)
 
-You need a Trishool API key in a file.
+You need Docker and a Trishool API key ([get one](https://trishool.ai/docs/providers/get-access)). Three steps: put the
+key in a file, run the proxy, check it is protected.
 
 ```bash
 install -m 600 /dev/null trishool-key && printf '%s' "$YOUR_KEY" > trishool-key
@@ -42,8 +46,12 @@ docker exec trishool-proxy trishool-proxy status   # exit 0 = protected
 - **Pin the image by digest**, never a moving tag: the digest is the exact proxy you reviewed. The digest above is linux/amd64, built from commit 3288fcb.
 - Publish the port with the **same number inside and out**: the proxy checks the `Host` header,
   port included.
-- The image is `linux/amd64`.
-- Your servers send the local token as `Authorization: Bearer <token>` (or `x-api-key`).
+- The key file must be owned by uid 10001 and `chmod 600`, or the proxy stops at start-up. On
+  Docker Desktop for Mac the owner does not carry into the container: put the key in a named
+  Docker volume owned by 10001 and mount that at `/run/secrets` instead.
+- `TRISHOOL_LOCAL_TOKEN` is a secret you choose. Your servers send it as
+  `Authorization: Bearer <token>` (or `x-api-key`). Your servers never hold your Trishool key:
+  it stays inside the proxy.
 
 ## Call it
 
@@ -70,7 +78,12 @@ answer = client.messages.create(
 ```
 
 Routes: `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, and
-`/health` (no token). Streaming works on both APIs.
+`/health` (no token).
+
+- **Stream long answers.** Streaming works on both APIs (`stream=True`). An answer that is not
+  streamed arrives only when it is finished, so a long one can hit a timeout on the way.
+- **Keep the receipt id.** Every answer carries `x-receipt-id`. Store it with the request in your
+  logs, and you can check that answer at any time ([Receipts](https://trishool.ai/docs/providers/receipts)).
 
 ## Settings
 
@@ -151,7 +164,7 @@ Errors are JSON `{"error": {"code", "message"}}` (Anthropic's shape on `/v1/mess
 | 503 | `dstack_verifier_unavailable`, `nras_unavailable`, `release_list_unavailable` | a checker is unreachable; boxes already proven keep serving |
 
 The API's own 4xx errors (for example `402 insufficient_credits`) and rate-limit headers pass
-through unchanged.
+through unchanged. Every code, what it means and whether to retry: [Error codes](https://trishool.ai/docs/providers/error-codes).
 
 ## Other ways to run it
 
