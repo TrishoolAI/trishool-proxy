@@ -41,8 +41,6 @@ use crate::service::Inner;
 use crate::types::{Protection, UsageRecord};
 use crate::usage::now_ms;
 
-/// Clients that omit `max_tokens` get this (the box needs it to hold credit).
-pub const DEFAULT_MAX_TOKENS: i64 = 4096;
 const BODY_LIMIT: usize = 32 * 1024 * 1024;
 
 pub type AppState = Arc<Inner>;
@@ -332,7 +330,7 @@ pub enum Piece {
 /// The gateway's receipt id header, passed through to the client on every answer.
 pub const RECEIPT_ID_HEADER: &str = "x-receipt-id";
 /// SHA-256 (hex) of the exact JSON this proxy sealed: the receipt's `req_sha256`. The proxy adds
-/// fields before sealing (its response key, `max_tokens`, cache salt, hint key), so the client's
+/// fields before sealing (its response key, cache salt, hint key), so the client's
 /// own body never hashes to it; this lets a receipt's request hash be matched without keeping or
 /// showing the sealed bytes (they hold the hint key).
 pub const REQUEST_SHA_HEADER: &str = "x-trishool-request-sha256";
@@ -457,7 +455,8 @@ fn request_id() -> String {
     format!("req-{}", hex::encode(raw))
 }
 
-/// Prepares and sends a chat body: defaults, cache salt, hint, route, proof, seal.
+/// Prepares and sends a chat body: cache salt, hint, route, proof, seal. The client's fields
+/// pass through unchanged; a missing max_tokens is left for the gateway's default.
 async fn send_chat(
     state: &Inner,
     engine: &Arc<Engine>,
@@ -467,9 +466,6 @@ async fn send_chat(
 ) -> Result<engine::Sent, ProxyError> {
     if !body.get("model").is_some_and(Value::is_string) {
         return Err(ProxyError::new(400, "invalid_request:model"));
-    }
-    if body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_none() {
-        body.insert("max_tokens".into(), json!(DEFAULT_MAX_TOKENS));
     }
     // A stream asks the box for delta pieces (v1.2: reasoning and tool calls, not just text).
     // A box older than v1.2 drops the unknown field and sends text pieces, which still open.

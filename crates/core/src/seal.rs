@@ -141,7 +141,8 @@ impl ResponseKey {
 #[derive(Debug)]
 pub struct SealedRequest {
     pub blob: Vec<u8>,
-    /// `{model, max_tokens, body_bytes, stream, path}`: what the hub needs, in clear.
+    /// `{model, max_tokens, body_bytes, stream, path}`: what the hub needs, in clear. No
+    /// `max_tokens` when the client set none: the gateway sets its default.
     pub headers: Value,
     /// The exact JSON bytes sealed (before gzip), for the receipt's request hash.
     pub plaintext: Vec<u8>,
@@ -302,13 +303,16 @@ pub fn seal_with(
     encaps_m: [u8; 32],
     nonce: [u8; NONCE_BYTES],
 ) -> Result<SealedRequest, SealedError> {
-    let max_tokens = body
+    let limit = body
         .get("max_tokens")
-        .or_else(|| body.get("max_completion_tokens"))
-        .and_then(Value::as_i64);
-    let (Some(model), Some(max_tokens)) = (body.get("model").and_then(Value::as_str), max_tokens)
+        .or_else(|| body.get("max_completion_tokens"));
+    let max_tokens = limit.map(Value::as_i64);
+    let (Some(model), None | Some(Some(_))) =
+        (body.get("model").and_then(Value::as_str), max_tokens)
     else {
-        return Err(err("a sealed body needs model and max_tokens"));
+        return Err(err(
+            "a sealed body needs a model, and max_tokens (if set) must be a whole number",
+        ));
     };
     let plain = plaintext(body, &response.public_bytes(), cache_salt);
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
@@ -324,13 +328,16 @@ pub fn seal_with(
     blob.extend_from_slice(&ct);
     blob.extend_from_slice(&nonce);
     blob.extend_from_slice(&sealed);
-    let headers = serde_json::json!({
+    // The client's own limit, or none: the gateway then picks the default (the proxy adds none).
+    let mut headers = serde_json::json!({
         "model": model,
-        "max_tokens": max_tokens,
         "body_bytes": plain.len(),
         "stream": body.get("stream") == Some(&Value::Bool(true)),
         "path": PATH,
     });
+    if let Some(Some(max_tokens)) = max_tokens {
+        headers["max_tokens"] = Value::from(max_tokens);
+    }
     Ok(SealedRequest {
         blob,
         headers,
@@ -615,10 +622,26 @@ mod tests {
     }
 
     #[test]
-    fn refuses_body_without_max_tokens() {
+    fn body_without_max_tokens_is_sealed_as_it_is_with_no_limit_in_the_headers() {
         let test = TestBox::from_seed(seed("box"));
         let mut b = body();
         b.remove("max_tokens");
+
+        let sealed = seal_request(&test.e2e_key(), &b).unwrap();
+
+        assert!(sealed.headers.get("max_tokens").is_none());
+        assert!(
+            !String::from_utf8(sealed.plaintext)
+                .unwrap()
+                .contains("max_tokens")
+        );
+    }
+
+    #[test]
+    fn refuses_max_tokens_that_is_not_a_whole_number() {
+        let test = TestBox::from_seed(seed("box"));
+        let mut b = body();
+        b.insert("max_tokens".into(), json!("lots"));
         assert!(seal_request(&test.e2e_key(), &b).is_err());
     }
 }
