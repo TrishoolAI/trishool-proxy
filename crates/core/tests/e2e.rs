@@ -1017,7 +1017,8 @@ async fn a_request_is_sealed_to_the_proven_box_and_the_answer_opens_here() {
 
     // The box read the prompt; the gateway only ever carried sealed bytes.
     assert_eq!(lock(&gw.opened)[0]["messages"][0]["content"], PROMPT);
-    assert_eq!(lock(&gw.opened)[0]["max_tokens"], 4096);
+    // The client set no max_tokens, so none is added: the gateway picks the default.
+    assert!(lock(&gw.opened)[0].get("max_tokens").is_none());
     assert!(
         lock(&gw.carried)
             .iter()
