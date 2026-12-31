@@ -7,14 +7,14 @@
 //! |---|---|
 //! | Route reuse | 3 s per (model, hint, conversation) |
 //! | Proof reuse | until the card's `not_after` − 60 s; one proof per box in flight, shared |
-//! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend on a fresh route, once per changed box, at most 3 resends (all sends stay under the 100 s cap) |
+//! | Re-prove only when | the box changed: `e2e_open_failed` (new key) or `e2e_model_mismatch` (moved model); then resend on a fresh route, once per changed box, at most 3 resends (all sends stay under the 200 s cap) |
 //! | Next box | on `sealed_box_unavailable`: next on the list or the 409's `X-Trishool-Route`; on a refused proof (`box_proof_refused:*`, nothing sealed): next on the list; ≤ 3 boxes |
 //! | Release | a TEE box's compose must be on the published list (`/v1/public/attestations`, read ≤ once a minute), not retired, same MRTD/RTMR0..2 as published (from the verified quote); checked at proof and on each kept-proof use |
 //! | Refused box | a box that failed its proof is skipped in route order for 30 s (`REFUSED_FOR`), then proved again; outages, box-trust passing over and testing mode are never remembered |
 //! | Checker down | `dstack_verifier_unavailable` / `nras_unavailable`: 503, retried once, kept proofs untouched |
 //! | Retry | once, on a fresh route, for 409/502/503/504 and `route_token_refused`; 1 s first on `no_capacity` |
 //! | Route token | sent as `X-Trishool-Route-Token`; renewed first if older than 6 s (it lives 10 s) |
-//! | Overall cap | 100 s |
+//! | Overall cap | 200 s (the gateway gives a slow upload 180 s) |
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -43,7 +43,7 @@ pub const BOX_TRIES: usize = 3;
 pub const ROUTE_TTL: Duration = Duration::from_secs(3);
 /// Kept routes beyond which the expired ones are dropped on the next insert.
 const ROUTES_BEFORE_PRUNE: usize = 1024;
-pub const SEND_DEADLINE: Duration = Duration::from_secs(100);
+pub const SEND_DEADLINE: Duration = Duration::from_secs(200);
 /// One whole route or proof call to the gateway, headers and body. The gateway gives up on a box's
 /// proof after about 20 s (its attest wait, 15 s, plus a 5 s backstop), so this is a backstop for
 /// a gateway that accepts and then goes silent.
@@ -1178,7 +1178,7 @@ impl Engine {
         serde_json::from_slice::<Value>(&body).map_err(|_| refused("invalid"))
     }
 
-    /// Route, prove, seal and send one request, within the 100 s cap and one retry.
+    /// Route, prove, seal and send one request, within the 200 s cap and one retry.
     pub async fn send(
         self: &Arc<Self>,
         body: Map<String, Value>,
