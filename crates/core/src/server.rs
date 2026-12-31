@@ -455,8 +455,27 @@ fn request_id() -> String {
     format!("req-{}", hex::encode(raw))
 }
 
+/// The most output tokens one request may ask for; the gateway lowers a plain request to it.
+const MAX_OUTPUT_TOKENS: i64 = 131_072;
+
+/// Lowers an output limit above the cap to the cap, as the gateway does for a plain request (and
+/// vLLM for its own). Only the proxy can: once sealed, nobody before the box can change it, and
+/// the box refuses it. Agents that always send 262,144 then work.
+fn lower_over_cap(body: &mut Map<String, Value>) {
+    for field in ["max_tokens", "max_completion_tokens"] {
+        if let Some(limit) = body.get_mut(field)
+            && limit
+                .as_f64()
+                .is_some_and(|asked| asked > MAX_OUTPUT_TOKENS as f64)
+        {
+            *limit = Value::from(MAX_OUTPUT_TOKENS);
+        }
+    }
+}
+
 /// Prepares and sends a chat body: cache salt, hint, route, proof, seal. The client's fields
-/// pass through unchanged; a missing max_tokens is left for the gateway's default.
+/// pass through unchanged, except an output limit above the API's cap ([`lower_over_cap`]); a
+/// missing max_tokens is left for the gateway's default.
 async fn send_chat(
     state: &Inner,
     engine: &Arc<Engine>,
@@ -467,6 +486,7 @@ async fn send_chat(
     if !body.get("model").is_some_and(Value::is_string) {
         return Err(ProxyError::new(400, "invalid_request:model"));
     }
+    lower_over_cap(&mut body);
     // A stream asks the box for delta pieces (v1.2: reasoning and tool calls, not just text).
     // A box older than v1.2 drops the unknown field and sends text pieces, which still open.
     if body.get("stream") == Some(&Value::Bool(true)) {
