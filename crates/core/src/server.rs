@@ -916,7 +916,7 @@ mod tests {
         assert!(super::plain("release_list_unavailable").contains("release list"));
     }
 
-    /// The gateway gives a slow upload 180 s (platform #951); the proxy's whole send must
+    /// The gateway gives a slow upload 180 s; the proxy's whole send must
     /// outlast it, and the refusal must name the real limit.
     #[test]
     fn a_sealed_send_outlasts_the_gateways_180_s_upload_limit_and_says_so() {
