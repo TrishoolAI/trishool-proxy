@@ -1880,6 +1880,38 @@ async fn the_local_api_listens_on_this_machine_only_by_default() {
     assert_eq!(refused.code, "client_hosts_needed");
 }
 
+/// An output limit above the API's cap is dropped before sealing, so the gateway sets its
+/// default: the box refuses it, and agents that always send 262,144 give up. One within the cap goes through as sent.
+#[tokio::test]
+async fn an_output_limit_over_the_cap_is_dropped_before_sealing() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+    for (field, asked, sealed) in [
+        ("max_tokens", 262_144, None),
+        ("max_completion_tokens", 262_144, None),
+        ("max_tokens", 131_072, Some(131_072)),
+        ("max_tokens", 64, Some(64)),
+    ] {
+        let mut body = Proxy::chat_body(false);
+        body[field] = json!(asked);
+        let r = p
+            .http
+            .post(format!("{}/v1/chat/completions", p.url))
+            .bearer_auth(&p.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{field} {asked}");
+        let opened = lock(&gw.opened).last().unwrap().clone();
+        assert_eq!(
+            opened.get(field).and_then(Value::as_i64),
+            sealed,
+            "{field} {asked}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn before_protection_every_inference_is_refused() {
     let (gw, url) = gateway().await;
