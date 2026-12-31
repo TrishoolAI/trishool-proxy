@@ -455,26 +455,24 @@ fn request_id() -> String {
     format!("req-{}", hex::encode(raw))
 }
 
-/// The most output tokens one request may ask for; the gateway lowers a plain request to it.
+/// The most output tokens one request may ask for.
 const MAX_OUTPUT_TOKENS: i64 = 131_072;
 
-/// Lowers an output limit above the cap to the cap, as the gateway does for a plain request (and
-/// vLLM for its own). Only the proxy can: once sealed, nobody before the box can change it, and
-/// the box refuses it. Agents that always send 262,144 then work.
-fn lower_over_cap(body: &mut Map<String, Value>) {
+/// Drops an output limit above the cap, so the gateway sets its default, which fits beside the
+/// prompt. Only the proxy can: once sealed, nobody before the box can change the limit, and the
+/// box refuses it. The proxy doesn't know the model's context, so it can't pick a number that
+/// surely fits. Agents that always send 262,144 then work.
+fn drop_over_cap(body: &mut Map<String, Value>) {
     for field in ["max_tokens", "max_completion_tokens"] {
-        if let Some(limit) = body.get_mut(field)
-            && limit
-                .as_f64()
-                .is_some_and(|asked| asked > MAX_OUTPUT_TOKENS as f64)
-        {
-            *limit = Value::from(MAX_OUTPUT_TOKENS);
+        let asked = body.get(field).and_then(Value::as_f64);
+        if asked.is_some_and(|asked| asked > MAX_OUTPUT_TOKENS as f64) {
+            body.remove(field);
         }
     }
 }
 
 /// Prepares and sends a chat body: cache salt, hint, route, proof, seal. The client's fields
-/// pass through unchanged, except an output limit above the API's cap ([`lower_over_cap`]); a
+/// pass through unchanged, except an output limit above the API's cap ([`drop_over_cap`]); a
 /// missing max_tokens is left for the gateway's default.
 async fn send_chat(
     state: &Inner,
@@ -486,7 +484,7 @@ async fn send_chat(
     if !body.get("model").is_some_and(Value::is_string) {
         return Err(ProxyError::new(400, "invalid_request:model"));
     }
-    lower_over_cap(&mut body);
+    drop_over_cap(&mut body);
     // A stream asks the box for delta pieces (v1.2: reasoning and tool calls, not just text).
     // A box older than v1.2 drops the unknown field and sends text pieces, which still open.
     if body.get("stream") == Some(&Value::Bool(true)) {
