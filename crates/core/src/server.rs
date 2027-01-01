@@ -131,6 +131,18 @@ pub fn plain(code: &str) -> String {
         "sealed_box_unavailable" => "The chosen box is gone or full.",
         "route_token_refused" => "The gateway refused the route pass twice. Try again in a moment.",
         "no_capacity" => "Every box for this model is busy. Try again in a moment.",
+        "model_unavailable" => {
+            "No server is running this model right now. Try again in a minute, or pick another model from GET /v1/models."
+        }
+        "temporarily_unavailable" => "Trishool is briefly unavailable. Try again in a moment.",
+        "billing_unavailable" => {
+            "A part of Trishool is briefly unavailable. Try again in a moment."
+        }
+        "upstream_failed" => {
+            "The model's server failed or took too long. Try again; for long answers use stream: true."
+        }
+        "internal_error" => "Something went wrong on Trishool's side. Try again in a moment.",
+        "empty_answer" => "The model returned an empty answer. Try again.",
         "attest_timeout" => "The box took too long to prove itself.",
         "upstream_timeout" => "The Trishool gateway stopped answering.",
         "probe_timeout" => "Checking a box took longer than 60 seconds.",
@@ -914,6 +926,24 @@ mod tests {
         assert!(super::plain("key_refused").contains("API key"));
         assert!(super::plain("dstack_verifier_unavailable").contains("dstack-verifier"));
         assert!(super::plain("release_list_unavailable").contains("release list"));
+    }
+
+    /// The gateway's 5xx refusals keep the proxy's own words, so each code needs some: with no
+    /// server free, a customer read only "The request failed." (dev, 1 Jan 2027).
+    #[test]
+    fn the_gateways_server_side_refusals_say_what_to_do() {
+        for code in [
+            "model_unavailable",
+            "temporarily_unavailable",
+            "billing_unavailable",
+            "upstream_failed",
+            "internal_error",
+            "empty_answer",
+        ] {
+            let words = super::plain(code);
+            assert_ne!(words, "The request failed.", "{code}");
+            assert!(words.contains("ry again"), "{code}: {words}");
+        }
     }
 
     /// The gateway gives a slow upload 180 s; the proxy's whole send must
