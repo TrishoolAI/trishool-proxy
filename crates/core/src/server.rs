@@ -142,7 +142,7 @@ pub fn plain(code: &str) -> String {
             "No non-TEE (operator-attested) box is free for this model, and non-TEE only is on, so nothing was sent."
         }
         "upstream_unreachable" => "The Trishool gateway can't be reached.",
-        "sealed_send_timeout" => "The request took longer than 100 seconds.",
+        "sealed_send_timeout" => "The request took longer than 200 seconds.",
         "box_proof_refused" => "A box failed its proof, so nothing was sent to it.",
         "key_refused" => {
             "The gateway refused this proxy's Trishool API key. Nothing was sent. Put a valid key on the proxy (TRISHOOL_API_KEY or `trishool-proxy login`)."
@@ -914,6 +914,17 @@ mod tests {
         assert!(super::plain("key_refused").contains("API key"));
         assert!(super::plain("dstack_verifier_unavailable").contains("dstack-verifier"));
         assert!(super::plain("release_list_unavailable").contains("release list"));
+    }
+
+    /// The gateway gives a slow upload 180 s; the proxy's whole send must
+    /// outlast it, and the refusal must name the real limit.
+    #[test]
+    fn a_sealed_send_outlasts_the_gateways_180_s_upload_limit_and_says_so() {
+        assert!(crate::engine::SEND_DEADLINE >= std::time::Duration::from_secs(200));
+        assert_eq!(
+            super::plain("sealed_send_timeout"),
+            "The request took longer than 200 seconds."
+        );
     }
 
     use super::*;
