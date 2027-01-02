@@ -1399,6 +1399,41 @@ async fn a_429_passes_retry_after_and_the_rate_limit_headers_through() {
     }
 }
 
+// OpenRouter (2 Jan 2027): an account set to get busy answers as 429 gets `no_capacity` as a 429
+// with Retry-After, not a 503. The proxy retries it once after 1 s, as it does the 503, and then
+// passes the API's own error and Retry-After through; a 429 of any other code is never retried.
+#[tokio::test]
+async fn a_busy_429_is_retried_once_like_the_503_then_passed_through() {
+    // (status, code, sends to the gateway, Retry-After passed on: the fake sends one on a 429)
+    for (status, code, sends, retry_after) in [
+        (429, "no_capacity", 2, Some("7")),
+        (503, "no_capacity", 2, None),
+        (429, "rate_limited", 1, Some("7")),
+    ] {
+        let (gw, url) = gateway().await;
+        gw.rate_limits.store(true, Ordering::SeqCst);
+        *lock(&gw.fail_body) = Some(api_error(
+            code,
+            "every server for this model is busy; try again shortly",
+        ));
+        *lock(&gw.chat_fails) = Some((status, code.to_owned()));
+        let p = protected(&url, |_| {}).await;
+
+        let r = p.chat(false).await;
+
+        let what = format!("{status} {code}");
+        assert_eq!(r.status(), status, "{what}");
+        let passed = r
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_owned());
+        assert_eq!(passed.as_deref(), retry_after, "{what}");
+        assert_eq!(lock(&gw.sends).len(), sends, "{what}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], code, "{what}");
+    }
+}
+
 // ---------------------------------------------------------------- API errors pass through
 
 // Partner E2E R5 (22 Dec 2026): a 402 from the API reached the client as

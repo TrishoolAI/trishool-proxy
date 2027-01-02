@@ -12,7 +12,7 @@
 //! | Release | a TEE box's compose must be on the published list (`/v1/public/attestations`, read ≤ once a minute), not retired, same MRTD/RTMR0..2 as published (from the verified quote); checked at proof and on each kept-proof use |
 //! | Refused box | a box that failed its proof is skipped in route order for 30 s (`REFUSED_FOR`), then proved again; outages, box-trust passing over and testing mode are never remembered |
 //! | Checker down | `dstack_verifier_unavailable` / `nras_unavailable`: 503, retried once, kept proofs untouched |
-//! | Retry | once, on a fresh route, for 409/502/503/504 and `route_token_refused`; 1 s first on `no_capacity` |
+//! | Retry | once, on a fresh route, for 409/502/503/504, `route_token_refused` and `no_capacity` (503 or 429); 1 s first on `no_capacity` |
 //! | Route token | sent as `X-Trishool-Route-Token`; renewed first if older than 6 s (it lives 10 s) |
 //! | Overall cap | 200 s (the gateway gives a slow upload 180 s) |
 
@@ -1248,7 +1248,10 @@ impl Engine {
                 Err(e)
                     if !retried
                         && (matches!(e.status, 409 | 502 | 503 | 504)
-                            || e.code == "route_token_refused") =>
+                            || e.code == "route_token_refused"
+                            // A busy answer as 429 (accounts set to it, for OpenRouter): retried
+                            // like the 503 it replaces.
+                            || e.code == "no_capacity") =>
                 {
                     retried = true;
                     if e.code == "no_capacity" {
