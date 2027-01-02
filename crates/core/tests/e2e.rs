@@ -4587,26 +4587,27 @@ async fn f4_a_remembered_refusal_never_blocks_box_trust_passing_over() {
 }
 
 /// The client's Idempotency-Key reaches the gateway (which refuses a second request with the same
-/// key while the first runs); a key that can't be one is refused before anything is sent.
+/// key while the first runs), whatever its length: a normal request's key has no limit either.
 #[tokio::test]
-async fn an_idempotency_key_reaches_the_gateway_and_a_bad_one_is_refused() {
+async fn an_idempotency_key_reaches_the_gateway_as_a_normal_request_s_does() {
     let (gw, url) = gateway().await;
     let p = protected(&url, |_| {}).await;
-    let sent = |key: &str| {
-        p.http
+    let long = "k".repeat(300);
+
+    for key in ["retry-abc-1", long.as_str()] {
+        let r = p
+            .http
             .post(format!("{}/v1/chat/completions", p.url))
             .bearer_auth(&p.token)
             .header("Idempotency-Key", key)
             .json(&Proxy::chat_body(false))
             .send()
-    };
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "{key}");
+    }
 
-    assert_eq!(sent("retry-abc-1").await.unwrap().status(), 200);
-    let refused = sent(&"k".repeat(300)).await.unwrap();
-
-    assert!(seen_in_clear(&gw).contains("idempotency-key: retry-abc-1"));
-    assert_eq!(refused.status(), 400);
-    let body: Value = refused.json().await.unwrap();
-    assert_eq!(body["error"]["code"], "invalid_idempotency_key");
-    assert_eq!(body["error"]["param"], Value::Null);
+    let seen = seen_in_clear(&gw);
+    assert!(seen.contains("idempotency-key: retry-abc-1"));
+    assert!(seen.contains(&format!("idempotency-key: {long}")));
 }
