@@ -1504,7 +1504,8 @@ async fn the_proxys_own_errors_keep_their_plain_words() {
     assert_eq!(
         body,
         json!({"error": {"code": "key_refused",
-            "message": trishool_proxy_core::server::plain("key_refused")}})
+            "message": trishool_proxy_core::server::plain("key_refused"),
+            "type": "api_error", "param": null}})
     );
 
     // A 5xx, a body not in the API's shape, or a message with control characters: plain words.
@@ -1532,11 +1533,17 @@ async fn the_proxys_own_errors_keep_their_plain_words() {
         *lock(&gw.chat_fails) = Some((status, code.clone()));
         let p = protected(&url, |_| {}).await;
         let r = p.chat(false).await;
+        let kind = if status >= 500 {
+            "api_error"
+        } else {
+            "invalid_request_error"
+        };
         let got: Value = r.json().await.unwrap();
         assert_eq!(
             got,
             json!({"error": {"code": code,
-                "message": trishool_proxy_core::server::plain(&code)}}),
+                "message": trishool_proxy_core::server::plain(&code),
+                "type": kind, "param": null}}),
             "{body}"
         );
     }
@@ -4577,4 +4584,29 @@ async fn f4_a_remembered_refusal_never_blocks_box_trust_passing_over() {
     .await;
     assert_eq!(served_by(&p, &gw, false, "c-1").await, "box-a1");
     assert!(engine_of(&p).remembered_refusals().is_empty());
+}
+
+/// The client's Idempotency-Key reaches the gateway (which refuses a second request with the same
+/// key while the first runs); a key that can't be one is refused before anything is sent.
+#[tokio::test]
+async fn an_idempotency_key_reaches_the_gateway_and_a_bad_one_is_refused() {
+    let (gw, url) = gateway().await;
+    let p = protected(&url, |_| {}).await;
+    let sent = |key: &str| {
+        p.http
+            .post(format!("{}/v1/chat/completions", p.url))
+            .bearer_auth(&p.token)
+            .header("Idempotency-Key", key)
+            .json(&Proxy::chat_body(false))
+            .send()
+    };
+
+    assert_eq!(sent("retry-abc-1").await.unwrap().status(), 200);
+    let refused = sent(&"k".repeat(300)).await.unwrap();
+
+    assert!(seen_in_clear(&gw).contains("idempotency-key: retry-abc-1"));
+    assert_eq!(refused.status(), 400);
+    let body: Value = refused.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "invalid_idempotency_key");
+    assert_eq!(body["error"]["param"], Value::Null);
 }

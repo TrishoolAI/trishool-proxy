@@ -128,6 +128,9 @@ docker run -d --name trishool-proxy --restart unless-stopped \
   check at it.
 - Send `X-Trishool-Cache-Salt: <end user id>` (1 to 128 characters of `A-Z a-z 0-9 . _ : @ + / = -`)
   to keep prompt caching apart between your end users. The id never leaves the proxy.
+- Send `Idempotency-Key: <your id>` (1 to 255 printable ASCII characters) to make a retry safe:
+  the API refuses a second request with the same key while the first is still running
+  (`503 idempotency_in_progress`, `Retry-After: 2`).
 
 ## What it checks
 
@@ -151,7 +154,8 @@ seal to TEE boxes only.
 
 ## Errors
 
-Errors are JSON `{"error": {"code", "message"}}` (Anthropic's shape on `/v1/messages`).
+Errors are JSON `{"error": {"code", "message", "type", "param"}}`, OpenAI's shape (Anthropic's
+shape on `/v1/messages`).
 
 | Status | Code | Meaning |
 |---|---|---|
@@ -159,6 +163,7 @@ Errors are JSON `{"error": {"code", "message"}}` (Anthropic's shape on `/v1/mess
 | 403 | `forbidden_origin` | a browser `Origin` header: browsers are refused |
 | 421 | `forbidden_host` | `Host` is not this machine or a `TRISHOOL_CLIENT_HOSTS` entry |
 | 400 | `invalid_cache_salt` | bad `X-Trishool-Cache-Salt` |
+| 400 | `invalid_idempotency_key` | bad `Idempotency-Key` |
 | 502 | `box_proof_refused:<reason>` | every box offered failed its proof; nothing was sent |
 | 503 | `not_protected`, `key_refused` | not protected yet, or the API refused your key |
 | 503 | `dstack_verifier_unavailable`, `nras_unavailable`, `release_list_unavailable` | a checker is unreachable; boxes already proven keep serving |

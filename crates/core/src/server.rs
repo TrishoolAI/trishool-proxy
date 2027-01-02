@@ -109,11 +109,46 @@ pub fn cache_salt_for(base: &str, end_user: &str) -> String {
 
 pub fn error(status: u16, code: &str) -> Response {
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-    (
-        status,
-        axum::Json(json!({ "error": { "code": code, "message": plain(code) } })),
-    )
-        .into_response()
+    let body = json!({ "error": {
+        "code": code,
+        "message": plain(code),
+        "type": openai_type(status.as_u16()),
+        "param": Value::Null,
+    } });
+    (status, axum::Json(body)).into_response()
+}
+
+/// OpenAI's error `type` for a status, as the gateway names it: SDKs pick their error class by it.
+pub fn openai_type(status: u16) -> &'static str {
+    match status {
+        401 => "authentication_error",
+        403 => "permission_error",
+        429 => "rate_limit_error",
+        500.. => "api_error",
+        _ => "invalid_request_error",
+    }
+}
+
+/// The longest Idempotency-Key passed on to the gateway.
+const IDEMPOTENCY_KEY_MAX: usize = 255;
+
+/// The client's Idempotency-Key, passed on to the gateway (which refuses a second request with
+/// the same key while the first runs). Printable ASCII, 1 to 255 characters; anything else is
+/// refused here rather than dropped.
+pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ProxyError> {
+    let Some(value) = headers.get("idempotency-key") else {
+        return Ok(None);
+    };
+    match value.to_str() {
+        Ok(v)
+            if !v.is_empty()
+                && v.len() <= IDEMPOTENCY_KEY_MAX
+                && v.bytes().all(|b| (0x20..0x7f).contains(&b)) =>
+        {
+            Ok(Some(v.to_owned()))
+        }
+        _ => Err(ProxyError::new(400, "invalid_idempotency_key")),
+    }
 }
 
 /// A plain-words line for each code a client may show.
@@ -171,6 +206,9 @@ pub fn plain(code: &str) -> String {
         "no_sealed_answer" => "The box's answer wasn't a single sealed answer.",
         "sealed_stream_broken" => "The sealed answer stream broke or arrived out of order.",
         "invalid_request" => "The request body isn't a valid chat request.",
+        "invalid_idempotency_key" => {
+            "Idempotency-Key must be one value of 1 to 255 printable ASCII characters."
+        }
         "invalid_cache_salt" => {
             "X-Trishool-Cache-Salt must be one value of 1 to 128 characters: letters, digits and . _ : @ + / = -"
         }
@@ -492,6 +530,7 @@ async fn send_chat(
     mut body: Map<String, Value>,
     conversation: Option<&str>,
     end_user: Option<&str>,
+    idempotency: Option<&str>,
 ) -> Result<engine::Sent, ProxyError> {
     if !body.get("model").is_some_and(Value::is_string) {
         return Err(ProxyError::new(400, "invalid_request:model"));
@@ -519,8 +558,11 @@ async fn send_chat(
             }
         }
     }
-    let hint = engine.hint_headers(&mut body, conversation);
-    engine.send(body, hint).await
+    let mut headers = engine.hint_headers(&mut body, conversation);
+    if let Some(key) = idempotency {
+        headers.push(("Idempotency-Key".into(), key.to_owned()));
+    }
+    engine.send(body, headers).await
 }
 
 /// The hub's NDJSON lines from the gateway's answer. A silence longer than `idle` breaks it
@@ -703,6 +745,10 @@ async fn chat(
         Ok(u) => u,
         Err(e) => return proxy_error(&e),
     };
+    let idempotency = match idempotency_key(&headers) {
+        Ok(k) => k,
+        Err(e) => return proxy_error(&e),
+    };
     let body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(r) => return r,
@@ -727,7 +773,16 @@ async fn chat(
     let conversation = headers
         .get("x-trishool-conversation-id")
         .and_then(|v| v.to_str().ok());
-    let sent = match send_chat(&state, &engine, body, conversation, end_user.as_deref()).await {
+    let sent = match send_chat(
+        &state,
+        &engine,
+        body,
+        conversation,
+        end_user.as_deref(),
+        idempotency.as_deref(),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             started.record(&state, None, None, Some(&e.code));
@@ -805,6 +860,12 @@ async fn messages(
             return anthropic::error(e.status, "invalid_request_error", &e.code, &plain(&e.code));
         }
     };
+    let idempotency = match idempotency_key(&headers) {
+        Ok(k) => k,
+        Err(e) => {
+            return anthropic::error(e.status, "invalid_request_error", &e.code, &plain(&e.code));
+        }
+    };
     let req = match parse_body(&bytes) {
         Ok(b) => Value::Object(b),
         Err(r) => return r,
@@ -834,7 +895,16 @@ async fn messages(
         end_user_salt: end_user.is_some(),
         request_sha: String::new(),
     };
-    let sent = match send_chat(&state, &engine, body, None, end_user.as_deref()).await {
+    let sent = match send_chat(
+        &state,
+        &engine,
+        body,
+        None,
+        end_user.as_deref(),
+        idempotency.as_deref(),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             started.record(&state, None, None, Some(&e.code));
@@ -920,6 +990,57 @@ pub async fn bind(
 
 #[cfg(test)]
 mod tests {
+    async fn body_of(r: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// The proxy's own refusals have OpenAI's full error shape, like the gateway's: `type`
+    /// follows the status and `param` is always there (OpenAI SDKs read both).
+    #[tokio::test]
+    async fn the_proxys_own_refusals_carry_type_and_param() {
+        for (status, kind) in [
+            (400, "invalid_request_error"),
+            (401, "authentication_error"),
+            (403, "permission_error"),
+            (404, "invalid_request_error"),
+            (429, "rate_limit_error"),
+            (502, "api_error"),
+            (503, "api_error"),
+        ] {
+            let body = body_of(super::error(status, "invalid_request:model")).await;
+            assert_eq!(body["error"]["type"], kind, "{status}");
+            assert!(
+                body["error"].as_object().unwrap().contains_key("param"),
+                "{status}"
+            );
+            assert_eq!(body["error"]["param"], serde_json::Value::Null, "{status}");
+            assert_eq!(body["error"]["code"], "invalid_request:model", "{status}");
+        }
+    }
+
+    /// A client's Idempotency-Key goes on to the gateway, which refuses a second request with
+    /// the same key while the first runs; a value that can't be a header is refused here.
+    #[test]
+    fn an_idempotency_key_is_passed_on_and_a_bad_one_refused() {
+        let mut h = axum::http::HeaderMap::new();
+        assert_eq!(super::idempotency_key(&h).unwrap(), None);
+        h.insert("idempotency-key", "retry-1".parse().unwrap());
+        assert_eq!(
+            super::idempotency_key(&h).unwrap().as_deref(),
+            Some("retry-1")
+        );
+        h.insert(
+            "idempotency-key",
+            axum::http::HeaderValue::from_bytes("caf\u{e9}".as_bytes()).unwrap(),
+        );
+        assert_eq!(super::idempotency_key(&h).unwrap_err().status, 400);
+        h.insert("idempotency-key", "x".repeat(256).parse().unwrap());
+        assert_eq!(super::idempotency_key(&h).unwrap_err().status, 400);
+        h.insert("idempotency-key", "".parse().unwrap());
+        assert_eq!(super::idempotency_key(&h).unwrap_err().status, 400);
+    }
+
     #[test]
     fn receipt_failed_is_gone_and_new_codes_have_words() {
         assert_eq!(super::plain("receipt_failed"), "The request failed.");
