@@ -1249,7 +1249,9 @@ async fn a_failed_stream_ends_with_its_error_event() {
     let body = r.text().await.unwrap();
     assert!(
         body.ends_with(
-            "data: {\"error\":{\"code\":\"box_crashed\",\"message\":\"The request failed.\"}}\n\n"
+            "\"finish_reason\":\"length\"}]}\n\n\
+             data: {\"error\":{\"message\":\"The request failed.\",\"type\":\"api_error\",\"code\":\"box_crashed\",\"param\":null}}\n\n\
+             data: [DONE]\n\n"
         ),
         "{body}"
     );
@@ -3170,6 +3172,13 @@ async fn a_stream_that_stalls_after_its_first_line_ends_as_broken() {
     .expect("the stream ended by itself");
 
     assert!(body.contains("\"code\":\"sealed_stream_broken\""), "{body}");
+    // E-16/E-17: an OpenAI finish_reason before the error event, then [DONE].
+    let finish = body
+        .find("\"finish_reason\":\"length\"")
+        .expect("a length finish chunk");
+    assert!(finish < body.find("\"error\"").unwrap(), "{body}");
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+    assert!(body.contains("\"type\":\"api_error\""), "{body}");
 }
 
 #[tokio::test]

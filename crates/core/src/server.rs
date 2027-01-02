@@ -357,8 +357,9 @@ pub enum Piece {
     Delta(Map<String, Value>),
     /// The usage, and the box's finish reason when its stream named one (v1.2).
     Usage(Value, Option<String>),
-    /// The stream ended with this code (already logged).
-    Failed(String),
+    /// The stream ended with this code (already logged); true when the box had already sent
+    /// its finish reason.
+    Failed(String, bool),
 }
 
 /// The gateway's receipt id header, passed through to the client on every answer.
@@ -697,7 +698,7 @@ fn stream_pieces(
         }
         if let Some(code) = failure {
             started.record(&state, Some(&proven), None, Some(&code));
-            yield Piece::Failed(code);
+            yield Piece::Failed(code, finish.is_some());
             return;
         }
         let usage = opener.usage.clone();
@@ -801,7 +802,17 @@ async fn chat(
                     sse(&json!({"id": chunk_id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": [], "usage": u})),
                     Bytes::from_static(b"data: [DONE]\n\n"),
                 ],
-                Piece::Failed(code) => vec![sse(&json!({"error": {"code": code, "message": plain(&code)}}))],
+                // A cut stream still ends the way OpenAI clients know (E-16/E-17): a finish
+                // chunk ("length", unless the box sent its own), the error event, then [DONE].
+                Piece::Failed(code, finished) => {
+                    let mut ending = Vec::new();
+                    if !finished {
+                        ending.push(sse(&chunk(json!({}), json!("length"))));
+                    }
+                    ending.push(sse(&json!({"error": {"message": plain(&code), "type": "api_error", "code": code, "param": null}})));
+                    ending.push(Bytes::from_static(b"data: [DONE]\n\n"));
+                    ending
+                }
             };
             for b in out {
                 yield Ok::<_, std::convert::Infallible>(b);
