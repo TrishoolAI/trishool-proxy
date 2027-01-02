@@ -474,8 +474,8 @@ const GATEWAY_FIELD_MAX: usize = 128;
 /// The gateway's own API error, passed to the client as is (the docs say API errors pass
 /// through; partner E2E R5, 22 Dec 2026): only on a 4xx (never 401, which is the proxy's own
 /// key), only when the body is the API's `{"error":{"code","message",...}}`, and only `code`,
-/// `message`, `type` and `param`, each a short string without control characters (`type` and
-/// `param` may be null). Anything else in the body is dropped; any other body keeps the
+/// `message`, `type` and `param`, each a short string without control characters (a `type` or
+/// `param` that isn't one becomes the status's type and null). Anything else in the body is dropped; any other body keeps the
 /// proxy's plain words. A 4xx is the gateway refusing before or instead of the box: box
 /// answers are sealed and never come back as an error body.
 fn gateway_body(status: u16, body: &[u8]) -> Option<Box<Value>> {
@@ -495,17 +495,15 @@ fn gateway_body(status: u16, body: &[u8]) -> Option<Box<Value>> {
         "message".into(),
         text(error.get("message")?, GATEWAY_MESSAGE_MAX)?,
     );
-    for key in ["type", "param"] {
-        match error.get(key) {
-            None => {}
-            Some(Value::Null) => {
-                out.insert(key.into(), Value::Null);
-            }
-            Some(v) => {
-                out.insert(key.into(), text(v, GATEWAY_FIELD_MAX)?);
-            }
-        }
-    }
+    // OpenAI's shape always has both: a `type` that can't be passed on is the status's own, a
+    // `param` that can't is null. Neither costs the client the gateway's code and message.
+    let kind = error.get("type").and_then(|v| text(v, GATEWAY_FIELD_MAX));
+    out.insert(
+        "type".into(),
+        kind.unwrap_or_else(|| Value::String(crate::server::openai_type(status).into())),
+    );
+    let param = error.get("param").and_then(|v| text(v, GATEWAY_FIELD_MAX));
+    out.insert("param".into(), param.unwrap_or(Value::Null));
     Some(Box::new(Value::Object(out)))
 }
 
@@ -1488,6 +1486,43 @@ pub fn events(data: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A gateway refusal whose `param` or `type` can't be passed on keeps its code and message,
+    /// with that field null, instead of being replaced by the proxy's plain words.
+    #[test]
+    fn an_odd_param_or_type_becomes_null_not_plain_words() {
+        use serde_json::json;
+        let long = "p".repeat(200);
+        for odd in [
+            json!(""),
+            json!(long),
+            json!(3),
+            json!({"a": 1}),
+            json!("a\nb"),
+        ] {
+            let body = json!({"error": {"code": "invalid_request", "message": "bad field",
+                "type": "invalid_request_error", "param": odd}});
+            let kept = gateway_body(400, body.to_string().as_bytes()).expect("kept");
+            assert_eq!(kept["code"], "invalid_request");
+            assert_eq!(kept["message"], "bad field");
+            assert_eq!(kept["param"], Value::Null);
+            assert_eq!(kept["type"], "invalid_request_error");
+        }
+        let body =
+            json!({"error": {"code": "c", "message": "m", "type": "", "param": "messages[0]"}});
+        let kept = gateway_body(429, body.to_string().as_bytes()).expect("kept");
+        assert_eq!(kept["type"], "rate_limit_error");
+        assert_eq!(kept["param"], "messages[0]");
+    }
+
+    #[test]
+    fn a_gateway_refusal_always_carries_type_and_param() {
+        use serde_json::json;
+        let body = json!({"error": {"code": "c", "message": "m"}});
+        let kept = gateway_body(400, body.to_string().as_bytes()).expect("kept");
+        assert_eq!(kept["param"], Value::Null);
+        assert_eq!(kept["type"], "invalid_request_error");
+    }
 
     #[test]
     fn the_release_rule_matches_trishool_verify() {
