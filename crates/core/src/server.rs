@@ -130,25 +130,12 @@ pub fn openai_type(status: u16) -> &'static str {
 }
 
 /// The longest Idempotency-Key passed on to the gateway.
-const IDEMPOTENCY_KEY_MAX: usize = 255;
-
 /// The client's Idempotency-Key, passed on to the gateway (which refuses a second request with
-/// the same key while the first runs). Printable ASCII, 1 to 255 characters; anything else is
-/// refused here rather than dropped.
-pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ProxyError> {
-    let Some(value) = headers.get("idempotency-key") else {
-        return Ok(None);
-    };
-    match value.to_str() {
-        Ok(v)
-            if !v.is_empty()
-                && v.len() <= IDEMPOTENCY_KEY_MAX
-                && v.bytes().all(|b| (0x20..0x7f).contains(&b)) =>
-        {
-            Ok(Some(v.to_owned()))
-        }
-        _ => Err(ProxyError::new(400, "invalid_idempotency_key")),
-    }
+/// the same key while the first runs). Any value is passed on as a normal request's is: the
+/// gateway keeps only its hash and sets no length limit; an empty one is no key, as there.
+pub fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+    let key = String::from_utf8_lossy(headers.get("idempotency-key")?.as_bytes()).into_owned();
+    (!key.is_empty()).then_some(key)
 }
 
 /// A plain-words line for each code a client may show.
@@ -206,9 +193,6 @@ pub fn plain(code: &str) -> String {
         "no_sealed_answer" => "The box's answer wasn't a single sealed answer.",
         "sealed_stream_broken" => "The sealed answer stream broke or arrived out of order.",
         "invalid_request" => "The request body isn't a valid chat request.",
-        "invalid_idempotency_key" => {
-            "Idempotency-Key must be one value of 1 to 255 printable ASCII characters."
-        }
         "invalid_cache_salt" => {
             "X-Trishool-Cache-Salt must be one value of 1 to 128 characters: letters, digits and . _ : @ + / = -"
         }
@@ -745,10 +729,7 @@ async fn chat(
         Ok(u) => u,
         Err(e) => return proxy_error(&e),
     };
-    let idempotency = match idempotency_key(&headers) {
-        Ok(k) => k,
-        Err(e) => return proxy_error(&e),
-    };
+    let idempotency = idempotency_key(&headers);
     let body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(r) => return r,
@@ -860,12 +841,7 @@ async fn messages(
             return anthropic::error(e.status, "invalid_request_error", &e.code, &plain(&e.code));
         }
     };
-    let idempotency = match idempotency_key(&headers) {
-        Ok(k) => k,
-        Err(e) => {
-            return anthropic::error(e.status, "invalid_request_error", &e.code, &plain(&e.code));
-        }
-    };
+    let idempotency = idempotency_key(&headers);
     let req = match parse_body(&bytes) {
         Ok(b) => Value::Object(b),
         Err(r) => return r,
@@ -1022,23 +998,17 @@ mod tests {
     /// A client's Idempotency-Key goes on to the gateway, which refuses a second request with
     /// the same key while the first runs; a value that can't be a header is refused here.
     #[test]
-    fn an_idempotency_key_is_passed_on_and_a_bad_one_refused() {
+    fn an_idempotency_key_is_passed_on_as_a_normal_request_s_is() {
         let mut h = axum::http::HeaderMap::new();
-        assert_eq!(super::idempotency_key(&h).unwrap(), None);
+        assert_eq!(super::idempotency_key(&h), None);
         h.insert("idempotency-key", "retry-1".parse().unwrap());
-        assert_eq!(
-            super::idempotency_key(&h).unwrap().as_deref(),
-            Some("retry-1")
-        );
-        h.insert(
-            "idempotency-key",
-            axum::http::HeaderValue::from_bytes("caf\u{e9}".as_bytes()).unwrap(),
-        );
-        assert_eq!(super::idempotency_key(&h).unwrap_err().status, 400);
-        h.insert("idempotency-key", "x".repeat(256).parse().unwrap());
-        assert_eq!(super::idempotency_key(&h).unwrap_err().status, 400);
+        assert_eq!(super::idempotency_key(&h).as_deref(), Some("retry-1"));
+        // No length limit (the gateway keeps only its hash), as on a normal request.
+        let long = "k".repeat(300);
+        h.insert("idempotency-key", long.parse().unwrap());
+        assert_eq!(super::idempotency_key(&h).as_deref(), Some(long.as_str()));
         h.insert("idempotency-key", "".parse().unwrap());
-        assert_eq!(super::idempotency_key(&h).unwrap_err().status, 400);
+        assert_eq!(super::idempotency_key(&h), None);
     }
 
     #[test]
