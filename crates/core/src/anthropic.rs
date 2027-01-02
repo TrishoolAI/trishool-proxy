@@ -313,7 +313,7 @@ pub fn stream_response(
                 "usage": {"input_tokens": u.get("prompt_tokens").cloned().unwrap_or(json!(0)), "output_tokens": u.get("completion_tokens").cloned().unwrap_or(json!(0))}})),
             event("message_stop", &json!({"type": "message_stop"})),
         ],
-        Piece::Failed(code) => vec![event("error", &json!({"type": "error", "error": {"type": "api_error", "code": code, "message": crate::server::plain(&code)}}))],
+        Piece::Failed(code, _) => vec![event("error", &json!({"type": "error", "error": {"type": "api_error", "code": code, "message": crate::server::plain(&code)}}))],
     });
     sse_response(head.chain(body.flat_map(futures_util::stream::iter)))
 }
